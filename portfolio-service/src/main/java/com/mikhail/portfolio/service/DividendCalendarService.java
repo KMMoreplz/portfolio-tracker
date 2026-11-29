@@ -3,19 +3,18 @@ package com.mikhail.portfolio.service;
 import com.mikhail.common.domain.Currency;
 import com.mikhail.common.domain.Money;
 import com.mikhail.portfolio.error.NoExchangeRateException;
-import com.mikhail.portfolio.error.PortfolioNotFoundException;
 import com.mikhail.portfolio.marketdata.MarketDataClient;
 import com.mikhail.portfolio.marketdata.MarketDataDividend;
 import com.mikhail.portfolio.marketdata.MarketDataDividends;
 import com.mikhail.portfolio.marketdata.MarketDataUnavailableException;
 import com.mikhail.portfolio.model.Portfolio;
 import com.mikhail.portfolio.model.Position;
-import com.mikhail.portfolio.repository.PortfolioRepository;
 import com.mikhail.portfolio.repository.PositionRepository;
 import com.mikhail.portfolio.web.DividendCalendarDto;
 import com.mikhail.portfolio.web.DividendCalendarItemDto;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import com.mikhail.portfolio.service.PortfolioService.OwnerIdentity;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -41,25 +40,24 @@ public class DividendCalendarService {
     private static final Logger log = LoggerFactory.getLogger(DividendCalendarService.class);
     private static final int MONEY_SCALE = 2;
 
-    private final PortfolioRepository portfolioRepository;
+    private final PortfolioService portfolioService;
     private final PositionRepository positionRepository;
     private final MarketDataClient marketDataClient;
     private final InMemoryExchangeRateProvider exchangeRateProvider;
 
-    public DividendCalendarService(PortfolioRepository portfolioRepository,
+    public DividendCalendarService(PortfolioService portfolioService,
                                    PositionRepository positionRepository,
                                    MarketDataClient marketDataClient,
                                    InMemoryExchangeRateProvider exchangeRateProvider) {
-        this.portfolioRepository = portfolioRepository;
+        this.portfolioService = portfolioService;
         this.positionRepository = positionRepository;
         this.marketDataClient = marketDataClient;
         this.exchangeRateProvider = exchangeRateProvider;
     }
 
     @Transactional(readOnly = true)
-    public DividendCalendarDto calendar(Long portfolioId) {
-        Portfolio portfolio = portfolioRepository.findById(portfolioId)
-                .orElseThrow(() -> new PortfolioNotFoundException(portfolioId));
+    public DividendCalendarDto calendar(OwnerIdentity owner, Long portfolioId) {
+        Portfolio portfolio = portfolioService.getById(owner, portfolioId);
         Currency base = requireCurrency(portfolio.getBaseCurrency());
 
         List<Position> positions = positionRepository.findByPortfolioId(portfolioId);

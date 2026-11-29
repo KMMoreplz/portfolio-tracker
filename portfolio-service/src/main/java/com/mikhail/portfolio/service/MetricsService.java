@@ -5,16 +5,15 @@ import com.mikhail.common.domain.Money;
 import com.mikhail.common.marketdata.MarketDataProvider;
 import com.mikhail.common.marketdata.Quote;
 import com.mikhail.portfolio.error.NoExchangeRateException;
-import com.mikhail.portfolio.error.PortfolioNotFoundException;
 import com.mikhail.portfolio.model.DividendTotal;
 import com.mikhail.portfolio.model.Portfolio;
 import com.mikhail.portfolio.model.Position;
 import com.mikhail.portfolio.repository.DividendEventRepository;
-import com.mikhail.portfolio.repository.PortfolioRepository;
 import com.mikhail.portfolio.repository.PositionRepository;
 import com.mikhail.portfolio.repository.PriceQuoteRepository;
 import com.mikhail.portfolio.web.MetricsDto;
 import com.mikhail.portfolio.web.PositionMetricsDto;
+import com.mikhail.portfolio.service.PortfolioService.OwnerIdentity;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -42,20 +41,20 @@ public class MetricsService {
     private static final int MONEY_SCALE = 2;
     private static final int PRICE_SCALE = 8;
 
-    private final PortfolioRepository portfolioRepository;
+    private final PortfolioService portfolioService;
     private final PositionRepository positionRepository;
     private final PriceQuoteRepository priceQuoteRepository;
     private final DividendEventRepository dividendEventRepository;
     private final MarketDataProvider marketDataProvider;
     private final InMemoryExchangeRateProvider exchangeRateProvider;
 
-    public MetricsService(PortfolioRepository portfolioRepository,
+    public MetricsService(PortfolioService portfolioService,
                           PositionRepository positionRepository,
                           PriceQuoteRepository priceQuoteRepository,
                           DividendEventRepository dividendEventRepository,
                           MarketDataProvider marketDataProvider,
                           InMemoryExchangeRateProvider exchangeRateProvider) {
-        this.portfolioRepository = portfolioRepository;
+        this.portfolioService = portfolioService;
         this.positionRepository = positionRepository;
         this.priceQuoteRepository = priceQuoteRepository;
         this.dividendEventRepository = dividendEventRepository;
@@ -65,9 +64,8 @@ public class MetricsService {
 
     /** readOnly выключено: использованные котировки сохраняются в price_quotes как аудит оценки. */
     @Transactional
-    public MetricsDto metrics(Long portfolioId) {
-        Portfolio portfolio = portfolioRepository.findById(portfolioId)
-                .orElseThrow(() -> new PortfolioNotFoundException(portfolioId));
+    public MetricsDto metrics(OwnerIdentity owner, Long portfolioId) {
+        Portfolio portfolio = portfolioService.getById(owner, portfolioId);
         Currency base = requireCurrency(portfolio.getBaseCurrency());
 
         List<Evaluated> evaluated = positionRepository.findByPortfolioId(portfolioId).stream()

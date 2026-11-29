@@ -6,13 +6,11 @@ import com.mikhail.common.domain.Transaction;
 import com.mikhail.common.domain.TransactionType;
 import com.mikhail.common.marketdata.Quote;
 import com.mikhail.portfolio.error.NoExchangeRateException;
-import com.mikhail.portfolio.error.PortfolioNotFoundException;
 import com.mikhail.portfolio.marketdata.MarketDataCandle;
 import com.mikhail.portfolio.marketdata.MarketDataClient;
 import com.mikhail.portfolio.marketdata.MarketDataUnavailableException;
 import com.mikhail.portfolio.model.Portfolio;
 import com.mikhail.portfolio.model.Position;
-import com.mikhail.portfolio.repository.PortfolioRepository;
 import com.mikhail.portfolio.repository.PositionRepository;
 import com.mikhail.portfolio.repository.PriceQuoteRepository;
 import com.mikhail.portfolio.repository.TransactionRepository;
@@ -20,6 +18,7 @@ import com.mikhail.portfolio.web.ValueHistoryDto;
 import com.mikhail.portfolio.web.ValueHistoryPointDto;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import com.mikhail.portfolio.service.PortfolioService.OwnerIdentity;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -67,20 +66,20 @@ public class ValueHistoryService {
     /** Операций нет — точек нет. */
     static final String SOURCE_NO_DATA = "no-data";
 
-    private final PortfolioRepository portfolioRepository;
+    private final PortfolioService portfolioService;
     private final TransactionRepository transactionRepository;
     private final PositionRepository positionRepository;
     private final PriceQuoteRepository priceQuoteRepository;
     private final MarketDataClient marketDataClient;
     private final InMemoryExchangeRateProvider exchangeRateProvider;
 
-    public ValueHistoryService(PortfolioRepository portfolioRepository,
+    public ValueHistoryService(PortfolioService portfolioService,
                                TransactionRepository transactionRepository,
                                PositionRepository positionRepository,
                                PriceQuoteRepository priceQuoteRepository,
                                MarketDataClient marketDataClient,
                                InMemoryExchangeRateProvider exchangeRateProvider) {
-        this.portfolioRepository = portfolioRepository;
+        this.portfolioService = portfolioService;
         this.transactionRepository = transactionRepository;
         this.positionRepository = positionRepository;
         this.priceQuoteRepository = priceQuoteRepository;
@@ -89,9 +88,8 @@ public class ValueHistoryService {
     }
 
     @Transactional(readOnly = true)
-    public ValueHistoryDto history(Long portfolioId, Integer daysRequested) {
-        Portfolio portfolio = portfolioRepository.findById(portfolioId)
-                .orElseThrow(() -> new PortfolioNotFoundException(portfolioId));
+    public ValueHistoryDto history(OwnerIdentity owner, Long portfolioId, Integer daysRequested) {
+        Portfolio portfolio = portfolioService.getById(owner, portfolioId);
         Currency base = requireCurrency(portfolio.getBaseCurrency());
 
         int days = daysRequested == null ? DEFAULT_DAYS

@@ -6,6 +6,8 @@ import com.mikhail.portfolio.service.TransactionService;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -20,6 +22,8 @@ import org.springframework.web.util.UriComponentsBuilder;
 
 import java.net.URI;
 import java.util.List;
+
+import static com.mikhail.portfolio.web.PortfolioPrincipal.ownerIdentity;
 
 /**
  * CRUD операций портфеля (покупка, продажа, дивиденд) в пределах портфеля:
@@ -36,21 +40,21 @@ public class TransactionController {
     }
 
     @GetMapping
-    public List<Transaction> list(@PathVariable Long portfolioId,
+    public List<Transaction> list(@AuthenticationPrincipal Jwt jwt, @PathVariable Long portfolioId,
                                   @RequestParam(required = false) TransactionType type) {
-        return transactionService.list(portfolioId, type);
+        return transactionService.list(ownerIdentity(jwt), portfolioId, type);
     }
 
     @GetMapping("/{id}")
-    public Transaction get(@PathVariable Long portfolioId, @PathVariable Long id) {
-        return transactionService.get(portfolioId, id);
+    public Transaction get(@AuthenticationPrincipal Jwt jwt, @PathVariable Long portfolioId, @PathVariable Long id) {
+        return transactionService.get(ownerIdentity(jwt), portfolioId, id);
     }
 
     @PostMapping
-    public ResponseEntity<Transaction> create(@PathVariable Long portfolioId,
+    public ResponseEntity<Transaction> create(@AuthenticationPrincipal Jwt jwt, @PathVariable Long portfolioId,
                                               @Valid @RequestBody CreateTransactionRequestDto dto,
                                               UriComponentsBuilder uriBuilder) {
-        Transaction created = transactionService.create(portfolioId, dto);
+        Transaction created = transactionService.create(ownerIdentity(jwt), portfolioId, dto);
         URI location = uriBuilder.path("/api/portfolios/{portfolioId}/transactions/{id}")
                 .buildAndExpand(portfolioId, created.id())
                 .toUri();
@@ -59,14 +63,14 @@ public class TransactionController {
 
     /** Полная замена операции теми же полями, что и при создании. */
     @PutMapping("/{id}")
-    public Transaction update(@PathVariable Long portfolioId, @PathVariable Long id,
+    public Transaction update(@AuthenticationPrincipal Jwt jwt, @PathVariable Long portfolioId, @PathVariable Long id,
                               @Valid @RequestBody CreateTransactionRequestDto dto) {
-        return transactionService.update(portfolioId, id, dto);
+        return transactionService.update(ownerIdentity(jwt), portfolioId, id, dto);
     }
 
     @DeleteMapping("/{id}")
     @ResponseStatus(HttpStatus.NO_CONTENT)
-    public void delete(@PathVariable Long portfolioId, @PathVariable Long id) {
-        transactionService.delete(portfolioId, id);
+    public void delete(@AuthenticationPrincipal Jwt jwt, @PathVariable Long portfolioId, @PathVariable Long id) {
+        transactionService.delete(ownerIdentity(jwt), portfolioId, id);
     }
 }

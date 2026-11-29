@@ -7,6 +7,8 @@ import com.mikhail.portfolio.service.PositionService;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -20,6 +22,8 @@ import org.springframework.web.util.UriComponentsBuilder;
 
 import java.net.URI;
 import java.util.List;
+
+import static com.mikhail.portfolio.web.PortfolioPrincipal.ownerIdentity;
 
 @RestController
 @RequestMapping("/api/portfolios/{portfolioId}/positions")
@@ -35,15 +39,15 @@ public class PositionController {
     }
 
     @GetMapping
-    public List<PositionDto> list(@PathVariable Long portfolioId) {
-        return positionService.listByPortfolio(portfolioId).stream().map(PositionDto::from).toList();
+    public List<PositionDto> list(@AuthenticationPrincipal Jwt jwt, @PathVariable Long portfolioId) {
+        return positionService.listByPortfolio(ownerIdentity(jwt), portfolioId).stream().map(PositionDto::from).toList();
     }
 
     @PostMapping
-    public ResponseEntity<PositionDto> add(@PathVariable Long portfolioId,
+    public ResponseEntity<PositionDto> add(@AuthenticationPrincipal Jwt jwt, @PathVariable Long portfolioId,
                                            @Valid @RequestBody CreatePositionRequestDto dto,
                                            UriComponentsBuilder uriBuilder) {
-        Position created = positionService.add(portfolioId, dto);
+        Position created = positionService.add(ownerIdentity(jwt), portfolioId, dto);
         eventPublisher.publish(NotificationEvent.positionCreated(created));
         URI location = uriBuilder
                 .path("/api/portfolios/{portfolioId}/positions/{positionId}")
@@ -53,23 +57,22 @@ public class PositionController {
     }
 
     @GetMapping("/{positionId}")
-    public PositionDto get(@PathVariable Long portfolioId, @PathVariable Long positionId) {
-        return PositionDto.from(positionService.get(portfolioId, positionId));
+    public PositionDto get(@AuthenticationPrincipal Jwt jwt, @PathVariable Long portfolioId, @PathVariable Long positionId) {
+        return PositionDto.from(positionService.get(ownerIdentity(jwt), portfolioId, positionId));
     }
 
     @PutMapping("/{positionId}")
-    public PositionDto update(@PathVariable Long portfolioId, @PathVariable Long positionId,
+    public PositionDto update(@AuthenticationPrincipal Jwt jwt, @PathVariable Long portfolioId, @PathVariable Long positionId,
                               @Valid @RequestBody UpdatePositionRequestDto dto) {
-        Position updated = positionService.update(portfolioId, positionId, dto);
+        Position updated = positionService.update(ownerIdentity(jwt), portfolioId, positionId, dto);
         eventPublisher.publish(NotificationEvent.positionUpdated(updated));
         return PositionDto.from(updated);
     }
 
     @DeleteMapping("/{positionId}")
     @ResponseStatus(HttpStatus.NO_CONTENT)
-    public void delete(@PathVariable Long portfolioId, @PathVariable Long positionId) {
-        Position deleted = positionService.get(portfolioId, positionId);
-        positionService.delete(portfolioId, positionId);
+    public void delete(@AuthenticationPrincipal Jwt jwt, @PathVariable Long portfolioId, @PathVariable Long positionId) {
+        Position deleted = positionService.delete(ownerIdentity(jwt), portfolioId, positionId);
         eventPublisher.publish(NotificationEvent.positionDeleted(deleted));
     }
 }

@@ -1,11 +1,15 @@
 package com.mikhail.portfolio.web;
 
 import com.mikhail.portfolio.service.ValueHistoryService;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+
+import static com.mikhail.portfolio.web.PortfolioPrincipal.ownerIdentity;
 
 /** История стоимости портфеля по дням — данные для графика на дашборде. */
 @RestController
@@ -23,8 +27,8 @@ public class ValueHistoryController {
      * выход за границы не ошибка запроса, а ограничение источника.
      */
     @GetMapping("/value-history")
-    public ValueHistoryDto history(@PathVariable Long portfolioId,
+    public ValueHistoryDto history(@AuthenticationPrincipal Jwt jwt, @PathVariable Long portfolioId,
                                    @RequestParam(required = false) Integer days) {
-        return valueHistoryService.history(portfolioId, days);
+        return valueHistoryService.history(ownerIdentity(jwt), portfolioId, days);
     }
 }

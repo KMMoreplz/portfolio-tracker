@@ -26,49 +26,67 @@ public class PortfolioRepository {
         this.jdbcClient = jdbcClient;
     }
 
-    public Portfolio insert(String name, String baseCurrency) {
+    public Portfolio insert(long ownerId, String name, String baseCurrency) {
         return jdbcClient.sql("""
-                INSERT INTO portfolio (name, base_currency)
-                VALUES (:name, :baseCurrency)
+                INSERT INTO portfolio (owner_id, name, base_currency)
+                VALUES (:ownerId, :name, :baseCurrency)
                 RETURNING %s
                 """.formatted(COLUMNS))
                 .param("name", name)
                 .param("baseCurrency", baseCurrency)
+                .param("ownerId", ownerId)
                 .query(ROW_MAPPER)
                 .single();
     }
 
-    public Optional<Portfolio> findById(Long id) {
-        return jdbcClient.sql("SELECT %s FROM portfolio WHERE id = :id".formatted(COLUMNS))
+    public Optional<Portfolio> findByIdAndOwnerId(Long id, long ownerId) {
+        return jdbcClient.sql("SELECT %s FROM portfolio WHERE id = :id AND owner_id = :ownerId".formatted(COLUMNS))
                 .param("id", id)
+                .param("ownerId", ownerId)
                 .query(ROW_MAPPER)
                 .optional();
     }
 
-    public List<Portfolio> findAll() {
-        return jdbcClient.sql("SELECT %s FROM portfolio ORDER BY id".formatted(COLUMNS))
+    public Optional<Portfolio> findByIdAndOwnerIdForUpdate(Long id, long ownerId) {
+        return jdbcClient.sql("""
+                SELECT %s FROM portfolio WHERE id = :id AND owner_id = :ownerId FOR UPDATE
+                """.formatted(COLUMNS))
+                .param("id", id)
+                .param("ownerId", ownerId)
+                .query(ROW_MAPPER)
+                .optional();
+    }
+
+    public List<Portfolio> findByOwnerId(long ownerId) {
+        return jdbcClient.sql("SELECT %s FROM portfolio WHERE owner_id = :ownerId ORDER BY id".formatted(COLUMNS))
+                .param("ownerId", ownerId)
                 .query(ROW_MAPPER)
                 .list();
     }
 
-    public Optional<Portfolio> update(Long id, String name, String baseCurrency) {
+    public Optional<Portfolio> update(Long id, long ownerId, String name, String baseCurrency) {
         return jdbcClient.sql("""
                 UPDATE portfolio
-                SET name = :name, base_currency = :baseCurrency
-                WHERE id = :id
+                SET name = :name, base_currency = COALESCE(:baseCurrency, base_currency)
+                WHERE id = :id AND owner_id = :ownerId
                 RETURNING %s
                 """.formatted(COLUMNS))
                 .param("id", id)
+                .param("ownerId", ownerId)
                 .param("name", name)
                 .param("baseCurrency", baseCurrency)
                 .query(ROW_MAPPER)
                 .optional();
     }
 
-    public boolean deleteById(Long id) {
-        int deleted = jdbcClient.sql("DELETE FROM portfolio WHERE id = :id")
+    public Optional<Portfolio> deleteByIdAndOwnerId(Long id, long ownerId) {
+        return jdbcClient.sql("""
+                DELETE FROM portfolio WHERE id = :id AND owner_id = :ownerId
+                RETURNING %s
+                """.formatted(COLUMNS))
                 .param("id", id)
-                .update();
-        return deleted > 0;
+                .param("ownerId", ownerId)
+                .query(ROW_MAPPER)
+                .optional();
     }
 }

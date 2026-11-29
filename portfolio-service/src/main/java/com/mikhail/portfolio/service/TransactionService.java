@@ -8,16 +8,15 @@ import com.mikhail.common.marketdata.InstrumentInfo;
 import com.mikhail.common.marketdata.MarketDataProvider;
 import com.mikhail.portfolio.error.InsufficientQuantityException;
 import com.mikhail.portfolio.error.InvalidTransactionException;
-import com.mikhail.portfolio.error.PortfolioNotFoundException;
 import com.mikhail.portfolio.error.TransactionNotFoundException;
 import com.mikhail.portfolio.model.DividendTotal;
 import com.mikhail.portfolio.model.Portfolio;
 import com.mikhail.portfolio.model.Position;
 import com.mikhail.portfolio.repository.DividendEventRepository;
-import com.mikhail.portfolio.repository.PortfolioRepository;
 import com.mikhail.portfolio.repository.PositionRepository;
 import com.mikhail.portfolio.repository.SecurityRepository;
 import com.mikhail.portfolio.repository.TransactionRepository;
+import com.mikhail.portfolio.service.PortfolioService.OwnerIdentity;
 import com.mikhail.portfolio.web.CreateTransactionRequestDto;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -44,20 +43,20 @@ public class TransactionService {
     private static final Pattern TICKER_PATTERN = Pattern.compile("^[A-Z0-9][A-Z0-9._-]{0,31}$");
     private static final int PRICE_SCALE = 8;
 
-    private final PortfolioRepository portfolioRepository;
+    private final PortfolioService portfolioService;
     private final PositionRepository positionRepository;
     private final TransactionRepository transactionRepository;
     private final SecurityRepository securityRepository;
     private final DividendEventRepository dividendEventRepository;
     private final MarketDataProvider marketDataProvider;
 
-    public TransactionService(PortfolioRepository portfolioRepository,
+    public TransactionService(PortfolioService portfolioService,
                               PositionRepository positionRepository,
                               TransactionRepository transactionRepository,
                               SecurityRepository securityRepository,
                               DividendEventRepository dividendEventRepository,
                               MarketDataProvider marketDataProvider) {
-        this.portfolioRepository = portfolioRepository;
+        this.portfolioService = portfolioService;
         this.positionRepository = positionRepository;
         this.transactionRepository = transactionRepository;
         this.securityRepository = securityRepository;
@@ -66,8 +65,8 @@ public class TransactionService {
     }
 
     @Transactional
-    public Transaction create(Long portfolioId, CreateTransactionRequestDto dto) {
-        Portfolio portfolio = requirePortfolio(portfolioId);
+    public Transaction create(OwnerIdentity owner, Long portfolioId, CreateTransactionRequestDto dto) {
+        Portfolio portfolio = portfolioService.lockOwnedPortfolio(owner, portfolioId);
         Resolved resolved = resolve(dto, portfolio);
         Transaction transaction = transactionRepository.insert(
                 portfolioId, resolved.type(), resolved.ticker(), resolved.quantity(),
@@ -79,9 +78,9 @@ public class TransactionService {
 
     /** Полная замена операции: эффект старой версии откатывается, новая применяется заново. */
     @Transactional
-    public Transaction update(Long portfolioId, Long id, CreateTransactionRequestDto dto) {
+    public Transaction update(OwnerIdentity owner, Long portfolioId, Long id, CreateTransactionRequestDto dto) {
+        Portfolio portfolio = portfolioService.lockOwnedPortfolio(owner, portfolioId);
         Transaction previous = requireTransaction(portfolioId, id);
-        Portfolio portfolio = requirePortfolio(portfolioId);
         undoEffect(previous);
         Resolved resolved = resolve(dto, portfolio);
         Transaction updated = transactionRepository.update(
@@ -94,21 +93,22 @@ public class TransactionService {
 
     /** Удаляет операцию и откатывает её эффект на позицию. */
     @Transactional
-    public void delete(Long portfolioId, Long id) {
+    public void delete(OwnerIdentity owner, Long portfolioId, Long id) {
+        portfolioService.lockOwnedPortfolio(owner, portfolioId);
         Transaction transaction = requireTransaction(portfolioId, id);
         undoEffect(transaction);
         transactionRepository.delete(portfolioId, id);
     }
 
     @Transactional(readOnly = true)
-    public List<Transaction> list(Long portfolioId, TransactionType type) {
-        requirePortfolio(portfolioId);
+    public List<Transaction> list(OwnerIdentity owner, Long portfolioId, TransactionType type) {
+        portfolioService.getById(owner, portfolioId);
         return transactionRepository.findByPortfolioId(portfolioId, type);
     }
 
     @Transactional(readOnly = true)
-    public Transaction get(Long portfolioId, Long id) {
-        requirePortfolio(portfolioId);
+    public Transaction get(OwnerIdentity owner, Long portfolioId, Long id) {
+        portfolioService.getById(owner, portfolioId);
         return requireTransaction(portfolioId, id);
     }
 
@@ -250,11 +250,6 @@ public class TransactionService {
                     "валюта сделки (%s) не совпадает с валютой позиции (%s)".formatted(
                             transaction.currency().name(), position.getCurrency()));
         }
-    }
-
-    private Portfolio requirePortfolio(Long portfolioId) {
-        return portfolioRepository.findById(portfolioId)
-                .orElseThrow(() -> new PortfolioNotFoundException(portfolioId));
     }
 
     private Transaction requireTransaction(Long portfolioId, Long id) {

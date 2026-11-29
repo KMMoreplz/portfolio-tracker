@@ -1,12 +1,10 @@
 package com.mikhail.portfolio.service;
 
-import com.mikhail.portfolio.error.PortfolioNotFoundException;
 import com.mikhail.portfolio.error.PositionAlreadyExistsException;
 import com.mikhail.portfolio.error.PositionNotFoundException;
-import com.mikhail.portfolio.model.Portfolio;
 import com.mikhail.portfolio.model.Position;
-import com.mikhail.portfolio.repository.PortfolioRepository;
 import com.mikhail.portfolio.repository.PositionRepository;
+import com.mikhail.portfolio.service.PortfolioService.OwnerIdentity;
 import com.mikhail.portfolio.web.CreatePositionRequestDto;
 import com.mikhail.portfolio.web.UpdatePositionRequestDto;
 import org.springframework.dao.DuplicateKeyException;
@@ -19,29 +17,29 @@ import java.util.List;
 @Transactional
 public class PositionService {
 
-    private final PortfolioRepository portfolioRepository;
+    private final PortfolioService portfolioService;
     private final PositionRepository positionRepository;
 
-    public PositionService(PortfolioRepository portfolioRepository, PositionRepository positionRepository) {
-        this.portfolioRepository = portfolioRepository;
+    public PositionService(PortfolioService portfolioService, PositionRepository positionRepository) {
+        this.portfolioService = portfolioService;
         this.positionRepository = positionRepository;
     }
 
     @Transactional(readOnly = true)
-    public List<Position> listByPortfolio(Long portfolioId) {
-        requirePortfolioExists(portfolioId);
+    public List<Position> listByPortfolio(OwnerIdentity owner, Long portfolioId) {
+        portfolioService.getById(owner, portfolioId);
         return positionRepository.findByPortfolioId(portfolioId);
     }
 
     @Transactional(readOnly = true)
-    public Position get(Long portfolioId, Long positionId) {
-        requirePortfolioExists(portfolioId);
+    public Position get(OwnerIdentity owner, Long portfolioId, Long positionId) {
+        portfolioService.getById(owner, portfolioId);
         return positionRepository.findById(portfolioId, positionId)
                 .orElseThrow(() -> new PositionNotFoundException(portfolioId, positionId));
     }
 
-    public Position add(Long portfolioId, CreatePositionRequestDto dto) {
-        requirePortfolioExists(portfolioId);
+    public Position add(OwnerIdentity owner, Long portfolioId, CreatePositionRequestDto dto) {
+        portfolioService.lockOwnedPortfolio(owner, portfolioId);
         String ticker = dto.ticker().trim();
         String currency = isBlank(dto.currency()) ? PortfolioService.DEFAULT_CURRENCY : dto.currency();
         try {
@@ -52,8 +50,8 @@ public class PositionService {
         }
     }
 
-    public Position update(Long portfolioId, Long positionId, UpdatePositionRequestDto dto) {
-        requirePortfolioExists(portfolioId);
+    public Position update(OwnerIdentity owner, Long portfolioId, Long positionId, UpdatePositionRequestDto dto) {
+        portfolioService.lockOwnedPortfolio(owner, portfolioId);
         Position current = positionRepository.findById(portfolioId, positionId)
                 .orElseThrow(() -> new PositionNotFoundException(portfolioId, positionId));
         String instrumentName = dto.instrumentName() != null ? dto.instrumentName() : current.getInstrumentName();
@@ -63,16 +61,14 @@ public class PositionService {
                 .orElseThrow(() -> new PositionNotFoundException(portfolioId, positionId));
     }
 
-    public void delete(Long portfolioId, Long positionId) {
-        requirePortfolioExists(portfolioId);
+    public Position delete(OwnerIdentity owner, Long portfolioId, Long positionId) {
+        portfolioService.lockOwnedPortfolio(owner, portfolioId);
+        Position deleted = positionRepository.findById(portfolioId, positionId)
+                .orElseThrow(() -> new PositionNotFoundException(portfolioId, positionId));
         if (!positionRepository.delete(portfolioId, positionId)) {
             throw new PositionNotFoundException(portfolioId, positionId);
         }
-    }
-
-    private void requirePortfolioExists(Long portfolioId) {
-        Portfolio portfolio = portfolioRepository.findById(portfolioId)
-                .orElseThrow(() -> new PortfolioNotFoundException(portfolioId));
+        return deleted;
     }
 
     private static boolean isBlank(String value) {
