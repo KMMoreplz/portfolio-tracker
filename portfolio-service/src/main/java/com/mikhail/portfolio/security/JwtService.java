@@ -38,20 +38,14 @@ public class JwtService {
 
     /** Подписанный токен для пользователя с указанным email. */
     public String issueToken(String email, Long userId) {
-        return issueToken(email, userId, ttl);
-    }
 
-    /**
-     * Подписанный токен с собственным временем жизни — так telegram-bot-service
-     * получает долгоживущий токен для REST-вызовов от имени пользователя.
-     */
-    public String issueToken(String email, Long userId, Duration tokenTtl) {
         Instant now = Instant.now();
         JwtClaimsSet claims = JwtClaimsSet.builder()
                 .issuer("portfolio-service")
                 .subject(email)
+                .audience(java.util.List.of("portfolio-web"))
                 .issuedAt(now)
-                .expiresAt(now.plus(tokenTtl))
+                .expiresAt(now.plus(ttl))
                 .claim("userId", userId)
                 .build();
         JwsHeader header = JwsHeader.with(MacAlgorithm.HS256).build();

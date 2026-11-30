@@ -26,6 +26,7 @@ public class BindingService {
     /** Привязывает чат к пользователю; повторная привязка обновляет токен, флаг уведомлений сохраняется. */
     public ChatBinding bind(long chatId, LinkResult link) {
         boolean alertsEnabled = store.findByChatId(chatId)
+                .filter(existing -> java.util.Objects.equals(existing.userId(), link.userId()))
                 .map(ChatBinding::alertsEnabled)
                 .orElse(true);
         ChatBinding binding = new ChatBinding(

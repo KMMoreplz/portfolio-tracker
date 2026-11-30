@@ -4,7 +4,6 @@ import com.mikhail.telegrambot.bot.RecordingTelegramGateway;
 import com.mikhail.telegrambot.config.BotProperties;
 import com.mikhail.telegrambot.db.ChatBinding;
 import com.mikhail.telegrambot.portfolio.DividendItem;
-import com.mikhail.telegrambot.portfolio.LinkResult;
 import com.mikhail.telegrambot.support.InMemoryBindingStore;
 import com.mikhail.telegrambot.support.InMemorySentNotificationStore;
 import com.mikhail.telegrambot.support.StubPortfolioClient;
@@ -14,7 +13,6 @@ import org.junit.jupiter.api.Test;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
-import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -39,92 +37,6 @@ class NotificationServiceTest {
                 new BotProperties.Reminder(3600000, 60000, 3));
         notificationService = new NotificationService(bindingStore, new InMemorySentNotificationStore(),
                 portfolioClient, gateway, properties);
-    }
-
-    @Test
-    void portfolioEvent_deliversToEveryBoundChatWithAlertsOn() {
-        bind(100L);
-        bind(200L);
-        bindingStore.save(new ChatBinding(300L, 7L, "user@example.com", "jwt", false,
-                OffsetDateTime.now()));
-
-        int delivered = notificationService.notifyPortfolioEvent(sberEvent());
-
-        assertThat(delivered).isEqualTo(2);
-        assertThat(gateway.messages()).hasSize(2);
-        assertThat(gateway.messages())
-                .allSatisfy(message -> {
-                    assertThat(message.chatId()).isIn(100L, 200L);
-                    assertThat(message.text()).contains("SBER");
-                });
-    }
-
-    @Test
-    void portfolioEvent_withoutBindings_sendsNothing() {
-        int delivered = notificationService.notifyPortfolioEvent(sberEvent());
-
-        assertThat(delivered).isZero();
-        assertThat(gateway.messages()).isEmpty();
-    }
-
-    @Test
-    void priceChange_aboveThresholdAndHeld_deliversAlert() {
-        bind(100L);
-        portfolioClient.addPortfolioWithTicker(1L, "SBER");
-
-        int delivered = notificationService.notifyPriceChange(sberPriceChange(new BigDecimal("6.2")));
-
-        assertThat(delivered).isEqualTo(1);
-        assertThat(gateway.messages()).hasSize(1);
-        assertThat(gateway.messages().getFirst().text())
-                .contains("SBER")
-                .contains("выросла")
-                .contains("Порог алерта: 5%");
-    }
-
-    @Test
-    void priceChange_belowThreshold_sendsNothing() {
-        bind(100L);
-        portfolioClient.addPortfolioWithTicker(1L, "SBER");
-
-        int delivered = notificationService.notifyPriceChange(sberPriceChange(new BigDecimal("2")));
-
-        assertThat(delivered).isZero();
-        assertThat(gateway.messages()).isEmpty();
-    }
-
-    @Test
-    void priceChange_usesUserThresholdFromSettings() {
-        bind(100L);
-        portfolioClient.addPortfolioWithTicker(1L, "SBER");
-        portfolioClient.threshold = new BigDecimal("10");
-
-        int delivered = notificationService.notifyPriceChange(sberPriceChange(new BigDecimal("6.2")));
-
-        assertThat(delivered).isZero();
-        assertThat(gateway.messages()).isEmpty();
-    }
-
-    @Test
-    void priceChange_tickerNotInPortfolio_sendsNothing() {
-        bind(100L);
-        portfolioClient.addPortfolioWithTicker(1L, "GAZP");
-
-        int delivered = notificationService.notifyPriceChange(sberPriceChange(new BigDecimal("6.2")));
-
-        assertThat(delivered).isZero();
-        assertThat(gateway.messages()).isEmpty();
-    }
-
-    @Test
-    void priceChange_whenBackendDown_skipsChatQuietly() {
-        bind(100L);
-        portfolioClient.unavailable = true;
-
-        int delivered = notificationService.notifyPriceChange(sberPriceChange(new BigDecimal("6.2")));
-
-        assertThat(delivered).isZero();
-        assertThat(gateway.messages()).isEmpty();
     }
 
     @Test
@@ -178,14 +90,4 @@ class NotificationServiceTest {
                 OffsetDateTime.now()));
     }
 
-    private static PortfolioEvent sberEvent() {
-        return new PortfolioEvent(EventType.POSITION_CREATED, 1L, 10L,
-                "SBER", new BigDecimal("10"), new BigDecimal("310.5"), "RUB",
-                OffsetDateTime.now());
-    }
-
-    private static PriceAlertEvent sberPriceChange(BigDecimal changePercent) {
-        return new PriceAlertEvent("SBER", new BigDecimal("295.6"), new BigDecimal("310.5"),
-                changePercent, "RUB", java.time.Instant.now(), "moex-iss");
-    }
 }

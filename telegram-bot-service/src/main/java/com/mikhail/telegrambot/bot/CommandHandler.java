@@ -1,6 +1,7 @@
 package com.mikhail.telegrambot.bot;
 
 import com.mikhail.telegrambot.binding.BindingService;
+import com.mikhail.telegrambot.binding.PendingLinkStore;
 import com.mikhail.telegrambot.db.ChatBinding;
 import com.mikhail.telegrambot.error.PortfolioServiceUnavailableException;
 import com.mikhail.telegrambot.error.TokenExpiredException;
@@ -13,6 +14,8 @@ import com.mikhail.telegrambot.portfolio.PortfolioInfo;
 import com.mikhail.telegrambot.portfolio.PortfolioMetrics;
 import org.springframework.stereotype.Component;
 
+import java.security.SecureRandom;
+import java.util.Base64;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -35,13 +38,18 @@ public class CommandHandler {
     private final BindingService bindingService;
     private final PortfolioClient portfolioClient;
 
-    public CommandHandler(BindingService bindingService, PortfolioClient portfolioClient) {
+    private static final SecureRandom RANDOM = new SecureRandom();
+    private final PendingLinkStore pendingLinks;
+
+    public CommandHandler(BindingService bindingService, PortfolioClient portfolioClient, PendingLinkStore pendingLinks) {
         this.bindingService = bindingService;
         this.portfolioClient = portfolioClient;
+        this.pendingLinks = pendingLinks;
     }
 
     /** @return ответ в чат; null или пустая строка — отвечать нечего */
     public String handle(BotUpdate update) {
+        if (!update.privateChat() || update.chatId() <= 0) return null;
         String text = update.text() == null ? "" : update.text().trim();
         if (text.isEmpty()) {
             return null;
@@ -51,6 +59,7 @@ public class CommandHandler {
         String argument = parts.length > 1 ? parts[1] : null;
         return switch (command) {
             case "/start" -> start(update.chatId(), argument);
+            case "/linkstatus" -> linkStatus(update.chatId());
             case "/help" -> MessageFormatter.help();
             case "/portfolio" -> portfolio(update.chatId());
             case "/dividends" -> dividends(update.chatId());
@@ -75,28 +84,53 @@ public class CommandHandler {
             return MessageFormatter.linkUsage();
         }
         try {
-            Optional<LinkResult> link = portfolioClient.link(argument);
-            if (link.isEmpty()) {
+            var saved = pendingLinks.find(chatId);
+            if (saved.isPresent()) {
+                String previousProof = saved.get();
+                var resumed = portfolioClient.resume(chatId, previousProof);
+                if (resumed.isPresent()) {
+                    return switch (resumed.get()) {
+                        case PortfolioClient.PendingLink challenge -> confirmationMessage(challenge);
+                        case LinkResult active -> {
+                            bindConfirmed(chatId, previousProof, active);
+                            yield "Чат привязан. Команды: /portfolio, /dividends, /alerts и /unlink.";
+                        }
+                    };
+                }
+                pendingLinks.delete(chatId, previousProof);
+            }
+            byte[] random = new byte[32];
+            RANDOM.nextBytes(random);
+            String proof = Base64.getUrlEncoder().withoutPadding().encodeToString(random);
+            // Persist the recovery proof before making the request so a lost response cannot orphan a pending chat.
+            pendingLinks.save(chatId, proof, java.time.OffsetDateTime.now().plusMinutes(15));
+            var proposed = portfolioClient.propose(argument, chatId, proof);
+            if (proposed.isEmpty()) {
+                pendingLinks.delete(chatId, proof);
                 return MessageFormatter.linkInvalid();
             }
-            LinkResult result = link.get();
-            bindingService.bind(chatId, result);
-            return MessageFormatter.bound(result.email(), result.priceAlertThreshold());
+            var challenge = proposed.get();
+            pendingLinks.save(chatId, proof, challenge.expiresAt());
+            return confirmationMessage(challenge);
+        } catch (TokenExpiredException e) {
+            return "Прежняя попытка истекла. Выполните /unlink, затем получите новый код на сайте.";
         } catch (PortfolioServiceUnavailableException e) {
             return MessageFormatter.backendUnavailable();
         }
     }
 
+    private static String confirmationMessage(PortfolioClient.PendingLink challenge) {
+        return "Код подтверждения: " + challenge.confirmationCode()
+                + "\nВведите его в Настройках на сайте. Затем можно пользоваться ботом.";
+    }
+
     private String portfolio(long chatId) {
-        Optional<ChatBinding> binding = bindingService.find(chatId);
-        if (binding.isEmpty()) {
-            return MessageFormatter.notBound();
-        }
         try {
-            String token = binding.get().token();
+            var binding = activeBinding(chatId);
+            if (binding.isEmpty()) return MessageFormatter.notBound();
             List<PortfolioMetrics> metrics = new ArrayList<>();
-            for (PortfolioInfo portfolio : portfolioClient.listPortfolios(token)) {
-                portfolioClient.metrics(token, portfolio.id()).ifPresent(metrics::add);
+            for (PortfolioInfo portfolio : portfolioClient.listPortfolios(binding.get())) {
+                portfolioClient.metrics(binding.get(), portfolio.id()).ifPresent(metrics::add);
             }
             return MessageFormatter.portfolioSummary(metrics);
         } catch (TokenExpiredException e) {
@@ -107,16 +141,13 @@ public class CommandHandler {
     }
 
     private String dividends(long chatId) {
-        Optional<ChatBinding> binding = bindingService.find(chatId);
-        if (binding.isEmpty()) {
-            return MessageFormatter.notBound();
-        }
         try {
-            String token = binding.get().token();
+            var binding = activeBinding(chatId);
+            if (binding.isEmpty()) return MessageFormatter.notBound();
             List<DividendItem> items = new ArrayList<>();
             boolean marketDataAvailable = true;
-            for (PortfolioInfo portfolio : portfolioClient.listPortfolios(token)) {
-                DividendCalendar calendar = portfolioClient.dividendCalendar(token, portfolio.id());
+            for (PortfolioInfo portfolio : portfolioClient.listPortfolios(binding.get())) {
+                DividendCalendar calendar = portfolioClient.dividendCalendar(binding.get(), portfolio.id());
                 // если источник данных по любому портфелю недоступен — ответ честно помечается
                 marketDataAvailable = marketDataAvailable && calendar.marketDataAvailable();
                 items.addAll(calendar.items());
@@ -136,10 +167,17 @@ public class CommandHandler {
         if (enabled == null) {
             return "Использование: /alerts on или /alerts off";
         }
-        if (!bindingService.setAlertsEnabled(chatId, enabled)) {
-            return MessageFormatter.notBound();
+        try {
+            var binding = activeBinding(chatId);
+            if (binding.isEmpty()) return MessageFormatter.notBound();
+            portfolioClient.priceAlertThreshold(binding.get());
+            return bindingService.setAlertsEnabled(chatId, enabled)
+                    ? MessageFormatter.alertsState(enabled) : MessageFormatter.notBound();
+        } catch (TokenExpiredException e) {
+            return MessageFormatter.tokenExpired();
+        } catch (PortfolioServiceUnavailableException e) {
+            return MessageFormatter.backendUnavailable();
         }
-        return MessageFormatter.alertsState(enabled);
     }
 
     /** @return true/false для on/off; null — аргумент не распознан */
@@ -154,9 +192,71 @@ public class CommandHandler {
         };
     }
 
+    private String linkStatus(long chatId) {
+        try {
+            var active = activeBinding(chatId);
+            if (active.isPresent()) {
+                portfolioClient.priceAlertThreshold(active.get());
+                return "Чат привязан. Команды: /portfolio, /dividends, /alerts и /unlink.";
+            }
+            if (pendingLinks.find(chatId).isPresent()) return "Ожидается подтверждение на сайте.";
+            return MessageFormatter.notBound();
+        } catch (TokenExpiredException e) {
+            return MessageFormatter.tokenExpired();
+        } catch (PortfolioServiceUnavailableException e) {
+            return MessageFormatter.backendUnavailable();
+        }
+    }
+
+    // Runs on the same UpdatePoller loop as commands to avoid races against local /unlink.
+    public void completeConfirmedLinks() {
+        for (long chatId : pendingLinks.dueChats(4)) {
+            try {
+                pendingLinks.markChecked(chatId);
+                activeBinding(chatId);
+            } catch (TokenExpiredException ignored) {
+                // A gone intent or bad workload identity cannot create a local binding.
+            } catch (PortfolioServiceUnavailableException e) {
+                return;
+            }
+        }
+    }
+
+    private Optional<ChatBinding> activeBinding(long chatId) {
+        var pending = pendingLinks.find(chatId);
+        if (pending.isPresent()) {
+            var result = portfolioClient.result(chatId, pending.get());
+            if (result.isPresent()) {
+                return Optional.of(bindConfirmed(chatId, pending.get(), result.get()));
+            }
+        }
+        return bindingService.find(chatId);
+    }
+
+    private ChatBinding bindConfirmed(long chatId, String proof, LinkResult active) {
+        var binding = bindingService.bind(chatId, active);
+        pendingLinks.delete(chatId, proof);
+        return binding;
+    }
+
     private String unlink(long chatId) {
-        return bindingService.unbind(chatId)
-                ? MessageFormatter.unbound()
-                : MessageFormatter.unbindNothing();
+        try {
+            var pending = pendingLinks.find(chatId);
+            var binding = bindingService.find(chatId);
+            if (pending.isEmpty() && binding.isEmpty()) return MessageFormatter.unbindNothing();
+            if (pending.isPresent()) {
+                portfolioClient.cancel(chatId, pending.get());
+                pendingLinks.delete(chatId, pending.get());
+            }
+            if (binding.isPresent()) {
+                if (!binding.get().hasLegacyJwt()) portfolioClient.revoke(binding.get());
+                bindingService.unbind(chatId);
+            }
+            return MessageFormatter.unbound();
+        } catch (TokenExpiredException e) {
+            return MessageFormatter.tokenExpired();
+        } catch (PortfolioServiceUnavailableException e) {
+            return MessageFormatter.backendUnavailable();
+        }
     }
 }

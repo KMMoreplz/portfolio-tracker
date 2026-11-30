@@ -10,6 +10,8 @@ import org.springframework.security.config.http.SessionCreationPolicy;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
+import org.springframework.security.oauth2.jwt.JwtValidators;
+import org.springframework.security.oauth2.jwt.JwtClaimValidator;
 import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
 import org.springframework.security.oauth2.jose.jws.MacAlgorithm;
 import org.springframework.security.config.Customizer;
@@ -40,8 +42,11 @@ public class SecurityConfig {
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(HttpMethod.POST, "/api/auth/register", "/api/auth/login").permitAll()
-                        // привязка Telegram-бота по одноразовому коду: секретность — сам код
-                        .requestMatchers(HttpMethod.POST, "/api/telegram/link").permitAll()
+                        // The Telegram workload interceptor requires its own key on these exact routes.
+                        .requestMatchers(HttpMethod.POST, "/api/telegram/link", "/api/telegram/result",
+                                "/api/telegram/resume", "/api/telegram/unlink", "/api/telegram/cancel").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/api/telegram/portfolios", "/api/telegram/settings",
+                                "/api/telegram/portfolios/*/metrics", "/api/telegram/portfolios/*/dividend-calendar").permitAll()
                         .requestMatchers("/", "/app.js", "/styles.css", "/favicon.ico", "/error").permitAll()
                         .anyRequest().authenticated())
                 .exceptionHandling(ex -> ex
@@ -57,9 +62,12 @@ public class SecurityConfig {
     /** Декодер входящих токенов: тот же секрет HS256, что и у {@link JwtService}. */
     @Bean
     JwtDecoder jwtDecoder(JwtService jwtService) {
-        return NimbusJwtDecoder.withSecretKey(jwtService.signingKey())
+        NimbusJwtDecoder decoder = NimbusJwtDecoder.withSecretKey(jwtService.signingKey())
                 .macAlgorithm(MacAlgorithm.HS256)
                 .build();
+        decoder.setJwtValidator(JwtValidators.createDefaultWithValidators(
+                new JwtClaimValidator<java.util.List<String>>("aud", aud -> aud != null && aud.contains("portfolio-web"))));
+        return decoder;
     }
 
     @Bean

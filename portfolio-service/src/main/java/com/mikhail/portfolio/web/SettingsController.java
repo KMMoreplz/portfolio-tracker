@@ -1,9 +1,12 @@
 package com.mikhail.portfolio.web;
 
 import com.mikhail.portfolio.service.SettingsService;
+import com.mikhail.portfolio.service.TelegramLinkService;
 import jakarta.validation.Valid;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.http.CacheControl;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
@@ -20,25 +23,46 @@ import org.springframework.web.bind.annotation.RestController;
 public class SettingsController {
 
     private final SettingsService settingsService;
+    private final TelegramLinkService telegramLinks;
 
-    public SettingsController(SettingsService settingsService) {
+    public SettingsController(SettingsService settingsService, TelegramLinkService telegramLinks) {
         this.settingsService = settingsService;
+        this.telegramLinks = telegramLinks;
     }
 
     @GetMapping
     public SettingsDto get(@AuthenticationPrincipal Jwt jwt) {
-        return settingsService.get(settingsService.requireUser(jwt.getSubject()));
+        return settingsService.get(settingsService.requireUser(PortfolioPrincipal.ownerIdentity(jwt)));
     }
 
     @PutMapping
     public SettingsDto update(@AuthenticationPrincipal Jwt jwt,
                               @Valid @RequestBody UpdateSettingsRequestDto dto) {
-        return settingsService.update(settingsService.requireUser(jwt.getSubject()), dto);
+        return settingsService.update(settingsService.requireUser(PortfolioPrincipal.ownerIdentity(jwt)), dto);
     }
 
     /** Выдаёт одноразовый код: повторный вызов заменяет прежний код новым. */
     @PostMapping("/telegram/link-code")
-    public SettingsDto generateLinkCode(@AuthenticationPrincipal Jwt jwt) {
-        return settingsService.generateLinkCode(settingsService.requireUser(jwt.getSubject()));
+    public ResponseEntity<SettingsDto> generateLinkCode(@AuthenticationPrincipal Jwt jwt) {
+        var user = settingsService.requireUser(PortfolioPrincipal.ownerIdentity(jwt));
+        var code = telegramLinks.issue(user.getId());
+        var dto = new SettingsDto(settingsService.get(user).priceAlertThreshold(), code.code(), code.expiresAt());
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(dto);
+    }
+
+    @PostMapping("/telegram/confirm")
+    public ResponseEntity<Void> confirm(@AuthenticationPrincipal Jwt jwt, @Valid @RequestBody Confirmation dto) {
+        var user = settingsService.requireUser(PortfolioPrincipal.ownerIdentity(jwt));
+        try {
+            telegramLinks.confirm(user.getId(), dto.code());
+        } catch (com.mikhail.portfolio.error.InvalidLinkCodeException ignored) {
+            throw new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.BAD_REQUEST, "Код подтверждения не подходит или истёк");
+        }
+        return ResponseEntity.noContent().cacheControl(CacheControl.noStore()).build();
+    }
+
+    public record Confirmation(@jakarta.validation.constraints.NotBlank
+                               @jakarta.validation.constraints.Pattern(regexp = "[0-9]{6}") String code) {
     }
 }

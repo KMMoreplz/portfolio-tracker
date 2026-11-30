@@ -48,7 +48,7 @@ public class PositionController {
                                            @Valid @RequestBody CreatePositionRequestDto dto,
                                            UriComponentsBuilder uriBuilder) {
         Position created = positionService.add(ownerIdentity(jwt), portfolioId, dto);
-        eventPublisher.publish(NotificationEvent.positionCreated(created));
+        eventPublisher.publish(NotificationEvent.positionCreated(created, ownerIdentity(jwt).userId()));
         URI location = uriBuilder
                 .path("/api/portfolios/{portfolioId}/positions/{positionId}")
                 .buildAndExpand(portfolioId, created.getId())
@@ -65,7 +65,7 @@ public class PositionController {
     public PositionDto update(@AuthenticationPrincipal Jwt jwt, @PathVariable Long portfolioId, @PathVariable Long positionId,
                               @Valid @RequestBody UpdatePositionRequestDto dto) {
         Position updated = positionService.update(ownerIdentity(jwt), portfolioId, positionId, dto);
-        eventPublisher.publish(NotificationEvent.positionUpdated(updated));
+        eventPublisher.publish(NotificationEvent.positionUpdated(updated, ownerIdentity(jwt).userId()));
         return PositionDto.from(updated);
     }
 
@@ -73,6 +73,6 @@ public class PositionController {
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void delete(@AuthenticationPrincipal Jwt jwt, @PathVariable Long portfolioId, @PathVariable Long positionId) {
         Position deleted = positionService.delete(ownerIdentity(jwt), portfolioId, positionId);
-        eventPublisher.publish(NotificationEvent.positionDeleted(deleted));
+        eventPublisher.publish(NotificationEvent.positionDeleted(deleted, ownerIdentity(jwt).userId()));
     }
 }

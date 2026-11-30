@@ -43,7 +43,7 @@ public class PortfolioController {
                                                @Valid @RequestBody CreatePortfolioRequestDto dto,
                                                UriComponentsBuilder uriBuilder) {
         Portfolio created = portfolioService.create(ownerIdentity(jwt), dto);
-        eventPublisher.publish(NotificationEvent.portfolioCreated(created));
+        eventPublisher.publish(NotificationEvent.portfolioCreated(created, ownerIdentity(jwt).userId()));
         URI location = uriBuilder.path("/api/portfolios/{id}").buildAndExpand(created.getId()).toUri();
         return ResponseEntity.created(location).body(PortfolioDto.from(created));
     }
@@ -68,6 +68,6 @@ public class PortfolioController {
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void delete(@AuthenticationPrincipal Jwt jwt, @PathVariable Long id) {
         Portfolio deleted = portfolioService.delete(ownerIdentity(jwt), id);
-        eventPublisher.publish(NotificationEvent.portfolioDeleted(deleted));
+        eventPublisher.publish(NotificationEvent.portfolioDeleted(deleted, ownerIdentity(jwt).userId()));
     }
 }

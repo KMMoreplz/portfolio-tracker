@@ -43,7 +43,10 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * Интеграционные тесты market-data-service: настоящая PostgreSQL в Testcontainers
  * и WireMock вместо внешних API (T-Invest, MOEX ISS, smart-lab, RSS, вебхук).
  */
-@SpringBootTest
+@SpringBootTest(properties = {
+        "e1.market.operations-key=synthetic-market-ops-fixture",
+        "e1.telegram.market-events-key=synthetic-market-events-fixture"
+})
 @AutoConfigureMockMvc
 @Testcontainers
 class MarketDataServiceIntegrationTest {
@@ -115,11 +118,25 @@ class MarketDataServiceIntegrationTest {
     }
 
     @Test
+    void trackedUniverseAndAdministrativeWritesRequireMarketOperationsIdentity() throws Exception {
+        mockMvc.perform(get("/api/tickers")).andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/api/quotes")).andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/api/quotes").param("tickers", ", ,")).andExpect(status().isUnauthorized());
+        mockMvc.perform(post("/api/refresh").header("X-Service-Key", "synthetic-event-fixture"))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(post("/api/tickers").contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(delete("/api/tickers/LKOH")).andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/api/tickers").header("X-Service-Key", "synthetic-market-ops-fixture"))
+                .andExpect(status().isOk());
+    }
+
+    @Test
     void refresh_savesQuotesFromTInvest_andApiReturnsThem() throws Exception {
         stubInstrument("SBER");
         stubLastPrice("SBER", "300", 500_000_000L, Instant.now());
 
-        mockMvc.perform(post("/api/refresh"))
+        mockMvc.perform(post("/api/refresh").header("X-Service-Key", "synthetic-market-ops-fixture"))
                 .andExpect(status().isAccepted())
                 .andExpect(jsonPath("$.refreshed").isArray());
 
@@ -288,29 +305,31 @@ class MarketDataServiceIntegrationTest {
         stubInstrument("SBER");
         stubLastPrice("SBER", "200", 0L, Instant.now());
 
-        mockMvc.perform(post("/api/refresh"))
+        mockMvc.perform(post("/api/refresh").header("X-Service-Key", "synthetic-market-ops-fixture"))
                 .andExpect(status().isAccepted());
 
         await().atMost(java.time.Duration.ofSeconds(5)).until(() ->
-                wireMock.findAll(postRequestedFor(WireMock.urlEqualTo("/webhook"))).size() >= 1);
+                wireMock.findAll(postRequestedFor(WireMock.urlEqualTo("/webhook"))
+                        .withHeader("X-Service-Key", WireMock.equalTo("synthetic-market-events-fixture"))).size() >= 1);
 
-        String body = wireMock.findAll(postRequestedFor(WireMock.urlEqualTo("/webhook"))).get(0)
+        String body = wireMock.findAll(postRequestedFor(WireMock.urlEqualTo("/webhook"))
+                        .withHeader("X-Service-Key", WireMock.equalTo("synthetic-market-events-fixture"))).get(0)
                 .getBodyAsString();
         assertThat(body).contains("PRICE_CHANGED").contains("\"ticker\":\"SBER\"");
     }
 
     @Test
     void trackedTickers_canBeAddedAndRemoved() throws Exception {
-        mockMvc.perform(post("/api/tickers")
+        mockMvc.perform(post("/api/tickers").header("X-Service-Key", "synthetic-market-ops-fixture")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"tickers\":[\"LKOH\"]}"))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$").value(org.hamcrest.Matchers.hasItem("LKOH")));
 
-        mockMvc.perform(delete("/api/tickers/LKOH"))
+        mockMvc.perform(delete("/api/tickers/LKOH").header("X-Service-Key", "synthetic-market-ops-fixture"))
                 .andExpect(status().isNoContent());
 
-        mockMvc.perform(get("/api/tickers"))
+        mockMvc.perform(get("/api/tickers").header("X-Service-Key", "synthetic-market-ops-fixture"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$").value(org.hamcrest.Matchers.not(
                         org.hamcrest.Matchers.hasItem("LKOH"))));

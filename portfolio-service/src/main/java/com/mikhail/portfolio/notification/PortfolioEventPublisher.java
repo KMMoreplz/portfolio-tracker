@@ -22,11 +22,14 @@ public class PortfolioEventPublisher {
 
     private final String webhookUrl;
     private final RestClient restClient;
+    private final String serviceKey;
 
     public PortfolioEventPublisher(RestClient.Builder restClientBuilder,
-                                   @Value("${notifications.webhook-url:}") String webhookUrl) {
+                                   @Value("${notifications.webhook-url:}") String webhookUrl,
+                                   @Value("${e1.telegram.portfolio-events-key:${PORTFOLIO_EVENTS_KEY:}}") String serviceKey) {
         this.webhookUrl = webhookUrl == null || webhookUrl.isBlank() ? null : webhookUrl.trim();
-        this.restClient = this.webhookUrl == null ? null : restClientBuilder.build();
+        this.serviceKey = serviceKey;
+        this.restClient = this.webhookUrl == null || serviceKey.isBlank() ? null : restClientBuilder.build();
     }
 
     /** Отправляет событие; при выключенном вебхуке или сбое сети не бросает исключений. */
@@ -38,12 +41,13 @@ public class PortfolioEventPublisher {
             restClient.post()
                     .uri(webhookUrl)
                     .contentType(MediaType.APPLICATION_JSON)
+                    .header("X-Service-Key", serviceKey)
                     .body(event)
                     .retrieve()
                     .toBodilessEntity();
         } catch (RestClientException e) {
             log.warn("Не удалось отправить событие {} для портфеля {}: {}",
-                    event.eventType(), event.portfolioId(), e.getMessage());
+                    event.eventType(), event.portfolioId(), e.getClass().getSimpleName());
         }
     }
 }

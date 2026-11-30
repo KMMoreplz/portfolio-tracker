@@ -18,7 +18,7 @@ class MessageFormatterTest {
     void formatEvent_positionCreated_includesTickerAndQuantity() {
         PortfolioEvent event = new PortfolioEvent(EventType.POSITION_CREATED, 7L, 3L,
                 "SBER", new BigDecimal("10.00000000"), new BigDecimal("310.50000000"),
-                "RUB", OffsetDateTime.now());
+                "RUB", OffsetDateTime.now(), 7L);
 
         String text = MessageFormatter.formatEvent(event);
 
@@ -28,7 +28,7 @@ class MessageFormatterTest {
     @Test
     void formatEvent_positionUpdated_withoutQuantity_formatsWithoutDetails() {
         PortfolioEvent event = new PortfolioEvent(EventType.POSITION_UPDATED, 7L, 3L,
-                "SBER", null, null, null, OffsetDateTime.now());
+                "SBER", null, null, null, OffsetDateTime.now(), 7L);
 
         String text = MessageFormatter.formatEvent(event);
 
@@ -38,7 +38,7 @@ class MessageFormatterTest {
     @Test
     void formatEvent_portfolioDeleted_mentionsOnlyPortfolio() {
         PortfolioEvent event = new PortfolioEvent(EventType.PORTFOLIO_DELETED, 7L,
-                null, null, null, null, null, OffsetDateTime.now());
+                null, null, null, null, null, OffsetDateTime.now(), 7L);
 
         String text = MessageFormatter.formatEvent(event);
 

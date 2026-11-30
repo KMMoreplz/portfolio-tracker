@@ -16,6 +16,7 @@ public record PortfolioEvent(
         BigDecimal quantity,
         BigDecimal averagePrice,
         String currency,
-        OffsetDateTime occurredAt
+        OffsetDateTime occurredAt,
+        long ownerId
 ) {
 }

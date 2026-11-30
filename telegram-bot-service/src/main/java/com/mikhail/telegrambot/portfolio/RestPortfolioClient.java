@@ -1,9 +1,13 @@
 package com.mikhail.telegrambot.portfolio;
 
+import com.mikhail.telegrambot.db.ChatBinding;
 import com.mikhail.telegrambot.error.PortfolioServiceUnavailableException;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import com.mikhail.telegrambot.error.TokenExpiredException;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
+import java.net.http.HttpClient;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClient;
@@ -14,6 +18,7 @@ import tools.jackson.databind.ObjectMapper;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.LocalDate;
+import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -30,48 +35,134 @@ public class RestPortfolioClient implements PortfolioClient {
 
     private final RestClient restClient;
     private final ObjectMapper objectMapper;
+    private final boolean workloadConfigured;
 
     public RestPortfolioClient(
             @Value("${portfolio-service.base-url:http://localhost:8080}") String baseUrl,
+            @Value("${e1.telegram.workload-key:${TELEGRAM_WORKLOAD_KEY:}}") String workloadKey,
             ObjectMapper objectMapper) {
-        SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
-        requestFactory.setConnectTimeout(Duration.ofSeconds(3));
-        requestFactory.setReadTimeout(Duration.ofSeconds(10));
+        var client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3))
+                .followRedirects(HttpClient.Redirect.NEVER).build();
+        var requestFactory = new JdkClientHttpRequestFactory(client);
+        requestFactory.setReadTimeout(Duration.ofSeconds(5));
         this.restClient = RestClient.builder()
                 .baseUrl(baseUrl)
+                .defaultHeader("X-Service-Key", workloadKey)
                 .requestFactory(requestFactory)
                 .build();
         this.objectMapper = objectMapper;
+        this.workloadConfigured = !workloadKey.isBlank();
     }
 
     @Override
-    public Optional<LinkResult> link(String code) {
+    public Optional<PendingLink> propose(String code, long chatId, String proof) {
         try {
-            String body = restClient.post()
-                    .uri("/api/telegram/link")
-                    .body(Map.of("code", code))
-                    .retrieve()
-                    .body(String.class);
-            JsonNode node = objectMapper.readTree(body);
-            return Optional.of(new LinkResult(
-                    node.path("userId").asLong(),
-                    node.path("email").asText(),
-                    node.path("token").asText(),
-                    node.path("expiresInSeconds").asLong(),
-                    nullableDecimal(node, "priceAlertThreshold")));
-        } catch (HttpClientErrorException.Unauthorized e) {
+            var response = post("/link", Map.of("code", code, "chatId", chatId, "proof", proof));
+            if (response.getStatusCode().value() != 202) throw unavailable();
+            return Optional.of(readPending(response.getBody()));
+        } catch (HttpClientErrorException.Unauthorized | HttpClientErrorException.TooManyRequests e) {
             return Optional.empty();
-        } catch (RestClientException e) {
-            throw new PortfolioServiceUnavailableException("portfolio-service недоступен", e);
         } catch (RuntimeException e) {
-            throw new PortfolioServiceUnavailableException(
-                    "portfolio-service вернул некорректный ответ", e);
+            throw unavailable();
         }
     }
 
     @Override
-    public List<PortfolioInfo> listPortfolios(String token) {
-        JsonNode array = parseArray(get("/api/portfolios", token), "/api/portfolios");
+    public Optional<LinkResult> result(long chatId, String proof) {
+        try {
+            var response = post("/result", Map.of("chatId", chatId, "proof", proof));
+            if (response.getStatusCode().value() == 202) return Optional.empty();
+            if (response.getStatusCode().value() != 200) throw unavailable();
+            return Optional.of(readActive(response.getBody()));
+        } catch (HttpClientErrorException.Unauthorized e) {
+            throw new TokenExpiredException();
+        } catch (RuntimeException e) {
+            throw unavailable();
+        }
+    }
+
+    @Override
+    public Optional<Resume> resume(long chatId, String proof) {
+        try {
+            var response = post("/resume", Map.of("chatId", chatId, "proof", proof));
+            return switch (response.getStatusCode().value()) {
+                case 202 -> Optional.of(readPending(response.getBody()));
+                case 200 -> Optional.of(readActive(response.getBody()));
+                default -> throw unavailable();
+            };
+        } catch (HttpClientErrorException.NotFound e) {
+            if (isAbsentAttempt(e.getResponseBodyAsString())) return Optional.empty();
+            throw unavailable();
+        } catch (RuntimeException e) {
+            throw unavailable();
+        }
+    }
+
+    private boolean isAbsentAttempt(String body) {
+        if (body.isBlank()) return false;
+        try {
+            return "absent".equals(objectMapper.readTree(body).path("state").asText());
+        } catch (tools.jackson.core.JacksonException e) {
+            return false;
+        }
+    }
+
+    private PendingLink readPending(String body) {
+        JsonNode node = objectMapper.readTree(body);
+        String challenge = node.path("confirmationCode").asText();
+        if (!challenge.matches("[0-9]{6}")) throw unavailable();
+        return new PendingLink(challenge, OffsetDateTime.parse(node.path("expiresAt").asText()));
+    }
+
+    private LinkResult readActive(String body) {
+        JsonNode node = objectMapper.readTree(body);
+        String grant = node.path("token").asText();
+        long owner = node.path("userId").asLong();
+        String email = node.path("email").asText();
+        if (!grant.matches("[0-9a-f]{64}") || owner <= 0 || email.isBlank()) throw unavailable();
+        return new LinkResult(owner, email, grant, 0, null);
+    }
+
+    @Override
+    public void cancel(long chatId, String proof) {
+        try {
+            if (post("/cancel", Map.of("chatId", chatId, "proof", proof)).getStatusCode().value() != 204) {
+                throw unavailable();
+            }
+        } catch (RuntimeException e) {
+            throw unavailable();
+        }
+    }
+
+    @Override
+    public void revoke(ChatBinding binding) {
+        try {
+            requireWorkload();
+            var response = restClient.post().uri("/api/telegram/unlink")
+                    .headers(h -> grantHeaders(h, binding)).retrieve().toBodilessEntity();
+            if (response.getStatusCode().value() != 204) throw unavailable();
+        } catch (RuntimeException e) {
+            throw unavailable();
+        }
+    }
+
+    private ResponseEntity<String> post(String path, Map<String, ?> body) {
+        requireWorkload();
+        return restClient.post().uri("/api/telegram" + path).contentType(MediaType.APPLICATION_JSON)
+                .body(body).retrieve().toEntity(String.class);
+    }
+
+    private void requireWorkload() {
+        if (!workloadConfigured) throw unavailable();
+    }
+
+    private static PortfolioServiceUnavailableException unavailable() {
+        return new PortfolioServiceUnavailableException("portfolio-service недоступен или отклонил запрос", null);
+    }
+
+    @Override
+    public List<PortfolioInfo> listPortfolios(ChatBinding binding) {
+        JsonNode array = parseArray(get("/api/telegram/portfolios", binding), "/api/telegram/portfolios");
         List<PortfolioInfo> portfolios = new ArrayList<>();
         for (JsonNode node : array) {
             portfolios.add(new PortfolioInfo(
@@ -83,9 +174,9 @@ public class RestPortfolioClient implements PortfolioClient {
     }
 
     @Override
-    public Optional<PortfolioMetrics> metrics(String token, long portfolioId) {
+    public Optional<PortfolioMetrics> metrics(ChatBinding binding, long portfolioId) {
         JsonNode node = objectMapper.readTree(
-                get("/api/portfolios/" + portfolioId + "/metrics", token));
+                get("/api/telegram/portfolios/" + portfolioId + "/metrics", binding));
         List<PositionValue> positions = new ArrayList<>();
         for (JsonNode position : node.path("positions")) {
             positions.add(new PositionValue(
@@ -109,9 +200,9 @@ public class RestPortfolioClient implements PortfolioClient {
     }
 
     @Override
-    public DividendCalendar dividendCalendar(String token, long portfolioId) {
+    public DividendCalendar dividendCalendar(ChatBinding binding, long portfolioId) {
         JsonNode node = objectMapper.readTree(
-                get("/api/portfolios/" + portfolioId + "/dividend-calendar", token));
+                get("/api/telegram/portfolios/" + portfolioId + "/dividend-calendar", binding));
         List<DividendItem> items = new ArrayList<>();
         for (JsonNode item : node.path("items")) {
             items.add(new DividendItem(
@@ -132,25 +223,31 @@ public class RestPortfolioClient implements PortfolioClient {
     }
 
     @Override
-    public Optional<BigDecimal> priceAlertThreshold(String token) {
-        JsonNode node = objectMapper.readTree(get("/api/settings", token));
+    public Optional<BigDecimal> priceAlertThreshold(ChatBinding binding) {
+        JsonNode node = objectMapper.readTree(get("/api/telegram/settings", binding));
         return Optional.ofNullable(nullableDecimal(node, "priceAlertThreshold"));
     }
 
-    private String get(String uri, String token) {
+    private String get(String uri, ChatBinding binding) {
         try {
-            return restClient.get()
-                    .uri(uri)
-                    .header("Authorization", "Bearer " + token)
-                    .retrieve()
-                    .body(String.class);
+            requireWorkload();
+            var response = restClient.get().uri(uri).headers(h -> grantHeaders(h, binding))
+                    .retrieve().toEntity(String.class);
+            if (response.getStatusCode().value() != 200 || response.getBody() == null) throw unavailable();
+            return response.getBody();
         } catch (HttpClientErrorException.Unauthorized | HttpClientErrorException.Forbidden e) {
             throw new TokenExpiredException();
         } catch (HttpClientErrorException.NotFound e) {
-            throw new PortfolioServiceUnavailableException("portfolio-service: ресурс не найден", e);
+            throw new PortfolioServiceUnavailableException("portfolio-service: ресурс не найден", null);
         } catch (RestClientException e) {
-            throw new PortfolioServiceUnavailableException("portfolio-service недоступен", e);
+            throw unavailable();
         }
+    }
+
+    private static void grantHeaders(org.springframework.http.HttpHeaders headers, ChatBinding binding) {
+        if (binding.token() == null || !binding.token().matches("[0-9a-f]{64}")) throw new TokenExpiredException();
+        headers.set("X-Telegram-Chat-Id", Long.toString(binding.chatId()));
+        headers.set("X-Telegram-Grant", binding.token());
     }
 
     private JsonNode parseArray(String body, String uri) {

@@ -114,20 +114,18 @@ class SettingsApiIntegrationTest {
     }
 
     @Test
-    void linkCode_generatedWithExpiryAndPersisted() throws Exception {
+    void linkCode_generatedWithExpiryButNotDisclosedBySettingsRead() throws Exception {
         MvcResult generated = mockMvc.perform(post("/api/settings/telegram/link-code")
                         .header(HttpHeaders.AUTHORIZATION, bearer()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.telegramLinkCode").value(matchesPattern("\\d{6}")))
                 .andExpect(jsonPath("$.telegramLinkCodeExpiresAt").isNotEmpty())
                 .andReturn();
-        String code = objectMapper.readTree(generated.getResponse().getContentAsString())
-                .get("telegramLinkCode").asString();
-
-        // код сохранён и читается через GET, пока не истёк
+        org.assertj.core.api.Assertions.assertThat(generated.getResponse().getHeader("Cache-Control"))
+                .isEqualTo("no-store");
         mockMvc.perform(get("/api/settings").header(HttpHeaders.AUTHORIZATION, bearer()))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.telegramLinkCode").value(code));
+                .andExpect(jsonPath("$.telegramLinkCode").value(nullValue()));
 
         // повторный запрос выдаёт новый код (прежний перестаёт действовать)
         mockMvc.perform(post("/api/settings/telegram/link-code")

@@ -33,7 +33,15 @@ class CommandHandlerTest {
     void setUp() {
         portfolioClient = new StubPortfolioClient();
         bindingService = new BindingService(new InMemoryBindingStore());
-        commandHandler = new CommandHandler(bindingService, portfolioClient);
+        var pending = new java.util.HashMap<Long, String>();
+        commandHandler = new CommandHandler(bindingService, portfolioClient,
+                new com.mikhail.telegrambot.binding.PendingLinkStore() {
+                    public void save(long chat, String proof, java.time.OffsetDateTime expires) { pending.put(chat, proof); }
+                    public java.util.Optional<String> find(long chat) { return java.util.Optional.ofNullable(pending.get(chat)); }
+                    public void delete(long chat, String proof) { pending.remove(chat, proof); }
+                    public List<Long> dueChats(int limit) { return pending.keySet().stream().limit(limit).toList(); }
+                    public void markChecked(long chat) { }
+                });
     }
 
     @Test
@@ -56,13 +64,16 @@ class CommandHandlerTest {
     }
 
     @Test
-    void startWithValidCode_bindsChat() {
-        portfolioClient.linkResult = new LinkResult(7L, "user@example.com", "jwt-token", 2592000,
-                new BigDecimal("5"));
-
+    void startShowsChallengeAndBindsOnlyAfterBackendConfirms() {
+        portfolioClient.challenge = new com.mikhail.telegrambot.portfolio.PortfolioClient.PendingLink(
+                "654321", java.time.OffsetDateTime.now().plusMinutes(15));
         String reply = commandHandler.handle(new BotUpdate(1L, 100L, "/start 123456"));
-
-        assertThat(reply).contains("user@example.com").contains("Уведомления включены");
+        assertThat(reply).contains("654321").doesNotContain("user@example.com");
+        assertThat(bindingService.find(100L)).isEmpty();
+        assertThat(commandHandler.handle(new BotUpdate(2L, 100L, "/linkstatus"))).contains("Ожидается");
+        portfolioClient.linkResult = new LinkResult(7L, "user@example.com", "jwt-token", 2592000, null);
+        commandHandler.completeConfirmedLinks();
+        assertThat(commandHandler.handle(new BotUpdate(3L, 100L, "/linkstatus"))).contains("Чат привязан");
         assertThat(bindingService.find(100L)).isPresent();
         assertThat(bindingService.find(100L).get().token()).isEqualTo("jwt-token");
         assertThat(bindingService.find(100L).get().userId()).isEqualTo(7L);
@@ -200,6 +211,24 @@ class CommandHandlerTest {
         String reply = commandHandler.handle(new BotUpdate(1L, 100L, "/zzz"));
 
         assertThat(reply).contains("/help");
+    }
+
+    @Test
+    void wrongChatTypeNeverStartsLinking() {
+        portfolioClient.challenge = new com.mikhail.telegrambot.portfolio.PortfolioClient.PendingLink(
+                "654321", java.time.OffsetDateTime.now().plusMinutes(15));
+        assertThat(commandHandler.handle(new BotUpdate(1L, -100L, "/start 123456"))).isNull();
+        assertThat(commandHandler.handle(new BotUpdate(2L, 100L, "/start 123456", false))).isNull();
+        assertThat(bindingService.find(-100L)).isEmpty();
+    }
+
+    @Test
+    void unlinkWhileAuthorityIsUnavailableDoesNotClaimSuccessOrEraseLocalBinding() {
+        bindDefault();
+        portfolioClient.unavailable = true;
+        String reply = commandHandler.handle(new BotUpdate(1L, 100L, "/unlink"));
+        assertThat(reply).contains("временно недоступен");
+        assertThat(bindingService.find(100L)).isPresent();
     }
 
     private void bindDefault() {

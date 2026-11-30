@@ -1,6 +1,8 @@
 package com.mikhail.telegrambot.support;
 
 import com.mikhail.telegrambot.error.PortfolioServiceUnavailableException;
+import com.mikhail.telegrambot.db.ChatBinding;
+import java.time.OffsetDateTime;
 import com.mikhail.telegrambot.error.TokenExpiredException;
 import com.mikhail.telegrambot.portfolio.DividendCalendar;
 import com.mikhail.telegrambot.portfolio.DividendItem;
@@ -24,6 +26,8 @@ import java.util.Optional;
 public class StubPortfolioClient implements PortfolioClient {
 
     public LinkResult linkResult;
+    public PendingLink challenge;
+    public int revocations;
     public boolean linkUnavailable;
     public final List<PortfolioInfo> portfolios = new ArrayList<>();
     public final Map<Long, PortfolioMetrics> metrics = new HashMap<>();
@@ -43,39 +47,63 @@ public class StubPortfolioClient implements PortfolioClient {
     }
 
     @Override
-    public Optional<LinkResult> link(String code) {
+    public Optional<PendingLink> propose(String code, long chatId, String proof) {
         if (linkUnavailable) {
             throw new PortfolioServiceUnavailableException("portfolio-service недоступен", null);
         }
+        return Optional.ofNullable(challenge);
+    }
+
+    @Override
+    public Optional<LinkResult> result(long chatId, String proof) {
+        if (linkUnavailable) throw new PortfolioServiceUnavailableException("portfolio-service недоступен", null);
         return Optional.ofNullable(linkResult);
     }
 
     @Override
-    public List<PortfolioInfo> listPortfolios(String token) {
-        check(token);
+    public Optional<Resume> resume(long chatId, String proof) {
+        if (linkUnavailable) throw new PortfolioServiceUnavailableException("portfolio-service недоступен", null);
+        return linkResult != null ? Optional.of(linkResult) : Optional.ofNullable(challenge);
+    }
+
+    @Override
+    public void revoke(ChatBinding binding) {
+        check();
+        revocations++;
+    }
+
+    @Override
+    public void cancel(long chatId, String proof) {
+        check();
+        revocations++;
+    }
+
+    @Override
+    public List<PortfolioInfo> listPortfolios(ChatBinding binding) {
+        check();
         return List.copyOf(portfolios);
     }
 
     @Override
-    public Optional<PortfolioMetrics> metrics(String token, long portfolioId) {
-        check(token);
+    public Optional<PortfolioMetrics> metrics(ChatBinding binding, long portfolioId) {
+        check();
         return Optional.ofNullable(metrics.get(portfolioId));
     }
 
     @Override
-    public DividendCalendar dividendCalendar(String token, long portfolioId) {
-        check(token);
+    public DividendCalendar dividendCalendar(ChatBinding binding, long portfolioId) {
+        check();
         return calendars.getOrDefault(portfolioId,
                 new DividendCalendar(portfolioId, "RUB", true, List.of()));
     }
 
     @Override
-    public Optional<BigDecimal> priceAlertThreshold(String token) {
-        check(token);
+    public Optional<BigDecimal> priceAlertThreshold(ChatBinding binding) {
+        check();
         return Optional.ofNullable(threshold);
     }
 
-    private void check(String token) {
+    private void check() {
         if (unavailable) {
             throw new PortfolioServiceUnavailableException("portfolio-service недоступен", null);
         }

@@ -4,6 +4,7 @@ import com.mikhail.marketdata.config.MarketDataProperties;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.MediaType;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 import tools.jackson.databind.ObjectMapper;
@@ -27,6 +28,7 @@ public class WebhookPriceEventPublisher implements PriceEventPublisher {
     private final RestClient restClient;
     private final ObjectMapper objectMapper;
     private final String webhookUrl;
+    private final String serviceKey;
     private final ExecutorService executor = Executors.newSingleThreadExecutor(runnable -> {
         Thread thread = new Thread(runnable, "price-event-publisher");
         thread.setDaemon(true);
@@ -36,15 +38,17 @@ public class WebhookPriceEventPublisher implements PriceEventPublisher {
     public WebhookPriceEventPublisher(
             RestClient newsRestClient,
             ObjectMapper objectMapper,
-            MarketDataProperties properties) {
+            MarketDataProperties properties,
+            @Value("${e1.telegram.market-events-key:${MARKET_EVENTS_KEY:}}") String serviceKey) {
         this.restClient = newsRestClient;
         this.objectMapper = objectMapper;
         this.webhookUrl = properties.events().webhookUrl();
+        this.serviceKey = serviceKey;
     }
 
     @Override
     public void publish(PriceChangedEvent event) {
-        if (webhookUrl == null || webhookUrl.isBlank()) {
+        if (webhookUrl == null || webhookUrl.isBlank() || serviceKey.isBlank()) {
             return;
         }
         executor.submit(() -> send(event));
@@ -64,13 +68,14 @@ public class WebhookPriceEventPublisher implements PriceEventPublisher {
             restClient.post()
                     .uri(webhookUrl)
                     .contentType(MediaType.APPLICATION_JSON)
+                    .header("X-Service-Key", serviceKey)
                     .body(objectMapper.writeValueAsString(payload))
                     .retrieve()
                     .toBodilessEntity();
-            log.info("Событие об изменении цены {} опубликовано на {}", event.ticker(), webhookUrl);
+            log.info("Событие об изменении цены {} опубликовано", event.ticker());
         } catch (Exception exception) {
             log.warn("Не удалось опубликовать событие об изменении цены {}: {}",
-                    event.ticker(), exception.getMessage());
+                    event.ticker(), exception.getClass().getSimpleName());
         }
     }
 }

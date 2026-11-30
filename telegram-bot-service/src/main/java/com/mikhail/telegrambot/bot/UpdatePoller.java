@@ -61,6 +61,7 @@ public class UpdatePoller {
                 offset = Math.max(offset, update.updateId() + 1);
                 handleSafely(update);
             }
+            commandHandler.completeConfirmedLinks();
         } catch (JacksonException e) {
             log.warn("Telegram вернул некорректный JSON в getUpdates");
         } catch (RuntimeException e) {

@@ -24,6 +24,7 @@ import static org.springframework.test.web.client.response.MockRestResponseCreat
  */
 class PortfolioEventPublisherTest {
 
+    private static final String KEY = "synthetic-portfolio-event-fixture";
     private static final String WEBHOOK_URL = "http://notifications.local/api/events";
 
     @Test
@@ -32,6 +33,8 @@ class PortfolioEventPublisherTest {
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
         server.expect(requestTo(WEBHOOK_URL))
                 .andExpect(method(HttpMethod.POST))
+                .andExpect(org.springframework.test.web.client.match.MockRestRequestMatchers.header("X-Service-Key", KEY))
+                .andExpect(jsonPath("$.ownerId").value(7))
                 .andExpect(jsonPath("$.eventType").value("POSITION_CREATED"))
                 .andExpect(jsonPath("$.portfolioId").value(1))
                 .andExpect(jsonPath("$.positionId").value(5))
@@ -40,10 +43,10 @@ class PortfolioEventPublisherTest {
                 .andExpect(jsonPath("$.currency").value("RUB"))
                 .andRespond(withSuccess("{\"delivered\":1}", MediaType.APPLICATION_JSON));
 
-        PortfolioEventPublisher publisher = new PortfolioEventPublisher(builder, WEBHOOK_URL);
+        PortfolioEventPublisher publisher = new PortfolioEventPublisher(builder, WEBHOOK_URL, KEY);
         publisher.publish(new NotificationEvent(EventType.POSITION_CREATED, 1L, 5L,
                 "SBER", new BigDecimal("10"), new BigDecimal("310.5"), "RUB",
-                OffsetDateTime.parse("2026-11-10T18:00:00+03:00")));
+                OffsetDateTime.parse("2026-11-10T18:00:00+03:00"), 7L));
 
         server.verify();
     }
@@ -54,9 +57,9 @@ class PortfolioEventPublisherTest {
         // сервер без ожиданий: любой выполненный запрос уронил бы verify()
         MockRestServiceServer server = MockRestServiceServer.bindTo(builder).build();
 
-        PortfolioEventPublisher publisher = new PortfolioEventPublisher(builder, " ");
+        PortfolioEventPublisher publisher = new PortfolioEventPublisher(builder, " ", KEY);
         publisher.publish(new NotificationEvent(EventType.PORTFOLIO_DELETED, 7L,
-                null, null, null, null, null, OffsetDateTime.now()));
+                null, null, null, null, null, OffsetDateTime.now(), 7L));
 
         server.verify();
     }
@@ -66,10 +69,10 @@ class PortfolioEventPublisherTest {
         RestClient.Builder builder = RestClient.builder();
         // несуществующий порт: соединение отклоняется, операция не должна падать
         PortfolioEventPublisher publisher = new PortfolioEventPublisher(
-                builder, "http://localhost:1/api/events");
+                builder, "http://localhost:1/api/events", KEY);
         assertThatNoException().isThrownBy(() ->
                 publisher.publish(new NotificationEvent(EventType.POSITION_CREATED, 1L, 5L,
                         "SBER", new BigDecimal("10"), new BigDecimal("310.5"), "RUB",
-                        OffsetDateTime.now())));
+                        OffsetDateTime.now(), 7L)));
     }
 }

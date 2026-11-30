@@ -30,10 +30,17 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * Telegram не используется — сообщения записывает {@link RecordingTelegramGateway};
  * portfolio-service подменён {@link StubPortfolioClient}.
  */
-@SpringBootTest
+@SpringBootTest(properties = {"e1.telegram.portfolio-events-key=portfolio-fixture",
+        "e1.telegram.market-events-key=market-fixture",
+        "spring.datasource.url=jdbc:h2:mem:e13_bot_integration;DB_CLOSE_DELAY=-1",
+        "spring.datasource.username=sa", "spring.datasource.password=",
+        "telegram.bot-token=", "portfolio-service.base-url=http://127.0.0.1:1"})
 @AutoConfigureMockMvc
 @ActiveProfiles("test")
 class EventApiIntegrationTest {
+
+    private static final String PORTFOLIO_KEY = "portfolio-fixture";
+    private static final String MARKET_KEY = "market-fixture";
 
     @TestConfiguration
     static class RecordingGatewayConfiguration {
@@ -77,59 +84,64 @@ class EventApiIntegrationTest {
     }
 
     @Test
-    void portfolioEvent_deliversFormattedMessageToBoundChats() throws Exception {
-        bindingService.bind(100L, link());
-        bindingService.bind(200L, link());
-
-        mockMvc.perform(post("/api/events")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(eventJson("POSITION_CREATED", 1)))
-                .andExpect(status().isAccepted())
-                .andExpect(jsonPath("$.delivered").value(2));
-
-        assertThat(gateway.messages()).hasSize(2);
-        assertThat(gateway.messages())
-                .allSatisfy(message -> assertThat(message.text()).contains("SBER"));
-    }
-
-    @Test
-    void priceChange_aboveThreshold_deliversAlertToHoldingChat() throws Exception {
-        bindingService.bind(100L, link());
-        portfolioClient.addPortfolioWithTicker(1L, "SBER");
-
-        mockMvc.perform(post("/api/events/price")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(priceJson("6.2"))
-                        )
-                .andExpect(status().isAccepted())
-                .andExpect(jsonPath("$.delivered").value(1));
-
-        assertThat(gateway.messages()).hasSize(1);
-        assertThat(gateway.messages().getFirst().text()).contains("SBER").contains("Порог алерта");
-    }
-
-    @Test
-    void priceChange_belowThreshold_deliversNothing() throws Exception {
-        bindingService.bind(100L, link());
-        portfolioClient.addPortfolioWithTicker(1L, "SBER");
-
-        mockMvc.perform(post("/api/events/price")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(priceJson("2.0")))
-                .andExpect(status().isAccepted())
-                .andExpect(jsonPath("$.delivered").value(0));
-
-        assertThat(gateway.messages()).isEmpty();
-    }
-
-    @Test
     void priceChange_withoutTicker_isRejected() throws Exception {
         mockMvc.perform(post("/api/events/price")
+                        .header("X-Service-Key", MARKET_KEY)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
                                 {"event":"PRICE_CHANGED","newPrice":310.5,"changePercent":6.2}
                                 """))
                 .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void portfolioWebhookWithoutWorkloadKeyIsDenied() throws Exception {
+        bindingService.bind(100L, link());
+        mockMvc.perform(post("/api/events").contentType(MediaType.APPLICATION_JSON)
+                        .content(eventJson("POSITION_CREATED", 1)))
+                .andExpect(status().isUnauthorized());
+        assertThat(gateway.messages()).isEmpty();
+    }
+
+    @Test
+    void marketWebhookRejectsPortfolioWorkloadKeyBeforeParsingBody() throws Exception {
+        mockMvc.perform(post("/api/events/price").header("X-Service-Key", PORTFOLIO_KEY)
+                        .contentType(MediaType.APPLICATION_JSON).content("{"))
+                .andExpect(status().isUnauthorized());
+        assertThat(gateway.messages()).isEmpty();
+    }
+
+    @Test
+    void validLegacyPositionAndQuoteEventsNeverSendTelegramMessages() throws Exception {
+        bindingService.bind(100L, link());
+        portfolioClient.addPortfolioWithTicker(1L, "SBER");
+        mockMvc.perform(post("/api/events").header("X-Service-Key", PORTFOLIO_KEY)
+                        .contentType(MediaType.APPLICATION_JSON).content(eventJson("POSITION_CREATED", 1)))
+                .andExpect(status().isAccepted()).andExpect(jsonPath("$.delivered").value(0));
+        mockMvc.perform(post("/api/events/price").header("X-Service-Key", MARKET_KEY)
+                        .contentType(MediaType.APPLICATION_JSON).content(priceJson("6.2")))
+                .andExpect(status().isAccepted()).andExpect(jsonPath("$.delivered").value(0));
+        assertThat(gateway.messages()).isEmpty();
+    }
+
+    @Autowired
+    private com.mikhail.telegrambot.binding.PendingLinkStore pendingLinks;
+
+    @Test
+    void pendingChallengeProofSurvivesInH2AndCanBeCompletedOrRemoved() {
+        long chatId = 444L;
+        String proof = "b".repeat(43);
+        try {
+            pendingLinks.save(chatId, proof, java.time.OffsetDateTime.now().plusMinutes(15));
+            assertThat(pendingLinks.find(chatId)).contains(proof);
+            assertThat(pendingLinks.dueChats(4)).contains(chatId);
+            pendingLinks.markChecked(chatId);
+            pendingLinks.delete(chatId, "c".repeat(43));
+            assertThat(pendingLinks.find(chatId)).contains(proof);
+        } finally {
+            pendingLinks.delete(chatId, proof);
+        }
+        assertThat(pendingLinks.find(chatId)).isEmpty();
     }
 
     private static LinkResult link() {
@@ -139,7 +151,7 @@ class EventApiIntegrationTest {
 
     private static String eventJson(String eventType, long portfolioId) {
         return """
-                {"eventType":"%s","portfolioId":%d,"ticker":"SBER","quantity":10,
+                {"eventType":"%s","portfolioId":%d,"ownerId":7,"ticker":"SBER","quantity":10,
                  "averagePrice":310.5,"currency":"RUB"}
                 """.formatted(eventType, portfolioId);
     }

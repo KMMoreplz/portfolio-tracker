@@ -43,7 +43,8 @@ public class UpdateParser {
             if (!chatId.isNumber() || !text.isTextual()) {
                 continue;
             }
-            updates.add(new BotUpdate(node.path("update_id").asLong(), chatId.asLong(), text.asText()));
+            boolean privateChat = chatId.asLong() > 0 && "private".equals(message.path("chat").path("type").asText());
+            updates.add(new BotUpdate(node.path("update_id").asLong(), chatId.asLong(), text.asText(), privateChat));
         }
         return updates;
     }

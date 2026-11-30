@@ -15,3 +15,10 @@ CREATE TABLE IF NOT EXISTS sent_notifications (
     sent_at    TIMESTAMP     NOT NULL,
     PRIMARY KEY (chat_id, dedupe_key)
 );
+
+CREATE TABLE IF NOT EXISTS pending_links (
+    chat_id    BIGINT PRIMARY KEY,
+    proof      VARCHAR(43) NOT NULL,
+    expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    last_checked TIMESTAMP WITH TIME ZONE
+);

@@ -1,15 +1,13 @@
 package com.mikhail.portfolio.web;
 
 import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Pattern;
+import jakarta.validation.constraints.Positive;
 
-/**
- * Запрос привязки Telegram-бота: одноразовый код из веб-приложения
- * (Настройки → «Привязать Telegram»).
- */
 public record LinkCodeRequestDto(
-        @NotBlank(message = "код привязки обязателен")
-        @Pattern(regexp = "\\d{6}", message = "код привязки — шесть цифр")
-        String code
+        @NotBlank @Pattern(regexp = "[0-9]{6}") String code,
+        @NotNull @Positive Long chatId,
+        @NotBlank @Pattern(regexp = "[A-Za-z0-9_-]{43}") String proof
 ) {
 }

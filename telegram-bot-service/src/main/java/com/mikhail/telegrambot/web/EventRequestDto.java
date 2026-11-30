@@ -2,6 +2,7 @@ package com.mikhail.telegrambot.web;
 
 import com.mikhail.telegrambot.notification.EventType;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Positive;
 
 import java.math.BigDecimal;
 import java.time.OffsetDateTime;
@@ -17,6 +18,8 @@ public record EventRequestDto(
 
         @NotNull(message = "идентификатор портфеля обязателен")
         Long portfolioId,
+
+        @NotNull @Positive Long ownerId,
 
         Long positionId,
         String ticker,
