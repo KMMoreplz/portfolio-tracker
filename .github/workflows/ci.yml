@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify checkout SHA
+        run: |
+          checked_sha=$(git rev-parse HEAD)
+          test "$checked_sha" = "$GITHUB_SHA"
+          printf 'Checked SHA: %s\n' "$checked_sha"
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: corretto
+          java-version: '25'
+          overwrite-settings: false
+      - name: Check Docker
+        run: docker info --format '{{.OSType}} {{.ServerVersion}}'
+      - name: Run Maven verify
+        id: verify
+        env:
+          TESTCONTAINERS_REUSE_ENABLE: 'false'
+          TELEGRAM_BOT_TOKEN: ''
+          T_INVEST_TOKEN: ''
+          PORTFOLIO_SERVICE_URL: ''
+          MARKET_DATA_BASE_URL: ''
+          MARKET_DATA_WEBHOOK_URL: ''
+          NOTIFICATIONS_WEBHOOK_URL: ''
+          T_INVEST_BASE_URL: http://127.0.0.1:1
+          SMART_LAB_BASE_URL: http://127.0.0.1:1
+          MOEX_BASE_URL: http://127.0.0.1:1
+        run: mvn -B verify
+      - name: Check test reports
+        if: ${{ !cancelled() && steps.verify.outcome != 'skipped' }}
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+
+          # The PostgreSQL suites are named *Test, so they currently run in Surefire.
+          required = {
+              'common': (),
+              'portfolio-service': (
+                  'com.mikhail.portfolio.AuthApiIntegrationTest',
+                  'com.mikhail.portfolio.BotAuthorizationIntegrationTest',
+                  'com.mikhail.portfolio.MarketDataIntegrationTest',
+                  'com.mikhail.portfolio.MetricsApiIntegrationTest',
+                  'com.mikhail.portfolio.OwnershipApiIntegrationTest',
+                  'com.mikhail.portfolio.PortfolioApiIntegrationTest',
+                  'com.mikhail.portfolio.PortfolioOwnershipMigrationTest',
+                  'com.mikhail.portfolio.ProfileStartupTest',
+                  'com.mikhail.portfolio.SettingsApiIntegrationTest',
+                  'com.mikhail.portfolio.TransactionApiIntegrationTest',
+              ),
+              'market-data-service': ('com.mikhail.marketdata.MarketDataServiceIntegrationTest',),
+              'telegram-bot-service': ('com.mikhail.telegrambot.web.EventApiIntegrationTest',),
+          }
+          fields = ('tests', 'failures', 'errors', 'skipped')
+          bad = False
+          for module, expected in required.items():
+              totals = dict.fromkeys(fields, 0)
+              completed = set()
+              for reporter in ('surefire', 'failsafe'):
+                  for report in Path(module, 'target', f'{reporter}-reports').glob('TEST-*.xml'):
+                      # Read only the summary attributes, never emit XML or JVM properties.
+                      _, suite = next(ET.iterparse(report, events=('start',)))
+                      counts = {key: int(suite.attrib[key]) for key in fields}
+                      for key, count in counts.items():
+                          totals[key] += count
+                      if suite.tag == 'testsuite' and counts['tests'] > 0 and not any(counts[k] for k in fields[1:]):
+                          completed.add(report.stem.removeprefix('TEST-'))
+              print(f'{module}: ' + ', '.join(f'{key}={value}' for key, value in totals.items()))
+              for name in sorted(set(expected) - completed):
+                  print(f'Missing or incomplete required suite: {name}')
+                  bad = True
+              bad |= any(totals[key] for key in fields[1:])
+          raise SystemExit(int(bad))
+          PY
+
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify checkout SHA
+        run: |
+          checked_sha=$(git rev-parse HEAD)
+          test "$checked_sha" = "$GITHUB_SHA"
+          printf 'Checked SHA: %s\n' "$checked_sha"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install and build frontend
+        working-directory: frontend
+        run: |
+          lock_sha=$(sha256sum package-lock.json)
+          npm ci
+          npm run build
+          test -s dist/index.html
+          printf '%s\n' "$lock_sha" | sha256sum -c -
