@@ -66,7 +66,10 @@ jobs:
                   'com.mikhail.portfolio.TransactionApiIntegrationTest',
               ),
               'market-data-service': ('com.mikhail.marketdata.MarketDataServiceIntegrationTest',),
-              'telegram-bot-service': ('com.mikhail.telegrambot.web.EventApiIntegrationTest',),
+              'telegram-bot-service': (
+                  'com.mikhail.telegrambot.ProfileStartupTest',
+                  'com.mikhail.telegrambot.web.EventApiIntegrationTest',
+              ),
           }
           fields = ('tests', 'failures', 'errors', 'skipped')
           bad = False
