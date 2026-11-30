@@ -15,6 +15,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
@@ -43,6 +44,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * Интеграционные тесты market-data-service: настоящая PostgreSQL в Testcontainers
  * и WireMock вместо внешних API (T-Invest, MOEX ISS, smart-lab, RSS, вебхук).
  */
+@ActiveProfiles("test")
 @SpringBootTest(properties = {
         "e1.market.operations-key=synthetic-market-ops-fixture",
         "e1.telegram.market-events-key=synthetic-market-events-fixture"
@@ -115,6 +117,16 @@ class MarketDataServiceIntegrationTest {
         resilienceExecutor.reset("moex-iss");
         resilienceExecutor.reset("smart-lab");
         resilienceExecutor.reset("news-rss");
+    }
+
+    @Test
+    void aggregateNewsRequiresMarketOperationsKey() throws Exception {
+        stubInstrument("SBER");
+        wireMock.stubFor(WireMock.get(WireMock.urlEqualTo("/rss.xml")).willReturn(WireMock.okXml(
+                "<rss><channel><item><title>SBER synthetic news</title></item></channel></rss>")));
+        mockMvc.perform(get("/api/news")).andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/api/news").param("tickers", ", ,")
+                .header("X-Service-Key", "synthetic-event-fixture")).andExpect(status().isUnauthorized());
     }
 
     @Test

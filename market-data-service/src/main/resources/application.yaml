@@ -1,13 +1,8 @@
 spring:
   application:
     name: market-data-service
-  datasource:
-    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5432/portfolio_db}
-    username: ${SPRING_DATASOURCE_USERNAME:portfolio}
-    password: ${SPRING_DATASOURCE_PASSWORD:portfolio}
   flyway:
     enabled: true
-    schemas: market_data
 
 server:
   port: 8081
@@ -39,7 +34,7 @@ market-data:
     limit: 20
     cache-ttl-seconds: 600
   smart-lab:
-    base-url: https://smart-lab.ru
+    base-url: ${SMART_LAB_BASE_URL:https://smart-lab.ru}
     connect-timeout-ms: 5000
     read-timeout-ms: 10000
   resilience:
@@ -55,12 +50,12 @@ market-data:
       permitted-calls-in-half-open-state: 3
 
 t-invest:
-  base-url: https://invest-public-api.tbank.ru/rest
+  base-url: ${T_INVEST_BASE_URL:https://invest-public-api.tbank.ru/rest}
   token: ${T_INVEST_TOKEN:}
   connect-timeout-ms: 5000
   read-timeout-ms: 10000
 
 moex:
-  base-url: https://iss.moex.com/iss
+  base-url: ${MOEX_BASE_URL:https://iss.moex.com/iss}
   connect-timeout-ms: 5000
   read-timeout-ms: 10000

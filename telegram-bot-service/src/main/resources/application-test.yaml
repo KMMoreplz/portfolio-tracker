@@ -1,0 +1,11 @@
+spring:
+  datasource:
+    url: "jdbc:h2:mem:bot-test;DB_CLOSE_DELAY=-1"
+telegram:
+  bot-token: ""
+  api-base-url: http://127.0.0.1:1
+portfolio-service:
+  base-url: ""
+bot:
+  reminder:
+    initial-delay-ms: 36000000

@@ -1,0 +1,20 @@
+spring:
+  datasource:
+    url: ""
+    username: ""
+    password: ""
+  flyway:
+    schemas: market_data
+    default-schema: market_data
+market-data:
+  events:
+    webhook-url: ""
+  news:
+    feeds: []
+  smart-lab:
+    base-url: http://127.0.0.1:1
+moex:
+  base-url: http://127.0.0.1:1
+t-invest:
+  base-url: http://127.0.0.1:1
+  token: ""

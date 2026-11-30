@@ -4,7 +4,7 @@ spring:
   # Своя маленькая БД бота (H2): только chat id ↔ user id и журнал напоминаний.
   # Бизнес-данные портфеля бот не хранит — они остаются в portfolio-service.
   datasource:
-    url: ${BOT_DB_URL:jdbc:h2:file:./data/bot-db;DB_CLOSE_ON_EXIT=FALSE}
+    url: ""
     driver-class-name: org.h2.Driver
     username: sa
     password: ""
@@ -19,7 +19,7 @@ telegram:
   poll-interval-ms: 1000
 
 portfolio-service:
-  base-url: ${PORTFOLIO_SERVICE_URL:http://localhost:8080}
+  base-url: ${PORTFOLIO_SERVICE_URL:}
 
 bot:
   alerts:

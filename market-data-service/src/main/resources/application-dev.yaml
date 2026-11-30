@@ -1,0 +1,13 @@
+spring:
+  datasource:
+    url: ${MARKET_DB_URL:}
+    username: market_runtime
+    password: ${MARKET_RUNTIME_PASSWORD:}
+  flyway:
+    url: ${MARKET_DB_URL:}
+    user: market_migrator
+    password: ${MARKET_MIGRATOR_PASSWORD:}
+    schemas: market_data
+    default-schema: market_data
+    create-schemas: false
+    locations: classpath:db/migration,classpath:db/roles

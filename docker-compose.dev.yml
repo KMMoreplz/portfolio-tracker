@@ -1,0 +1,65 @@
+x-dev-db: &dev-db
+  PORTFOLIO_RUNTIME_PASSWORD: ${PORTFOLIO_RUNTIME_PASSWORD:-local-portfolio-runtime}
+  PORTFOLIO_MIGRATOR_PASSWORD: ${PORTFOLIO_MIGRATOR_PASSWORD:-local-portfolio-migrator}
+  MARKET_RUNTIME_PASSWORD: ${MARKET_RUNTIME_PASSWORD:-local-market-runtime}
+  MARKET_MIGRATOR_PASSWORD: ${MARKET_MIGRATOR_PASSWORD:-local-market-migrator}
+services:
+  postgres:
+    profiles: !override [dev]
+    environment:
+      <<: *dev-db
+      POSTGRES_DB: portfolio_dev
+      POSTGRES_USER: bootstrap_admin
+      POSTGRES_PASSWORD: ${PG_BOOTSTRAP_PASSWORD:-local-only-bootstrap}
+    ports: ['127.0.0.1:15432:5432']
+
+  adminer:
+    image: adminer:4
+    profiles: !override [dev]
+    networks: [database, ingress]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports: ['127.0.0.1:18083:8080']
+
+  portfolio-service:
+    profiles: !override [dev]
+    environment:
+      SPRING_PROFILES_ACTIVE: dev
+      PORTFOLIO_DB_URL: jdbc:postgresql://postgres:5432/portfolio_dev
+      PORTFOLIO_RUNTIME_PASSWORD: ${PORTFOLIO_RUNTIME_PASSWORD:-local-portfolio-runtime}
+      PORTFOLIO_MIGRATOR_PASSWORD: ${PORTFOLIO_MIGRATOR_PASSWORD:-local-portfolio-migrator}
+      MARKET_DATA_BASE_URL: http://market-data-service:8081
+      NOTIFICATIONS_WEBHOOK_URL: ${NOTIFICATIONS_WEBHOOK_URL:-}
+      TELEGRAM_WORKLOAD_KEY: ${TELEGRAM_WORKLOAD_KEY:-}
+      PORTFOLIO_EVENTS_KEY: ${PORTFOLIO_EVENTS_KEY:-}
+    ports: ['127.0.0.1:18080:8080']
+
+  market-data-service:
+    profiles: !override [dev]
+    environment:
+      SPRING_PROFILES_ACTIVE: dev
+      MARKET_DB_URL: jdbc:postgresql://postgres:5432/portfolio_dev
+      MARKET_RUNTIME_PASSWORD: ${MARKET_RUNTIME_PASSWORD:-local-market-runtime}
+      MARKET_MIGRATOR_PASSWORD: ${MARKET_MIGRATOR_PASSWORD:-local-market-migrator}
+      MARKET_OPERATIONS_KEY: ${MARKET_OPERATIONS_KEY:-}
+      MARKET_EVENTS_KEY: ${MARKET_EVENTS_KEY:-}
+      MARKET_DATA_WEBHOOK_URL: ${MARKET_DATA_WEBHOOK_URL:-}
+      T_INVEST_TOKEN: ${T_INVEST_TOKEN:-}
+    ports: ['127.0.0.1:18081:8081']
+
+  telegram-bot-service:
+    profiles: !override [dev]
+    environment:
+      SPRING_PROFILES_ACTIVE: dev
+      BOT_DB_URL: 'jdbc:h2:file:/app/data/dev-bot;DB_CLOSE_ON_EXIT=FALSE'
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      PORTFOLIO_SERVICE_URL: ${BOT_PORTFOLIO_URL:-}
+      TELEGRAM_WORKLOAD_KEY: ${TELEGRAM_WORKLOAD_KEY:-}
+      PORTFOLIO_EVENTS_KEY: ${PORTFOLIO_EVENTS_KEY:-}
+      MARKET_EVENTS_KEY: ${MARKET_EVENTS_KEY:-}
+    ports: ['127.0.0.1:18082:8082']
+
+  frontend:
+    profiles: !override [dev]
+    ports: ['127.0.0.1:18084:80']

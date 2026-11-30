@@ -1,7 +1,8 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
+import { env } from 'node:process'
 
-// Локальная разработка: /api уходит на portfolio-service, /market — на market-data-service.
+// По умолчанию прокси обращается к loopback-портам dev Compose.
 // В Docker этим занимается nginx (см. nginx.conf.template), прокси прозрачны для кода.
 export default defineConfig({
   plugins: [react()],
@@ -9,11 +10,11 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/api': {
-        target: 'http://localhost:8080',
+        target: env.PORTFOLIO_DEV_PROXY_TARGET || 'http://127.0.0.1:18080',
         changeOrigin: true,
       },
       '/market': {
-        target: 'http://localhost:8081',
+        target: env.MARKET_DEV_PROXY_TARGET || 'http://127.0.0.1:18081',
         changeOrigin: true,
         // /market/quotes/SBER → /api/quotes/SBER: у market-data все маршруты под /api
         rewrite: (path) => path.replace(/^\/market/, '/api'),

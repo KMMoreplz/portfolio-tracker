@@ -1,102 +1,80 @@
+# Base topology. Start with an explicit dev/prod overlay and the matching profile.
 services:
   postgres:
     image: postgres:17-alpine
-    container_name: portfolio-postgres
-    environment:
-      POSTGRES_DB: portfolio_db
-      POSTGRES_USER: portfolio
-      POSTGRES_PASSWORD: portfolio
-    ports:
-      - "5432:5432"
+    profiles: [dev, prod]
     volumes:
-      - portfolio-pgdata:/var/lib/postgresql/data
+      - pgdata:/var/lib/postgresql/data
+      - ./infra/postgres/10-bootstrap.sh:/docker-entrypoint-initdb.d/10-bootstrap.sh:ro
+    networks: [database]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U portfolio -d portfolio_db"]
-      interval: 5s
+      test: [CMD-SHELL, 'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 2s
       timeout: 3s
-      retries: 10
+      retries: 30
 
-  adminer:
-    image: adminer:4
-    container_name: portfolio-adminer
-    depends_on:
-      postgres:
-        condition: service_healthy
-    ports:
-      - "8083:8080"
-
-  # Котировки, дивиденды, новости: общая БД, своя схема market_data (Flyway внутри сервиса).
-  market-data-service:
-    build:
-      context: .
-      dockerfile: market-data-service/Dockerfile
-    container_name: market-data-service
-    environment:
-      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/portfolio_db
-      SPRING_DATASOURCE_USERNAME: portfolio
-      SPRING_DATASOURCE_PASSWORD: portfolio
-      MARKET_DATA_WEBHOOK_URL: http://telegram-bot-service:8082/api/events/price
-      T_INVEST_TOKEN: ${T_INVEST_TOKEN:-}
-    ports:
-      - "8081:8081"
-    depends_on:
-      postgres:
-        condition: service_healthy
-
-  # Ядро: REST API портфеля, аутентификация, метрики, настройки.
   portfolio-service:
     build:
       context: .
       dockerfile: portfolio-service/Dockerfile
-    container_name: portfolio-service
-    environment:
-      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/portfolio_db
-      SPRING_DATASOURCE_USERNAME: portfolio
-      SPRING_DATASOURCE_PASSWORD: portfolio
-      MARKET_DATA_BASE_URL: http://market-data-service:8081
-      NOTIFICATIONS_WEBHOOK_URL: http://telegram-bot-service:8082/api/events
-      JWT_SECRET: ${JWT_SECRET:-dev-only-jwt-secret-please-override-0123456789}
-    ports:
-      - "8080:8080"
+    profiles: [dev, prod]
+    networks: [database, backend]
     depends_on:
       postgres:
         condition: service_healthy
-      market-data-service:
-        condition: service_started
+    healthcheck:
+      # This public-to-the-network auth route returns 401 once HTTP and the filter chain are ready.
+      test: [CMD, bash, -ec, 'exec 3<>/dev/tcp/127.0.0.1/8080; printf "GET /api/auth/me HTTP/1.0\r\n\r\n" >&3; read -r line <&3; [[ $$line == "HTTP/1.1 401 "* ]]']
+      interval: 2s
+      timeout: 3s
+      retries: 60
 
-  # Уведомления в Telegram; без TELEGRAM_BOT_TOKEN работает без отправки сообщений.
+  market-data-service:
+    build:
+      context: .
+      dockerfile: market-data-service/Dockerfile
+    profiles: [dev, prod]
+    networks: [database, backend]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      # The temporary column grant is installed by portfolio Flyway.
+      portfolio-service:
+        condition: service_healthy
+
   telegram-bot-service:
     build:
       context: .
       dockerfile: telegram-bot-service/Dockerfile
-    container_name: telegram-bot-service
-    environment:
-      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
-      PORTFOLIO_SERVICE_URL: http://portfolio-service:8080
-      # своя маленькая БД бота (chat id ↔ user id) на постоянном томе
-      BOT_DB_URL: jdbc:h2:file:/app/data/bot-db;DB_CLOSE_ON_EXIT=FALSE
+    profiles: [dev, prod]
     volumes:
-      - bot-data:/app/data
-    ports:
-      - "8082:8082"
+      - botdata:/app/data
+    networks: [backend]
     depends_on:
-      - portfolio-service
+      portfolio-service:
+        condition: service_healthy
 
-  # Веб-фронтенд: статика React + nginx-прокси к backend-сервисам.
   frontend:
     build:
       context: .
       dockerfile: frontend/Dockerfile
-    container_name: portfolio-frontend
+    profiles: [dev, prod]
     environment:
       PORTFOLIO_UPSTREAM: portfolio-service:8080
       MARKET_DATA_UPSTREAM: market-data-service:8081
-    ports:
-      - "8084:80"
+    networks: [backend, ingress]
     depends_on:
-      - portfolio-service
-      - market-data-service
+      portfolio-service:
+        condition: service_healthy
+      market-data-service:
+        condition: service_started
+
+networks:
+  database:
+    internal: true
+  backend:
+  ingress:
 
 volumes:
-  portfolio-pgdata:
-  bot-data:
+  pgdata:
+  botdata:

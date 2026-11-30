@@ -1,0 +1,58 @@
+services:
+  postgres:
+    profiles: !override [prod]
+    ports: !reset []
+    environment:
+      POSTGRES_DB: portfolio_prod
+      POSTGRES_USER: bootstrap_admin
+      POSTGRES_PASSWORD: ${PG_BOOTSTRAP_PASSWORD:?required for prod}
+      PORTFOLIO_RUNTIME_PASSWORD: ${PORTFOLIO_RUNTIME_PASSWORD:?required for prod}
+      PORTFOLIO_MIGRATOR_PASSWORD: ${PORTFOLIO_MIGRATOR_PASSWORD:?required for prod}
+      MARKET_RUNTIME_PASSWORD: ${MARKET_RUNTIME_PASSWORD:?required for prod}
+      MARKET_MIGRATOR_PASSWORD: ${MARKET_MIGRATOR_PASSWORD:?required for prod}
+
+  portfolio-service:
+    profiles: !override [prod]
+    ports: !reset []
+    environment:
+      SPRING_PROFILES_ACTIVE: prod
+      PORTFOLIO_DB_URL: jdbc:postgresql://postgres:5432/portfolio_prod
+      PORTFOLIO_RUNTIME_PASSWORD: ${PORTFOLIO_RUNTIME_PASSWORD:?required for prod}
+      PORTFOLIO_MIGRATOR_PASSWORD: ${PORTFOLIO_MIGRATOR_PASSWORD:?required for prod}
+      JWT_SECRET: ${JWT_SECRET:?required for prod}
+      MARKET_DATA_BASE_URL: http://market-data-service:8081
+      NOTIFICATIONS_WEBHOOK_URL: ${NOTIFICATIONS_WEBHOOK_URL:-}
+      TELEGRAM_WORKLOAD_KEY: ${TELEGRAM_WORKLOAD_KEY:-}
+      PORTFOLIO_EVENTS_KEY: ${PORTFOLIO_EVENTS_KEY:-}
+
+  market-data-service:
+    profiles: !override [prod]
+    ports: !reset []
+    environment:
+      SPRING_PROFILES_ACTIVE: prod
+      MARKET_DB_URL: jdbc:postgresql://postgres:5432/portfolio_prod
+      MARKET_RUNTIME_PASSWORD: ${MARKET_RUNTIME_PASSWORD:?required for prod}
+      MARKET_MIGRATOR_PASSWORD: ${MARKET_MIGRATOR_PASSWORD:?required for prod}
+      MARKET_OPERATIONS_KEY: ${MARKET_OPERATIONS_KEY:-}
+      MARKET_EVENTS_KEY: ${MARKET_EVENTS_KEY:-}
+      MARKET_DATA_WEBHOOK_URL: ${MARKET_DATA_WEBHOOK_URL:-}
+      T_INVEST_TOKEN: ${T_INVEST_TOKEN:-}
+
+  telegram-bot-service:
+    profiles: !override [prod]
+    ports: !reset []
+    environment:
+      SPRING_PROFILES_ACTIVE: prod
+      BOT_DB_URL: 'jdbc:h2:file:/app/data/prod-bot;DB_CLOSE_ON_EXIT=FALSE'
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      PORTFOLIO_SERVICE_URL: ${BOT_PORTFOLIO_URL:-}
+      TELEGRAM_WORKLOAD_KEY: ${TELEGRAM_WORKLOAD_KEY:-}
+      PORTFOLIO_EVENTS_KEY: ${PORTFOLIO_EVENTS_KEY:-}
+      MARKET_EVENTS_KEY: ${MARKET_EVENTS_KEY:-}
+
+  frontend:
+    profiles: !override [prod]
+    ports: !override
+      - target: 80
+        published: '${WEB_PORT:-8084}'
+        host_ip: ${WEB_BIND_ADDRESS:-127.0.0.1}

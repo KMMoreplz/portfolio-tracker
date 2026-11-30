@@ -1,31 +1,67 @@
-# Шаблон nginx: ${PORTFOLIO_UPSTREAM} и ${MARKET_DATA_UPSTREAM} подставляет
-# docker-entrypoint из переменных окружения контейнера; $host и прочие runtime-переменные
-# nginx оставляет как есть (envsubst заменяет только переменные окружения).
+# Public web API: method and normalized path are both part of the allowlist.
+upstream portfolio_backend { server ${PORTFOLIO_UPSTREAM}; }
+upstream market_backend { server ${MARKET_DATA_UPSTREAM}; }
+
+map "$request_method:$uri" $web_backend {
+    default "";
+    ~^POST:/api/auth/(register|login)$ portfolio_backend;
+    ~^GET:/api/(auth/me|securities|settings)$ portfolio_backend;
+    ~^PUT:/api/settings$ portfolio_backend;
+    ~^POST:/api/settings/telegram/(link-code|confirm)$ portfolio_backend;
+    ~^(GET|POST):/api/portfolios$ portfolio_backend;
+    ~^(GET|PUT|DELETE):/api/portfolios/[0-9]+$ portfolio_backend;
+    ~^GET:/api/portfolios/[0-9]+/(metrics|value-history|dividend-calendar)$ portfolio_backend;
+    ~^(GET|POST):/api/portfolios/[0-9]+/(positions|transactions)$ portfolio_backend;
+    ~^(GET|PUT|DELETE):/api/portfolios/[0-9]+/(positions|transactions)/[0-9]+$ portfolio_backend;
+    "~^GET:/market/quotes/[A-Za-z0-9][A-Za-z0-9._-]{0,31}(/history)?$" market_backend;
+    "~^GET:/market/dividends/[A-Za-z0-9][A-Za-z0-9._-]{0,31}$" market_backend;
+    ~^GET:/market/news$ market_backend;
+}
+
+# The browser supplies an explicit ticker. No empty, duplicate, encoded-name or ambiguous query
+# can select the internal ticker universe. Accept an explicit comma-separated set and optional limit.
+map "$uri?$args" $public_news_query {
+    "~^/market/news\?tickers=[A-Za-z0-9][A-Za-z0-9._-]{0,31}((,|%2[Cc])[A-Za-z0-9][A-Za-z0-9._-]{0,31})*(&limit=[0-9]+)?$" 1;
+    ~^/market/news\? 0;
+    default 1;
+}
+
+map $uri $upstream_path {
+    ~^/market(?<market_path>/.*)$ /api$market_path;
+    default $uri;
+}
+
+map $web_backend $upstream_authorization {
+    portfolio_backend $http_authorization;
+    default "";
+}
+
+# No bodies, query strings, or secret-bearing headers. A dash denotes no upstream.
+log_format web_edge '$request_method $uri $status $upstream_status';
+
 server {
     listen 80;
     server_name _;
-
     root /usr/share/nginx/html;
     index index.html;
+    access_log /var/log/nginx/access.log web_edge;
 
-    # REST API portfolio-service (мой, транзакции, метрики, настройки)
-    location /api/ {
-        proxy_pass http://${PORTFOLIO_UPSTREAM};
+    location ~ ^/(api|market)(/|$) {
+        if ($web_backend = "") { return 404; }
+        if ($public_news_query = 0) { return 404; }
+        # Forward the same canonical path that was checked, never the original raw path.
+        proxy_pass http://$web_backend$upstream_path$is_args$args;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header Authorization $upstream_authorization;
+        proxy_set_header X-Service-Key "";
+        proxy_set_header X-Telegram-Chat-Id "";
+        proxy_set_header X-Telegram-Grant "";
     }
 
-    # market-data-service: /market/... → /api/... (у сервиса все маршруты под /api)
-    location /market/ {
-        rewrite ^/market/(.*)$ /api/$1 break;
-        proxy_pass http://${MARKET_DATA_UPSTREAM};
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    }
+    location ~ ^/(actuator|internal|swagger-ui|v3/api-docs)(/|$) { return 404; }
 
-    # SPA: маршруты обрабатывает React Router
     location / {
         try_files $uri $uri/ /index.html;
     }

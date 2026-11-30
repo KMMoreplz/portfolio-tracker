@@ -1,0 +1,17 @@
+spring:
+  datasource:
+    url: ${PORTFOLIO_DB_URL:}
+    username: portfolio_runtime
+    password: ${PORTFOLIO_RUNTIME_PASSWORD:}
+  flyway:
+    url: ${PORTFOLIO_DB_URL:}
+    user: portfolio_migrator
+    password: ${PORTFOLIO_MIGRATOR_PASSWORD:}
+    schemas: public
+    default-schema: public
+    create-schemas: false
+    locations: classpath:db/migration,classpath:db/roles
+app:
+  security:
+    jwt:
+      secret: e14-local-dev-only-signing-value-not-for-prod

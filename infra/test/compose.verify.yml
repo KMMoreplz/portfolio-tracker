@@ -1,0 +1,55 @@
+# Verification only: consume fresh local Maven/npm artifacts rather than downloading build deps.
+# Explicitly isolates every backend from networks with outbound access.
+services:
+  portfolio-service:
+    image: eclipse-temurin:25-jre
+    command: [java, -jar, /e14/app.jar]
+    volumes:
+      - ${E14_ARTIFACTS:?}/portfolio.jar:/e14/app.jar:ro
+  market-data-service:
+    image: eclipse-temurin:25-jre
+    command: [java, -jar, /e14/app.jar]
+    volumes:
+      - ${E14_ARTIFACTS:?}/market.jar:/e14/app.jar:ro
+    environment:
+      T_INVEST_TOKEN: ''
+      T_INVEST_BASE_URL: http://fixtures/tinvest
+      MOEX_BASE_URL: http://fixtures/moex
+      SMART_LAB_BASE_URL: http://fixtures/smartlab
+      SPRING_APPLICATION_JSON: '{"market-data":{"news":{"feeds":["http://fixtures/rss.xml"]},"tickers":["CFGTEST"],"trading-hours":{"enforced":false},"refresh-interval-ms":3600000}}'
+    depends_on:
+      fixtures:
+        condition: service_started
+  telegram-bot-service:
+    image: eclipse-temurin:25-jre
+    command: [java, -jar, /e14/app.jar]
+    volumes:
+      - ${E14_ARTIFACTS:?}/bot.jar:/e14/app.jar:ro
+    environment:
+      TELEGRAM_BOT_TOKEN: ''
+  frontend:
+    image: nginx:1.27-alpine
+    volumes:
+      - ${E14_ARTIFACTS:?}/dist:/usr/share/nginx/html:ro
+      - ./frontend/nginx.conf.template:/etc/nginx/templates/default.conf.template:ro
+    ports: !override
+      - target: 80
+        host_ip: 127.0.0.1
+  fixtures:
+    image: nginx:1.27-alpine
+    profiles: [dev, prod]
+    networks: [backend]
+    volumes:
+      - ./infra/test/fixtures.conf:/etc/nginx/conf.d/default.conf:ro
+  jdbc-probe:
+    image: eclipse-temurin:25-jdk
+    profiles: [check]
+    networks: [database]
+    volumes:
+      - ${E14_ARTIFACTS:?}/pgjdbc.jar:/e14/pgjdbc.jar:ro
+      - ./infra/test/RoleProbe.java:/e14/RoleProbe.java:ro
+    entrypoint: [java, -cp, /e14/pgjdbc.jar, /e14/RoleProbe.java]
+
+networks:
+  backend:
+    internal: true

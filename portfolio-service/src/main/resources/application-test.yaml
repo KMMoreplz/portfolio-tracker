@@ -1,0 +1,16 @@
+spring:
+  datasource:
+    url: ""
+    username: ""
+    password: ""
+  flyway:
+    schemas: public
+    default-schema: public
+app:
+  security:
+    jwt:
+      secret: e14-isolated-test-only-signing-value-not-for-prod
+  market-data:
+    base-url: ""
+notifications:
+  webhook-url: ""

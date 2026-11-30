@@ -23,14 +23,14 @@ class MarketOperationsSecurity implements WebMvcConfigurer {
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
         registry.addInterceptor(guard(false)).addPathPatterns("/api/tickers", "/api/tickers/**", "/api/refresh");
-        registry.addInterceptor(guard(true)).addPathPatterns("/api/quotes");
+        registry.addInterceptor(guard(true)).addPathPatterns("/api/quotes", "/api/news");
     }
 
     private HandlerInterceptor guard(boolean allowExplicitTickers) {
         return new HandlerInterceptor() {
             @Override
             public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
-                // Use the same splitting/trim rule as QuoteController; blank input selects the internal universe.
+                // Use the same splitting/trim rule as the market controllers; blank input selects the internal universe.
                 String[] tickers = request.getParameterValues("tickers");
                 if (allowExplicitTickers && tickers != null && tickers.length == 1
                         && Arrays.stream(tickers[0].split(",")).anyMatch(value -> !value.trim().isEmpty())) return true;
