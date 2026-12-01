@@ -1,9 +1,13 @@
 package com.mikhail.portfolio.ledger;
 
 import com.mikhail.portfolio.ledger.ManualLedgerService.Account;
+import com.mikhail.portfolio.ledger.ManualLedgerService.AccruedInterest;
 import com.mikhail.portfolio.ledger.ManualLedgerService.Cash;
+import com.mikhail.portfolio.ledger.ManualLedgerService.CurrencyExchange;
+import com.mikhail.portfolio.ledger.ManualLedgerService.DividendTax;
 import com.mikhail.portfolio.ledger.ManualLedgerService.Fee;
 import com.mikhail.portfolio.ledger.ManualLedgerService.FeeTreatment;
+import com.mikhail.portfolio.ledger.ManualLedgerService.Nominal;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 
@@ -38,11 +42,12 @@ class ManualLedgerRepository {
                 """).param("account", accountId).param("owner", ownerId).query(UUID.class).optional();
     }
 
-    void insertOperation(long ownerId, UUID ledgerId, UUID operation, String kind) {
+    void insertOperation(ManualLedgerService.Target target, UUID operation, String kind) {
         jdbc.sql("""
                 INSERT INTO ledger_operation (id, ledger_id, kind, source, status, recorded_by)
-                VALUES (:id, :ledger, :kind, 'MANUAL', 'CONFIRMED', :owner)
-                """).param("id", operation).param("ledger", ledgerId).param("kind", kind).param("owner", ownerId).update();
+                VALUES (:id, :ledger, :kind, :source, 'CONFIRMED', :owner)
+                """).param("id", operation).param("ledger", target.ledgerId()).param("kind", kind)
+                .param("source", target.source().name()).param("owner", target.ownerId()).update();
     }
 
     void insertCashMovement(UUID operation, Cash cash) {
@@ -73,6 +78,28 @@ class ManualLedgerRepository {
                 .param("treatment", fee.treatment().name()).update();
     }
 
+    void insertCurrencyExchange(UUID operation, CurrencyExchange exchange) {
+        Cash debit = exchange.debit();
+        Cash credit = exchange.credit();
+        jdbc.sql("""
+                INSERT INTO ledger_fx_exchange (operation_id, debit_currency, debit_amount, debit_date,
+                                                credit_currency, credit_amount, credit_date)
+                VALUES (:operation, :debitCurrency, :debitAmount, :debitDate, :creditCurrency, :creditAmount, :creditDate)
+                """).param("operation", operation).param("debitCurrency", debit.currency())
+                .param("debitAmount", debit.amount()).param("debitDate", debit.date())
+                .param("creditCurrency", credit.currency()).param("creditAmount", credit.amount())
+                .param("creditDate", credit.date()).update();
+    }
+
+    void insertDividendTax(UUID operation, DividendTax tax) {
+        jdbc.sql("""
+                INSERT INTO ledger_dividend_tax (operation_id, currency, amount, cash_date, treatment)
+                VALUES (:operation, :currency, :amount, :day, :treatment)
+                """).param("operation", operation).param("currency", tax.cash().currency())
+                .param("amount", tax.cash().amount()).param("day", tax.cash().date())
+                .param("treatment", tax.treatment().name()).update();
+    }
+
     void lockTrades(UUID ledgerId) {
         // Change a real row version so an older Repeatable Read snapshot cannot admit a second sale.
         jdbc.sql("""
@@ -80,6 +107,75 @@ class ManualLedgerRepository {
                 ON CONFLICT (ledger_id) DO UPDATE
                 SET write_marker = NOT ledger_trade_write_guard.write_marker
                 """).param("ledger", ledgerId).update();
+    }
+
+    record BondFact(String kind, LocalDate date, LocalDate settlementDate, BigDecimal quantity,
+                    Nominal nominalBefore, Nominal nominal) {}
+
+    void insertBondEvent(UUID operation, long instrument, BondFact event) {
+        jdbc.sql("""
+                INSERT INTO ledger_bond_event (operation_id, instrument_id, event_kind, effective_date, settlement_date,
+                                                quantity_delta, nominal_currency, nominal_before, nominal_after)
+                VALUES (:operation, :instrument, :kind, :effective, :settles, :quantity, :currency, :before, :after)
+                """).param("operation", operation).param("instrument", instrument).param("kind", event.kind())
+                .param("effective", event.date()).param("settles", event.settlementDate(), java.sql.Types.DATE)
+                .param("quantity", event.quantity()).param("currency", event.nominal().currency())
+                .param("before", event.nominalBefore() == null ? null : event.nominalBefore().amount(), java.sql.Types.NUMERIC)
+                .param("after", event.nominal().amount()).update();
+    }
+
+    void insertBondAccruedInterest(UUID operation, AccruedInterest interest) {
+        Cash cash = interest.cash();
+        jdbc.sql("""
+                INSERT INTO ledger_bond_accrued_interest (operation_id, currency, amount, cash_date, treatment)
+                VALUES (:operation, :currency, :amount, :day, :treatment)
+                """).param("operation", operation).param("currency", cash.currency())
+                .param("amount", cash.amount()).param("day", cash.date()).param("treatment", interest.treatment().name()).update();
+    }
+
+    boolean hasBondPrincipalEffect(UUID ledgerId, UUID effect) {
+        return jdbc.sql("""
+                SELECT EXISTS (SELECT 1 FROM ledger_bond_event b JOIN ledger_operation o ON o.id = b.operation_id
+                    WHERE b.operation_id = :effect AND o.ledger_id = :ledger AND b.event_kind IN ('AMORTIZATION', 'REDEMPTION'))
+                """)
+                .param("effect", effect).param("ledger", ledgerId).query(Boolean.class).single();
+    }
+
+    boolean hasBondPrincipalReceipt(UUID ledgerId, UUID receipt) {
+        return jdbc.sql("""
+                SELECT EXISTS (SELECT 1 FROM ledger_cash_movement c JOIN ledger_operation o ON o.id = c.operation_id
+                    WHERE o.ledger_id = :ledger AND c.operation_id = :receipt AND o.kind = 'BOND_PRINCIPAL_CREDIT')
+                """).param("ledger", ledgerId).param("receipt", receipt).query(Boolean.class).single();
+    }
+
+    boolean linkBondPrincipalCash(long owner, UUID effect, UUID receipt) {
+        return jdbc.sql("""
+                INSERT INTO ledger_bond_principal_cash (effect_id, cash_operation_id, recorded_by)
+                VALUES (:effect, :receipt, :owner) ON CONFLICT DO NOTHING
+                """).param("effect", effect).param("receipt", receipt).param("owner", owner).update() == 1;
+    }
+
+    List<BondFact> bondEvents(UUID ledgerId, long instrumentId) {
+        return jdbc.sql("""
+                SELECT b.event_kind, b.effective_date, b.settlement_date, b.quantity_delta,
+                    b.nominal_currency, b.nominal_before, b.nominal_after
+                FROM ledger_bond_event b JOIN ledger_operation o ON o.id = b.operation_id
+                WHERE o.ledger_id = :ledger AND b.instrument_id = :instrument
+                ORDER BY b.effective_date
+                """).param("ledger", ledgerId).param("instrument", instrumentId).query((rs, row) -> {
+                    var currency = rs.getString("nominal_currency");
+                    var prior = rs.getBigDecimal("nominal_before");
+                    return new BondFact(rs.getString("event_kind"), rs.getObject("effective_date", LocalDate.class),
+                            rs.getObject("settlement_date", LocalDate.class), rs.getBigDecimal("quantity_delta"),
+                            prior == null ? null : new Nominal(currency, prior), new Nominal(currency, rs.getBigDecimal("nominal_after")));
+                }).list();
+    }
+
+    boolean hasOrdinaryTrade(UUID ledgerId, long instrumentId) {
+        return jdbc.sql("""
+                SELECT EXISTS (SELECT 1 FROM ledger_instrument_movement m JOIN ledger_operation o ON o.id = m.operation_id
+                    WHERE o.ledger_id = :ledger AND m.instrument_id = :instrument AND o.kind IN ('BUY', 'SELL'))
+                """).param("ledger", ledgerId).param("instrument", instrumentId).query(Boolean.class).single();
     }
 
     boolean hasSaleOnOrAfter(UUID ledgerId, long instrumentId, LocalDate day) {
@@ -124,18 +220,13 @@ class ManualLedgerRepository {
         }
     }
 
-    Map<String, BigDecimal> cashTotals(UUID ledgerId) {
+    Map<String, BigDecimal> cashTotals(UUID ledgerId, LocalDate asOf) {
         return jdbc.sql("""
-                SELECT currency, sum(amount) AS total FROM (
-                    SELECT cash.currency, cash.amount FROM ledger_cash_movement cash
-                    JOIN ledger_operation op ON op.id = cash.operation_id
-                    WHERE op.ledger_id = :ledger
-                    UNION ALL
-                    SELECT fee.currency, fee.amount FROM ledger_fee fee
-                    JOIN ledger_operation op ON op.id = fee.operation_id
-                    WHERE op.ledger_id = :ledger AND fee.treatment = 'SEPARATE'
-                ) AS booked GROUP BY currency
-                """).param("ledger", ledgerId).query((rs, row) ->
+                SELECT m.currency, sum(m.amount) AS total
+                FROM ledger_monetary_component m JOIN ledger_operation o ON o.id = m.operation_id
+                WHERE o.ledger_id = :ledger AND m.cash_effect AND m.cash_date <= :asOf
+                GROUP BY m.currency
+                """).param("ledger", ledgerId).param("asOf", asOf).query((rs, row) ->
                         Map.entry(rs.getString("currency"), rs.getBigDecimal("total"))).list().stream()
                 .collect(Collectors.toUnmodifiableMap(Map.Entry::getKey, Map.Entry::getValue));
     }
