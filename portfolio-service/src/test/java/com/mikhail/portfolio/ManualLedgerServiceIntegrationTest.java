@@ -5,6 +5,7 @@ import com.mikhail.portfolio.ledger.ManualLedgerService.Cash;
 import com.mikhail.portfolio.ledger.ManualLedgerService.Fee;
 import com.mikhail.portfolio.ledger.ManualLedgerService.FeeTreatment;
 import com.mikhail.portfolio.ledger.ManualLedgerService.Purchase;
+import com.mikhail.portfolio.ledger.ManualLedgerService.Sale;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -21,10 +22,14 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.time.LocalDate;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -197,6 +202,269 @@ class ManualLedgerServiceIntegrationTest {
         UUID id = ledger.recordDeposit(owner, account.accountId(), cash("RUB", "10", date));
         assertThat(jdbc.sql("SELECT cash_date FROM ledger_cash_movement WHERE operation_id = :id")
                 .param("id", id).query(LocalDate.class).single()).isEqualTo(date);
+    }
+
+    @Test
+    void partialSaleUsesWeightedBasisAndRetainsPurchaseCommissionAsSeparateComponent() {
+        var account = ledger.openManualAccount(owner);
+        var firstFee = new Fee(cash("RUB", "-10", CASH_DAY), FeeTreatment.INCLUDED_IN_CASH);
+        var secondFee = new Fee(cash("RUB", "-30", CASH_DAY.plusDays(1)), FeeTreatment.SEPARATE);
+        ledger.recordPurchase(owner, account.accountId(), new Purchase(instrument, amount("10"), amount("100"),
+                "RUB", TRADE_DAY, cash("RUB", "-1010", CASH_DAY), Optional.of(firstFee)));
+        ledger.recordPurchase(owner, account.accountId(), new Purchase(instrument, amount("10"), amount("120"),
+                "RUB", TRADE_DAY.plusDays(1), cash("RUB", "-1200", CASH_DAY.plusDays(1)), Optional.of(secondFee)));
+
+        var sale = new Sale(instrument, amount("5"), amount("140"), "RUB", TRADE_DAY.plusDays(2),
+                cash("RUB", "698", CASH_DAY.plusDays(2)),
+                Optional.of(new Fee(cash("RUB", "-2", CASH_DAY.plusDays(2)), FeeTreatment.INCLUDED_IN_CASH)));
+        UUID op = ledger.recordSale(owner, account.accountId(), sale);
+        assertThat(jdbc.sql("SELECT quantity FROM ledger_instrument_movement WHERE operation_id = :id")
+                .param("id", op).query(BigDecimal.class).single()).isEqualByComparingTo("-5");
+        assertThat(ledger.cashTotals(owner, account.accountId()).get("RUB")).isEqualByComparingTo("-1542");
+        var position = ledger.position(owner, account.accountId(), instrument);
+        assertThat(position.quantity()).isEqualByComparingTo("15");
+        var basis = position.basis().orElseThrow();
+        assertThat(basis.currency()).isEqualTo("RUB");
+        assertThat(basis.acquisitionCost().toDecimal(2)).isEqualByComparingTo("1650");
+        assertThat(basis.capitalizedPurchaseFee().orElseThrow().toDecimal(2)).isEqualByComparingTo("30");
+        assertThat(basis.totalCost().orElseThrow().toDecimal(2)).isEqualByComparingTo("1680");
+    }
+
+    @Test
+    void retainsExactFractionsAndStartsFreshAfterFullClose() {
+        var account = ledger.openManualAccount(owner);
+        var buyFee = new Fee(cash("RUB", "-1", CASH_DAY), FeeTreatment.INCLUDED_IN_CASH);
+        ledger.recordPurchase(owner, account.accountId(), purchase(instrument, cash("RUB", "-11", CASH_DAY),
+                Optional.of(buyFee)));
+        ledger.recordSale(owner, account.accountId(), sale("1", TRADE_DAY.plusDays(1)));
+        var basis = ledger.position(owner, account.accountId(), instrument).basis().orElseThrow();
+        assertThat(basis.totalCost().orElseThrow().numerator()).isEqualTo(BigInteger.valueOf(22));
+        assertThat(basis.totalCost().orElseThrow().denominator()).isEqualTo(BigInteger.valueOf(3));
+        assertThat(basis.capitalizedPurchaseFee().orElseThrow().numerator()).isEqualTo(BigInteger.TWO);
+        assertThat(basis.capitalizedPurchaseFee().orElseThrow().denominator()).isEqualTo(BigInteger.valueOf(3));
+
+        ledger.recordSale(owner, account.accountId(), sale("2", TRADE_DAY.plusDays(1)));
+        var closed = ledger.position(owner, account.accountId(), instrument);
+        assertThat(closed.quantity()).isZero();
+        assertThat(closed.basis()).isEmpty();
+        ledger.recordPurchase(owner, account.accountId(), new Purchase(instrument, amount("2"), amount("40"),
+                "RUB", TRADE_DAY.plusDays(2), cash("RUB", "-80", CASH_DAY.plusDays(2)), Optional.empty()));
+        var reopened = ledger.position(owner, account.accountId(), instrument);
+        assertThat(reopened.quantity()).isEqualByComparingTo("2");
+        assertThat(reopened.basis().orElseThrow().totalCost().orElseThrow().toDecimal(2)).isEqualByComparingTo("80");
+        assertThat(reopened.basis().orElseThrow().capitalizedPurchaseFee().orElseThrow().numerator()).isZero();
+    }
+
+    @Test
+    void preservesQuantityAndCashWhenForeignFeeMakesBasisUnknown() {
+        var account = ledger.openManualAccount(owner);
+        var fee = new Fee(cash("USD", "-1", CASH_DAY), FeeTreatment.SEPARATE);
+        ledger.recordPurchase(owner, account.accountId(), purchase(instrument, cash("RUB", "-11", CASH_DAY),
+                Optional.of(fee)));
+        ledger.recordSale(owner, account.accountId(), sale("1", TRADE_DAY.plusDays(1)));
+        var position = ledger.position(owner, account.accountId(), instrument);
+        assertThat(position.quantity()).isEqualByComparingTo("2");
+        var basis = position.basis().orElseThrow();
+        assertThat(basis.acquisitionCost().numerator()).isEqualTo(BigInteger.valueOf(22));
+        assertThat(basis.acquisitionCost().denominator()).isEqualTo(BigInteger.valueOf(3));
+        assertThat(basis.capitalizedPurchaseFee()).isEmpty();
+        assertThat(basis.totalCost()).isEmpty();
+        assertThat(ledger.cashTotals(owner, account.accountId())).containsEntry("USD", amount("-1"))
+                .containsEntry("RUB", amount("-1"));
+    }
+
+    @Test
+    void refusesOversaleWithoutPersistingAnyLeg() {
+        var account = ledger.openManualAccount(owner);
+        ledger.recordPurchase(owner, account.accountId(), purchase(instrument, cash("RUB", "-11", CASH_DAY),
+                Optional.empty()));
+        assertThatThrownBy(() -> ledger.recordSale(owner, account.accountId(), sale("4", TRADE_DAY.plusDays(1))))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("exceeds recorded holdings");
+        assertThat(operationCount(account.ledgerId())).isOne();
+        assertThat(ledger.position(owner, account.accountId(), instrument).quantity()).isEqualByComparingTo("3");
+        assertThat(ledger.cashTotals(owner, account.accountId())).containsEntry("RUB", amount("-11"));
+    }
+
+    @Test
+    void refusesUnprovenOrderInBothTradeDirections() {
+        var account = ledger.openManualAccount(owner);
+        var buy = purchase(instrument, cash("RUB", "-11", CASH_DAY), Optional.empty());
+        ledger.recordPurchase(owner, account.accountId(), buy);
+        assertThatThrownBy(() -> ledger.recordSale(owner, account.accountId(), sale("1", TRADE_DAY)))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("date-only");
+        ledger.recordSale(owner, account.accountId(), sale("1", TRADE_DAY.plusDays(1)));
+        assertThatThrownBy(() -> ledger.recordPurchase(owner, account.accountId(), buy))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("replay");
+        assertThat(operationCount(account.ledgerId())).isEqualTo(2);
+    }
+
+    @Test
+    void deniesAnotherOwnerBothSaleAndProjection() {
+        var account = ledger.openManualAccount(owner);
+        long other = newOwner();
+        assertThatThrownBy(() -> ledger.recordSale(other, account.accountId(), sale("1", TRADE_DAY)))
+                .isInstanceOf(NoSuchElementException.class);
+        assertThatThrownBy(() -> ledger.position(other, account.accountId(), instrument))
+                .isInstanceOf(NoSuchElementException.class);
+        assertThat(operationCount(account.ledgerId())).isZero();
+    }
+
+    @Test
+    void competingSalesCannotBothSpendTheSameHoldings() throws Exception {
+        var account = ledger.openManualAccount(owner);
+        ledger.recordPurchase(owner, account.accountId(), purchase(instrument, cash("RUB", "-11", CASH_DAY),
+                Optional.empty()));
+        var ready = new CountDownLatch(2);
+        var start = new CountDownLatch(1);
+        java.util.concurrent.Callable<Boolean> sell = () -> {
+            ready.countDown();
+            if (!start.await(5, TimeUnit.SECONDS)) {
+                throw new AssertionError("Sale was not released");
+            }
+            try {
+                ledger.recordSale(owner, account.accountId(), sale("2", TRADE_DAY.plusDays(1)));
+                return true;
+            } catch (IllegalArgumentException e) {
+                assertThat(e).hasMessageContaining("exceeds recorded holdings");
+                return false;
+            }
+        };
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var first = pool.submit(sell);
+            var second = pool.submit(sell);
+            assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
+            start.countDown();
+            assertThat(java.util.List.of(first.get(15, TimeUnit.SECONDS), second.get(15, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(true, false);
+        }
+        assertThat(operationCount(account.ledgerId())).isEqualTo(2);
+        assertThat(ledger.position(owner, account.accountId(), instrument).quantity()).isEqualByComparingTo("1");
+    }
+
+    @Autowired private org.springframework.transaction.PlatformTransactionManager transactionManager;
+
+    @Test
+    void reviewForeignFeeMustNotHideProvenNativeAcquisitionCost() {
+        var account = ledger.openManualAccount(owner);
+        var fee = new Fee(cash("USD", "-1", CASH_DAY), FeeTreatment.SEPARATE);
+        ledger.recordPurchase(owner, account.accountId(), new Purchase(instrument, amount("3"), amount("30"),
+                "RUB", TRADE_DAY, cash("RUB", "-90", CASH_DAY), Optional.of(fee)));
+        ledger.recordSale(owner, account.accountId(), sale("1", TRADE_DAY.plusDays(1)));
+        var position = ledger.position(owner, account.accountId(), instrument);
+        assertThat(position.quantity()).isEqualByComparingTo("2");
+        assertThat(ledger.cashTotals(owner, account.accountId())).containsEntry("USD", amount("-1"))
+                .containsEntry("RUB", amount("-80"));
+        assertThat(position.basis().map(basis -> basis.acquisitionCost().toDecimal(2)))
+                .as("known 60 RUB acquisition component survives unconvertible USD fee")
+                .contains(amount("60.00"));
+        var basis = position.basis().orElseThrow();
+        assertThat(basis.capitalizedPurchaseFee()).isEmpty();
+        assertThat(basis.totalCost()).isEmpty();
+    }
+
+    @Test
+    void reviewConflictingKindAndQuantityCannotSilentlyChangePosition() {
+        var account = ledger.openManualAccount(owner);
+        ledger.recordPurchase(owner, account.accountId(), purchase(instrument, cash("RUB", "-90", CASH_DAY),
+                Optional.empty()));
+        var operation = UUID.randomUUID();
+        var write = new org.springframework.transaction.support.TransactionTemplate(transactionManager);
+        try {
+            write.executeWithoutResult(status -> {
+                jdbc.sql("""
+                        INSERT INTO ledger_operation (id, ledger_id, kind, source, status, recorded_by)
+                        VALUES (:id, :ledger, 'BUY', 'MANUAL', 'CONFIRMED', :owner)
+                        """).param("id", operation).param("ledger", account.ledgerId()).param("owner", owner).update();
+                jdbc.sql("""
+                        INSERT INTO ledger_cash_movement (operation_id, currency, amount, cash_date)
+                        VALUES (:id, 'RUB', -11, :day)
+                        """).param("id", operation).param("day", CASH_DAY.plusDays(1)).update();
+                jdbc.sql("""
+                        INSERT INTO ledger_instrument_movement
+                            (operation_id, instrument_id, quantity, unit_price, price_currency, trade_date)
+                        VALUES (:id, :instrument, -1, 11, 'RUB', :day)
+                        """).param("id", operation).param("instrument", instrument).param("day", TRADE_DAY.plusDays(1)).update();
+            });
+        } catch (DataIntegrityViolationException rejected) {
+            return;
+        }
+        var witness = new java.util.concurrent.atomic.AtomicReference<BigDecimal>();
+        var problem = org.assertj.core.api.Assertions.catchThrowable(() ->
+                witness.set(ledger.position(owner, account.accountId(), instrument).quantity()));
+        assertThat(problem).as("database accepted conflicting BUY -1; projection returned quantity %s instead of rejecting conflict",
+                witness.get()).isInstanceOf(IllegalStateException.class).hasMessageContaining("conflicts");
+        assertThatThrownBy(() -> ledger.recordSale(owner, account.accountId(), sale("1", TRADE_DAY.plusDays(2))))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("conflicts");
+        assertThat(operationCount(account.ledgerId())).isEqualTo(2);
+    }
+
+    @Test
+    void rejectsSecondSaleFromAnOlderRepeatableReadSnapshot() throws Exception {
+        var account = ledger.openManualAccount(owner);
+        ledger.recordPurchase(owner, account.accountId(), purchase(instrument, cash("RUB", "-90", CASH_DAY),
+                Optional.empty()));
+        var snapshots = new CountDownLatch(2);
+        java.util.concurrent.Callable<Boolean> sell = () -> {
+            var outer = new org.springframework.transaction.support.TransactionTemplate(transactionManager);
+            outer.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_REPEATABLE_READ);
+            try {
+                return outer.execute(status -> {
+                    assertThat(jdbc.sql("SHOW transaction_isolation").query(String.class).single()).isEqualTo("repeatable read");
+                    assertThat(ledger.position(owner, account.accountId(), instrument).quantity()).isEqualByComparingTo("3");
+                    snapshots.countDown();
+                    try {
+                        if (!snapshots.await(15, TimeUnit.SECONDS)) throw new AssertionError("did not establish both snapshots");
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                    ledger.recordSale(owner, account.accountId(), sale("2", TRADE_DAY.plusDays(1)));
+                    return true;
+                });
+            } catch (IllegalArgumentException | org.springframework.dao.ConcurrencyFailureException rejected) {
+                return false;
+            }
+        };
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var first = pool.submit(sell);
+            var second = pool.submit(sell);
+            var outcomes = java.util.List.of(first.get(25, TimeUnit.SECONDS), second.get(25, TimeUnit.SECONDS));
+            var persistedSales = jdbc.sql("SELECT count(*) FROM ledger_operation WHERE ledger_id = :ledger AND kind = 'SELL'")
+                    .param("ledger", account.ledgerId()).query(Long.class).single();
+            assertThat(outcomes).as("concurrent repeatable-read outcomes, committed sales=%s", persistedSales)
+                    .containsExactlyInAnyOrder(true, false);
+            assertThat(persistedSales).isOne();
+            assertThat(ledger.position(owner, account.accountId(), instrument).quantity()).isEqualByComparingTo("1");
+        }
+    }
+
+    @Test
+    void preservesComparableFeePartUntilThePositionWithForeignFeesIsClosed() {
+        var account = ledger.openManualAccount(owner);
+        var nativeFee = new Fee(cash("RUB", "-3", CASH_DAY), FeeTreatment.INCLUDED_IN_CASH);
+        var foreignFee = new Fee(cash("USD", "-1", CASH_DAY.plusDays(1)), FeeTreatment.SEPARATE);
+        ledger.recordPurchase(owner, account.accountId(), new Purchase(instrument, amount("3"), amount("30"),
+                "RUB", TRADE_DAY, cash("RUB", "-93", CASH_DAY), Optional.of(nativeFee)));
+        ledger.recordPurchase(owner, account.accountId(), new Purchase(instrument, amount("3"), amount("30"),
+                "RUB", TRADE_DAY.plusDays(1), cash("RUB", "-90", CASH_DAY.plusDays(1)), Optional.of(foreignFee)));
+        ledger.recordSale(owner, account.accountId(), sale("2", TRADE_DAY.plusDays(2)));
+        var basis = ledger.position(owner, account.accountId(), instrument).basis().orElseThrow();
+        assertThat(basis.acquisitionCost().toDecimal(2)).isEqualByComparingTo("120");
+        assertThat(basis.knownCapitalizedPurchaseFee().toDecimal(2)).isEqualByComparingTo("2");
+        assertThat(basis.capitalizedPurchaseFee()).isEmpty();
+        assertThat(basis.totalCost()).isEmpty();
+
+        ledger.recordSale(owner, account.accountId(), sale("4", TRADE_DAY.plusDays(2)));
+        ledger.recordPurchase(owner, account.accountId(), new Purchase(instrument, amount("2"), amount("40"),
+                "RUB", TRADE_DAY.plusDays(3), cash("RUB", "-80", CASH_DAY.plusDays(3)), Optional.empty()));
+        var reopened = ledger.position(owner, account.accountId(), instrument).basis().orElseThrow();
+        assertThat(reopened.capitalizedPurchaseFee().orElseThrow().numerator()).isZero();
+        assertThat(reopened.totalCost().orElseThrow().toDecimal(2)).isEqualByComparingTo("80");
+    }
+
+    private Sale sale(String quantity, LocalDate tradeDate) {
+        return new Sale(instrument, amount(quantity), amount("10"), "RUB", tradeDate,
+                cash("RUB", "10", tradeDate.plusDays(2)), Optional.empty());
     }
 
     private long newOwner() {

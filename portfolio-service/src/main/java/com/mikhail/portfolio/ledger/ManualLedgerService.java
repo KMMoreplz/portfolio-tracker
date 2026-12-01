@@ -62,6 +62,20 @@ public class ManualLedgerService {
         }
     }
 
+    public record Sale(long instrumentId, BigDecimal quantity, BigDecimal unitPrice, String priceCurrency,
+                       LocalDate tradeDate, Cash cash, Optional<Fee> fee) {
+        public Sale {
+            validateNumber(quantity);
+            validateNumber(unitPrice);
+            validateCurrency(priceCurrency);
+            validateDate(tradeDate, "Sale requires an execution date");
+            Objects.requireNonNull(fee, "Fee presence must be explicit");
+            if (instrumentId <= 0 || quantity.signum() <= 0 || unitPrice.signum() < 0 || cash.amount().signum() <= 0) {
+                throw new IllegalArgumentException("Invalid signed sale facts");
+            }
+        }
+    }
+
     @Transactional
     public Account openManualAccount(long ownerId) {
         var account = new Account(UUID.randomUUID(), UUID.randomUUID());
@@ -82,10 +96,41 @@ public class ManualLedgerService {
     public UUID recordPurchase(long ownerId, UUID accountId, Purchase purchase) {
         UUID ledgerId = ownedLedger(ownerId, accountId);
         purchase.fee().ifPresent(fee -> validateIncludedFee(purchase.cash(), fee));
+        repository.lockTrades(ledgerId);
+        if (repository.hasSaleOnOrAfter(ledgerId, purchase.instrumentId(), purchase.tradeDate())) {
+            throw new IllegalArgumentException("Purchase on or before a recorded sale requires a separate replay");
+        }
         UUID operation = recordCashOperation(ownerId, ledgerId, "BUY", purchase.cash());
-        repository.insertInstrumentMovement(operation, purchase);
+        repository.insertInstrumentMovement(operation, purchase.instrumentId(), purchase.quantity(), purchase.unitPrice(),
+                purchase.priceCurrency(), purchase.tradeDate());
         purchase.fee().ifPresent(fee -> repository.insertFee(operation, fee));
         return operation;
+    }
+
+    @Transactional
+    public UUID recordSale(long ownerId, UUID accountId, Sale sale) {
+        UUID ledgerId = ownedLedger(ownerId, accountId);
+        sale.fee().ifPresent(fee -> validateIncludedFee(sale.cash(), fee));
+        repository.lockTrades(ledgerId);
+        var trades = repository.trades(ledgerId, sale.instrumentId());
+        if (trades.stream().anyMatch(trade -> trade.tradeDate().isAfter(sale.tradeDate())
+                || (trade.isPurchase() && trade.tradeDate().equals(sale.tradeDate())))) {
+            throw new IllegalArgumentException("Sale conflicts with date-only trade order; replay is not supported");
+        }
+        if (ManualLedgerPosition.fromTrades(trades).quantity().compareTo(sale.quantity()) < 0) {
+            throw new IllegalArgumentException("Sale exceeds recorded holdings");
+        }
+        UUID operation = recordCashOperation(ownerId, ledgerId, "SELL", sale.cash());
+        repository.insertInstrumentMovement(operation, sale.instrumentId(), sale.quantity().negate(), sale.unitPrice(),
+                sale.priceCurrency(), sale.tradeDate());
+        sale.fee().ifPresent(fee -> repository.insertFee(operation, fee));
+        return operation;
+    }
+
+    /** Current position derived only from confirmed manual trade facts. */
+    @Transactional(readOnly = true)
+    public ManualLedgerPosition position(long ownerId, UUID accountId, long instrumentId) {
+        return ManualLedgerPosition.fromTrades(repository.trades(ownedLedger(ownerId, accountId), instrumentId));
     }
 
     /** Sum recorded facts by currency, not an assertion about an external account balance. */
@@ -110,7 +155,7 @@ public class ManualLedgerService {
         Cash component = fee.cash();
         if (fee.treatment() == FeeTreatment.INCLUDED_IN_CASH
                 && (!total.currency().equals(component.currency()) || !total.date().equals(component.date())
-                || total.amount().compareTo(component.amount()) > 0)) {
+                || (total.amount().signum() < 0 && total.amount().compareTo(component.amount()) > 0))) {
             throw new IllegalArgumentException("Included fee must be part of the same cash movement");
         }
     }
