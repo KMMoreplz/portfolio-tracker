@@ -92,6 +92,26 @@ public class ManualLedgerService {
         return recordCashOperation(ownerId, ledgerId, "DEPOSIT", cash);
     }
 
+    /** Records a confirmed account credit, not an announced or estimated payment. */
+    @Transactional
+    public UUID recordDividend(long ownerId, UUID accountId, Cash cash) {
+        UUID ledgerId = ownedLedger(ownerId, accountId);
+        if (cash.amount().signum() <= 0) {
+            throw new IllegalArgumentException("Dividend must be a cash inflow");
+        }
+        return recordCashOperation(ownerId, ledgerId, "DIVIDEND", cash);
+    }
+
+    /** Records an outflow already known to have left this account; does not execute a transfer. */
+    @Transactional
+    public UUID recordWithdrawal(long ownerId, UUID accountId, Cash cash) {
+        UUID ledgerId = ownedLedger(ownerId, accountId);
+        if (cash.amount().signum() >= 0) {
+            throw new IllegalArgumentException("Withdrawal must be a cash outflow");
+        }
+        return recordCashOperation(ownerId, ledgerId, "WITHDRAWAL", cash);
+    }
+
     @Transactional
     public UUID recordPurchase(long ownerId, UUID accountId, Purchase purchase) {
         UUID ledgerId = ownedLedger(ownerId, accountId);

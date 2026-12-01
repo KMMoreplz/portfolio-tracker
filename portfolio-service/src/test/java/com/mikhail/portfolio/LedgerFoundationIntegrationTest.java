@@ -73,6 +73,38 @@ class LedgerFoundationIntegrationTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"DIVIDEND", "WITHDRAWAL"})
+    void runtimeCanAppendCashOperationKinds(String kind) {
+        transaction.executeWithoutResult(status -> {
+            long owner = database.sql("INSERT INTO users (email, password_hash) VALUES (:email, 'fixture') RETURNING id")
+                    .param("email", UUID.randomUUID() + "@example.invalid").query(Long.class).single();
+            UUID account = UUID.randomUUID();
+            UUID ledger = UUID.randomUUID();
+            database.sql("INSERT INTO ledger_account (id, owner_id, mode) VALUES (:id, :owner, 'MANUAL')")
+                    .param("id", account).param("owner", owner).update();
+            database.sql("INSERT INTO account_ledger (id, account_id) VALUES (:id, :account)")
+                    .param("id", ledger).param("account", account).update();
+            database.sql("SET LOCAL ROLE portfolio_runtime").update();
+            UUID operation = UUID.randomUUID();
+            org.assertj.core.api.Assertions.assertThatCode(() -> database.sql("""
+                    INSERT INTO ledger_operation (id, ledger_id, kind, source, status, recorded_by)
+                    VALUES (:op, :ledger, :kind, 'MANUAL', 'CONFIRMED', :owner)
+                    """).param("op", operation).param("ledger", ledger).param("kind", kind).param("owner", owner).update())
+                    .as("runtime can append cash-only operation %s", kind).doesNotThrowAnyException();
+            assertThat(database.sql("SELECT kind FROM ledger_operation WHERE id = :op")
+                    .param("op", operation).query(String.class).single()).isEqualTo(kind);
+            var amount = new java.math.BigDecimal("DIVIDEND".equals(kind) ? "40" : "-40");
+            assertThat(database.sql("""
+                    INSERT INTO ledger_cash_movement (operation_id, currency, amount, cash_date)
+                    VALUES (:op, 'RUB', :amount, DATE '2026-01-03')
+                    """).param("op", operation).param("amount", amount).update()).isOne();
+            assertThat(database.sql("SELECT amount FROM ledger_cash_movement WHERE operation_id = :op")
+                    .param("op", operation).query(java.math.BigDecimal.class).single()).isEqualByComparingTo(amount);
+            status.setRollbackOnly();
+        });
+    }
+
     @Test
     void runtimeCanAdvanceTradeGuardWithoutRewritingTheJournal() {
         assertThat(database.sql("SELECT to_regclass('public.ledger_trade_write_guard')::text")
