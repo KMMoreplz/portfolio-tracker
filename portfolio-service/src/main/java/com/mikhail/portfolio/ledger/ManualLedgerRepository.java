@@ -3,11 +3,13 @@ package com.mikhail.portfolio.ledger;
 import com.mikhail.portfolio.ledger.ManualLedgerService.Account;
 import com.mikhail.portfolio.ledger.ManualLedgerService.Cash;
 import com.mikhail.portfolio.ledger.ManualLedgerService.Fee;
-import com.mikhail.portfolio.ledger.ManualLedgerService.Purchase;
+import com.mikhail.portfolio.ledger.ManualLedgerService.FeeTreatment;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -51,14 +53,15 @@ class ManualLedgerRepository {
                 .param("amount", cash.amount()).param("day", cash.date()).update();
     }
 
-    void insertInstrumentMovement(UUID operation, Purchase purchase) {
+    void insertInstrumentMovement(UUID operation, long instrumentId, BigDecimal quantity, BigDecimal unitPrice,
+                                  String priceCurrency, LocalDate tradeDate) {
         jdbc.sql("""
                 INSERT INTO ledger_instrument_movement
                     (operation_id, instrument_id, quantity, unit_price, price_currency, trade_date)
                 VALUES (:operation, :instrument, :quantity, :price, :currency, :day)
-                """).param("operation", operation).param("instrument", purchase.instrumentId())
-                .param("quantity", purchase.quantity()).param("price", purchase.unitPrice())
-                .param("currency", purchase.priceCurrency()).param("day", purchase.tradeDate()).update();
+                """).param("operation", operation).param("instrument", instrumentId)
+                .param("quantity", quantity).param("price", unitPrice)
+                .param("currency", priceCurrency).param("day", tradeDate).update();
     }
 
     void insertFee(UUID operation, Fee fee) {
@@ -68,6 +71,57 @@ class ManualLedgerRepository {
                 """).param("operation", operation).param("currency", fee.cash().currency())
                 .param("amount", fee.cash().amount()).param("day", fee.cash().date())
                 .param("treatment", fee.treatment().name()).update();
+    }
+
+    void lockTrades(UUID ledgerId) {
+        // Change a real row version so an older Repeatable Read snapshot cannot admit a second sale.
+        jdbc.sql("""
+                INSERT INTO ledger_trade_write_guard (ledger_id) VALUES (:ledger)
+                ON CONFLICT (ledger_id) DO UPDATE
+                SET write_marker = NOT ledger_trade_write_guard.write_marker
+                """).param("ledger", ledgerId).update();
+    }
+
+    boolean hasSaleOnOrAfter(UUID ledgerId, long instrumentId, LocalDate day) {
+        return jdbc.sql("""
+                SELECT EXISTS (
+                    SELECT 1 FROM ledger_operation op
+                    JOIN ledger_instrument_movement movement ON movement.operation_id = op.id
+                    WHERE op.ledger_id = :ledger AND movement.instrument_id = :instrument
+                        AND op.kind = 'SELL' AND movement.trade_date >= :day
+                )
+                """).param("ledger", ledgerId).param("instrument", instrumentId).param("day", day)
+                .query(Boolean.class).single();
+    }
+
+    List<TradeFact> trades(UUID ledgerId, long instrumentId) {
+        return jdbc.sql("""
+                SELECT op.kind, movement.trade_date, movement.quantity, movement.price_currency, cash.currency,
+                    cash.amount, fee.currency AS fee_currency, fee.amount AS fee_amount, fee.treatment
+                FROM ledger_operation op
+                JOIN ledger_instrument_movement movement ON movement.operation_id = op.id
+                JOIN ledger_cash_movement cash ON cash.operation_id = op.id
+                LEFT JOIN ledger_fee fee ON fee.operation_id = op.id
+                WHERE op.ledger_id = :ledger AND movement.instrument_id = :instrument
+                    AND op.kind IN ('BUY', 'SELL')
+                ORDER BY movement.trade_date
+                """).param("ledger", ledgerId).param("instrument", instrumentId)
+                .query((rs, row) -> new TradeFact("BUY".equals(rs.getString("kind")),
+                        rs.getObject("trade_date", LocalDate.class), rs.getBigDecimal("quantity"),
+                        rs.getString("price_currency"), rs.getString("currency"),
+                        rs.getBigDecimal("amount"), rs.getString("fee_currency"), rs.getBigDecimal("fee_amount"),
+                        FeeTreatment.INCLUDED_IN_CASH.name().equals(rs.getString("treatment"))))
+                .list();
+    }
+
+    record TradeFact(boolean isPurchase, LocalDate tradeDate, BigDecimal quantity, String priceCurrency,
+                     String cashCurrency, BigDecimal cashAmount, String feeCurrency, BigDecimal feeAmount,
+                     boolean feeIncluded) {
+        TradeFact {
+            if (quantity.signum() != (isPurchase ? 1 : -1) || cashAmount.signum() != (isPurchase ? -1 : 1)) {
+                throw new IllegalStateException("Manual trade kind conflicts with its recorded movement");
+            }
+        }
     }
 
     Map<String, BigDecimal> cashTotals(UUID ledgerId) {

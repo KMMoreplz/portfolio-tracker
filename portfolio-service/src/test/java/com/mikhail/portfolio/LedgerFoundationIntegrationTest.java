@@ -73,6 +73,41 @@ class LedgerFoundationIntegrationTest {
         }
     }
 
+    @Test
+    void runtimeCanAdvanceTradeGuardWithoutRewritingTheJournal() {
+        assertThat(database.sql("SELECT to_regclass('public.ledger_trade_write_guard')::text")
+                .query(String.class).optional()).as("Flyway creates the separate write guard").isPresent();
+        transaction.executeWithoutResult(status -> {
+            long owner = database.sql("INSERT INTO users (email, password_hash) VALUES (:email, 'fixture') RETURNING id")
+                    .param("email", UUID.randomUUID() + "@example.invalid").query(Long.class).single();
+            UUID account = UUID.randomUUID();
+            UUID ledger = UUID.randomUUID();
+            database.sql("INSERT INTO ledger_account (id, owner_id, mode) VALUES (:id, :owner, 'MANUAL')")
+                    .param("id", account).param("owner", owner).update();
+            database.sql("INSERT INTO account_ledger (id, account_id) VALUES (:id, :account)")
+                    .param("id", ledger).param("account", account).update();
+            database.sql("SET LOCAL ROLE portfolio_runtime").update();
+            assertThat(database.sql("SELECT current_user").query(String.class).single()).isEqualTo("portfolio_runtime");
+            for (boolean marker : new boolean[]{false, true}) {
+                assertThat(database.sql("""
+                        INSERT INTO ledger_trade_write_guard (ledger_id) VALUES (:ledger)
+                        ON CONFLICT (ledger_id) DO UPDATE
+                        SET write_marker = NOT ledger_trade_write_guard.write_marker
+                        """).param("ledger", ledger).update()).isOne();
+                assertThat(database.sql("SELECT write_marker FROM ledger_trade_write_guard WHERE ledger_id = :ledger")
+                        .param("ledger", ledger).query(Boolean.class).single()).isEqualTo(marker);
+            }
+            assertThat(database.sql("""
+                    SELECT has_table_privilege('portfolio_runtime', 'ledger_operation', 'UPDATE')
+                        OR has_table_privilege('portfolio_runtime', 'ledger_trade_write_guard', 'DELETE')
+                        OR has_column_privilege('portfolio_runtime', 'ledger_trade_write_guard', 'ledger_id', 'UPDATE')
+                        OR has_any_column_privilege('market_runtime', 'ledger_trade_write_guard', 'SELECT,INSERT,UPDATE')
+                        OR has_table_privilege('market_runtime', 'ledger_trade_write_guard', 'DELETE')
+                    """).query(Boolean.class).single()).isFalse();
+            status.setRollbackOnly();
+        });
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"infinity", "-infinity"})
     void databaseRejectsInfiniteCashTradeAndFeeDates(String value) {
