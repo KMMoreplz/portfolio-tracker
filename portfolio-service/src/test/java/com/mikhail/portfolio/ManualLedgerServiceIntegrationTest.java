@@ -100,6 +100,123 @@ class ManualLedgerServiceIntegrationTest {
     }
 
     @Test
+    void dividendCreditsOnlyCashWithoutInventingAnInstrumentMovement() {
+        var account = ledger.openManualAccount(owner);
+        ledger.recordDeposit(owner, account.accountId(), cash("RUB", "1000", CASH_DAY));
+        ledger.recordPurchase(owner, account.accountId(), purchase(instrument, cash("RUB", "-300", CASH_DAY), Optional.empty()));
+        var positionBefore = ledger.position(owner, account.accountId(), instrument);
+        var dividend = cash("RUB", "100.000000001", CASH_DAY.plusDays(5));
+
+        UUID operation = ledger.recordDividend(owner, account.accountId(), dividend);
+
+        assertThat(ledger.cashTotals(owner, account.accountId())).containsExactlyEntriesOf(
+                java.util.Map.of("RUB", amount("800.000000001")));
+        assertThat(ledger.position(owner, account.accountId(), instrument)).isEqualTo(positionBefore);
+        assertPostedCashOnly(operation, "DIVIDEND", dividend);
+    }
+
+    @Test
+    void withdrawalDebitsOnlyItsOwnCurrencyWithoutChangingPosition() {
+        var account = ledger.openManualAccount(owner);
+        ledger.recordDeposit(owner, account.accountId(), cash("RUB", "1000", CASH_DAY));
+        ledger.recordDeposit(owner, account.accountId(), cash("USD", "30", CASH_DAY));
+        ledger.recordPurchase(owner, account.accountId(), purchase(instrument, cash("RUB", "-300", CASH_DAY), Optional.empty()));
+        var positionBefore = ledger.position(owner, account.accountId(), instrument);
+        var withdrawal = cash("USD", "-12.345678901", CASH_DAY.plusDays(8));
+
+        UUID operation = ledger.recordWithdrawal(owner, account.accountId(), withdrawal);
+
+        assertThat(ledger.cashTotals(owner, account.accountId())).containsExactlyInAnyOrderEntriesOf(
+                java.util.Map.of("RUB", amount("700"), "USD", amount("17.654321099")));
+        assertThat(ledger.position(owner, account.accountId(), instrument)).isEqualTo(positionBefore);
+        assertPostedCashOnly(operation, "WITHDRAWAL", withdrawal);
+    }
+
+    @Test
+    void rejectsCashOnlyOperationsWithWrongDirectionBeforeAppending() {
+        var account = ledger.openManualAccount(owner);
+        assertThatThrownBy(() -> ledger.recordDividend(owner, account.accountId(), cash("RUB", "-10", CASH_DAY)))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("inflow");
+        assertThatThrownBy(() -> ledger.recordWithdrawal(owner, account.accountId(), cash("RUB", "10", CASH_DAY)))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("outflow");
+        assertThat(operationCount(account.ledgerId())).isZero();
+        assertThat(ledger.cashTotals(owner, account.accountId())).isEmpty();
+    }
+
+    @Test
+    void deniesCashOnlyWritesToAnotherOwnersAccount() {
+        var account = ledger.openManualAccount(owner);
+        long other = newOwner();
+        assertThatThrownBy(() -> ledger.recordDividend(other, account.accountId(), cash("RUB", "10", CASH_DAY)))
+                .isInstanceOf(NoSuchElementException.class);
+        assertThatThrownBy(() -> ledger.recordWithdrawal(other, account.accountId(), cash("RUB", "-10", CASH_DAY)))
+                .isInstanceOf(NoSuchElementException.class);
+        assertThat(operationCount(account.ledgerId())).isZero();
+        assertThat(ledger.cashTotals(owner, account.accountId())).isEmpty();
+    }
+
+    @Autowired private javax.sql.DataSource reviewDataSource;
+
+    @ParameterizedTest
+    @ValueSource(strings = {"DIVIDEND", "WITHDRAWAL"})
+    void databaseRejectsContradictoryCashDirectionWithoutPersistingEitherLeg(String kind) {
+        var account = ledger.openManualAccount(owner);
+        ledger.recordDeposit(owner, account.accountId(), cash("RUB", "100", CASH_DAY));
+        var wrongAmount = amount("DIVIDEND".equals(kind) ? "-40" : "40");
+        var outer = new org.springframework.transaction.support.TransactionTemplate(transactionManager);
+        var op = UUID.randomUUID();
+        assertThatThrownBy(() -> outer.executeWithoutResult(status -> {
+            jdbc.sql("CREATE ROLE portfolio_runtime").update();
+            var connection = org.springframework.jdbc.datasource.DataSourceUtils.getConnection(reviewDataSource);
+            try {
+                org.springframework.jdbc.datasource.init.ScriptUtils.executeSqlScript(connection,
+                        new org.springframework.core.io.ClassPathResource("db/roles/V8__manual_ledger_privileges.sql"));
+            } finally {
+                org.springframework.jdbc.datasource.DataSourceUtils.releaseConnection(connection, reviewDataSource);
+            }
+            jdbc.sql("SET LOCAL ROLE portfolio_runtime").update();
+            assertThat(jdbc.sql("SELECT current_user").query(String.class).single()).isEqualTo("portfolio_runtime");
+            jdbc.sql("""
+                    INSERT INTO ledger_operation (id, ledger_id, kind, source, status, recorded_by)
+                    VALUES (:id, :ledger, :kind, 'MANUAL', 'CONFIRMED', :owner)
+                    """).param("id", op).param("ledger", account.ledgerId()).param("kind", kind)
+                    .param("owner", owner).update();
+            jdbc.sql("""
+                    INSERT INTO ledger_cash_movement (operation_id, currency, amount, cash_date)
+                    VALUES (:id, 'RUB', :amount, :day)
+                    """).param("id", op).param("amount", wrongAmount).param("day", CASH_DAY).update();
+            // Keep the baseline counterexamples independent even when an invalid INSERT succeeds.
+            status.setRollbackOnly();
+        })).as("storage must reject %s with signed %s", kind, wrongAmount)
+                .isInstanceOfSatisfying(DataIntegrityViolationException.class, rejected ->
+                        assertThat(rejected.getMostSpecificCause()).isInstanceOfSatisfying(org.postgresql.util.PSQLException.class, sql -> {
+                            assertThat(sql.getSQLState()).isEqualTo("23514");
+                            assertThat(sql.getServerErrorMessage().getConstraint()).isEqualTo("ledger_cash_movement_kind_direction");
+                        }));
+        assertThat(operationCount(account.ledgerId())).isOne();
+        assertThat(jdbc.sql("SELECT count(*) FROM ledger_cash_movement WHERE operation_id = :id")
+                .param("id", op).query(Long.class).single()).isZero();
+        assertThat(ledger.cashTotals(owner, account.accountId()).get("RUB")).isEqualByComparingTo("100");
+    }
+
+    private void assertPostedCashOnly(UUID operation, String kind, Cash expectedCash) {
+        assertThat(jdbc.sql("""
+                SELECT kind || ':' || source || ':' || status FROM ledger_operation
+                WHERE id = :id AND recorded_by = :owner
+                """).param("id", operation).param("owner", owner).query(String.class).single())
+                .isEqualTo(kind + ":MANUAL:CONFIRMED");
+        assertThat(jdbc.sql("""
+                SELECT currency, amount, cash_date FROM ledger_cash_movement WHERE operation_id = :id
+                """).param("id", operation).query((rs, row) -> new Cash(rs.getString("currency"),
+                        rs.getBigDecimal("amount"), rs.getObject("cash_date", LocalDate.class))).single())
+                .isEqualTo(expectedCash);
+        assertThat(jdbc.sql("""
+                SELECT EXISTS (SELECT 1 FROM ledger_instrument_movement WHERE operation_id = :id)
+                    OR EXISTS (SELECT 1 FROM ledger_fee WHERE operation_id = :id)
+                """).param("id", operation).query(Boolean.class).single()).isFalse();
+    }
+
+    @Test
     void purchasePreservesIndependentCashAndTradeDatesAndAmounts() {
         var account = ledger.openManualAccount(owner);
         assertThat(account).as("manual ledger is available for purchase").isNotNull();
