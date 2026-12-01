@@ -94,7 +94,11 @@ public record ManualLedgerPosition(BigDecimal quantity, Optional<Basis> basis) {
             return null;
         }
         var fee = feeComparable && trade.feeAmount() != null ? trade.feeAmount().negate() : BigDecimal.ZERO;
-        var purchaseCost = ExactAmount.of(trade.cashAmount().negate().subtract(trade.feeIncluded() ? fee : BigDecimal.ZERO));
+        var netPurchaseCost = trade.cashAmount().negate().subtract(trade.feeIncluded() ? fee : BigDecimal.ZERO);
+        if (netPurchaseCost.signum() < 0) {
+            throw new IllegalStateException("Included fee exceeds purchase cash");
+        }
+        var purchaseCost = ExactAmount.of(netPurchaseCost);
         var knownFee = ExactAmount.of(fee);
         if (basis == null) {
             return new Basis(currency, purchaseCost, knownFee, feeComparable);

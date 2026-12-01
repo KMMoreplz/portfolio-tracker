@@ -1,29 +1,61 @@
 package com.mikhail.portfolio;
 
+import com.mikhail.portfolio.ledger.BrokerLedgerObservationStore;
+import com.mikhail.portfolio.ledger.BrokerLedgerObservationStore.Environment;
+import com.mikhail.portfolio.ledger.BrokerLedgerObservationStore.ExternalRef;
+import com.mikhail.portfolio.ledger.BrokerLedgerObservationStore.Input;
+import com.mikhail.portfolio.ledger.BrokerLedgerObservationStore.OriginalPayment;
+import com.mikhail.portfolio.ledger.BrokerLedgerObservationStore.Scope;
+import com.mikhail.portfolio.ledger.BrokerLedgerService;
+import com.mikhail.portfolio.ledger.BrokerLedgerService.Buy;
+import com.mikhail.portfolio.ledger.BrokerLedgerService.CashFact;
+import com.mikhail.portfolio.ledger.BrokerLedgerService.CashKind;
+import com.mikhail.portfolio.ledger.BrokerLedgerService.Component;
+import com.mikhail.portfolio.ledger.BrokerLedgerService.Evidence;
+import com.mikhail.portfolio.ledger.BrokerLedgerService.Origin;
+import com.mikhail.portfolio.ledger.BrokerLedgerService.OriginMode;
+import com.mikhail.portfolio.ledger.BrokerLedgerService.Status;
 import com.mikhail.portfolio.ledger.ManualLedgerService;
+import com.mikhail.portfolio.ledger.ManualLedgerService.AccruedInterest;
+import com.mikhail.portfolio.ledger.ManualLedgerService.BondTrade;
 import com.mikhail.portfolio.ledger.ManualLedgerService.Cash;
+import com.mikhail.portfolio.ledger.ManualLedgerService.CurrencyExchange;
+import com.mikhail.portfolio.ledger.ManualLedgerService.DividendTax;
 import com.mikhail.portfolio.ledger.ManualLedgerService.Fee;
 import com.mikhail.portfolio.ledger.ManualLedgerService.FeeTreatment;
+import com.mikhail.portfolio.ledger.ManualLedgerService.Nominal;
 import com.mikhail.portfolio.ledger.ManualLedgerService.Purchase;
 import com.mikhail.portfolio.ledger.ManualLedgerService.Sale;
+import com.mikhail.portfolio.ledger.ManualLedgerService.StandaloneCashKind;
+import com.mikhail.portfolio.ledger.ManualLedgerService.TaxTreatment;
+import com.mikhail.portfolio.security.JwtService;
+
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.dao.ConcurrencyFailureException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.sql.SQLException;
 import java.time.LocalDate;
+import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.UUID;
@@ -34,10 +66,14 @@ import java.util.concurrent.TimeUnit;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.SoftAssertions.assertSoftly;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @Testcontainers
 @ActiveProfiles("test")
 @SpringBootTest
+@AutoConfigureMockMvc
 class ManualLedgerServiceIntegrationTest {
     @Container
     static final PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:17-alpine");
@@ -51,6 +87,10 @@ class ManualLedgerServiceIntegrationTest {
         registry.add("spring.datasource.password", postgres::getPassword);
     }
 
+    @Autowired private MockMvc mvc;
+    @Autowired private JwtService jwt;
+    @Autowired private BrokerLedgerService brokerLedger;
+    @Autowired private BrokerLedgerObservationStore observations;
     @Autowired private JdbcClient jdbc;
     @Autowired private ManualLedgerService ledger;
     private long owner;
@@ -62,6 +102,400 @@ class ManualLedgerServiceIntegrationTest {
         instrument = jdbc.sql("""
                 INSERT INTO securities(ticker, name, currency) VALUES (:ticker, 'Fixture instrument', 'RUB') RETURNING id
                 """).param("ticker", "L" + owner).query(Long.class).single();
+    }
+
+    @Test
+    void brokerEvidencePreservesRawBytesOriginalDigitsAndTypedReferencesWithoutAPosting() {
+        var scope = new Scope("fixture", Environment.SANDBOX, "account-01");
+        var brokerAccount = seedBoundBrokerAccount(scope);
+        var raw = new byte[]{(byte) 0xf1, 0, 0x11};
+        var rawTimestamp = "2026-11-23T00:30:00.123456789+03:00";
+        var original = new OriginalPayment("RUB", "-9007199254740993.123456789");
+        var refs = java.util.Set.of(new ExternalRef("ORDER", "009"), new ExternalRef("EXECUTION", "009"));
+        var evidence = new Input("fixture-operations", "range=fixture-1", "EXTERNAL_UNKNOWN", rawTimestamp,
+                "fixture-binary", raw, Optional.of(original), refs);
+        var first = observations.append(owner, brokerAccount.accountId(), scope, evidence);
+        var next = observations.append(owner, brokerAccount.accountId(), scope, new Input("fixture-operations", "range=fixture-1",
+                null, null, "fixture-binary", new byte[]{0x22}, Optional.empty(), refs));
+
+        assertThat(first).isNotEqualTo(next);
+        var stored = observations.find(owner, brokerAccount.accountId(), first).orElseThrow();
+        assertThat(stored.scope()).isEqualTo(scope);
+        assertThat(stored.receivedAt()).isNotNull();
+        assertThat(stored.input().payload()).containsExactly(raw);
+        assertThat(stored.input().requestContext()).isEqualTo("range=fixture-1");
+        assertThat(stored.input().sourceStatus()).isEqualTo("EXTERNAL_UNKNOWN");
+        assertThat(stored.input().sourceTimeText()).isEqualTo(rawTimestamp);
+        assertThat(stored.input().payment()).contains(original);
+        assertThat(stored.input().refs()).containsExactlyInAnyOrderElementsOf(refs);
+        var other = observations.find(owner, brokerAccount.accountId(), next).orElseThrow().input();
+        assertThat(other.payment()).isEmpty();
+        assertThat(other.sourceStatus()).isNull();
+        assertThat(other.sourceTimeText()).isNull();
+        assertThat(other.payload()).containsExactly((byte) 0x22);
+        assertThat(operationCount(brokerAccount.ledgerId())).isZero();
+    }
+
+    @Test
+    void brokerEvidenceCannotCrossOwnerAccountOrEnvironment() {
+        var scope = new Scope("fixture", Environment.SANDBOX, "account-01");
+        var brokerAccount = seedBoundBrokerAccount(scope);
+        var input = new Input("fixture-operations", "range=fixture-1", null, null, "fixture-binary", new byte[]{1},
+                Optional.empty(), java.util.Set.of());
+        var foreignOwner = newOwner();
+        var otherAccount = ledger.openManualAccount(owner).accountId();
+        assertThatThrownBy(() -> observations.append(foreignOwner, brokerAccount.accountId(), scope, input))
+                .isInstanceOf(NoSuchElementException.class);
+        assertThatThrownBy(() -> observations.append(owner, otherAccount, scope, input))
+                .isInstanceOf(NoSuchElementException.class);
+        assertThatThrownBy(() -> observations.append(owner, brokerAccount.accountId(),
+                new Scope("fixture", Environment.PRODUCTION, scope.externalAccountRef()), input))
+                .isInstanceOf(NoSuchElementException.class);
+        var id = observations.append(owner, brokerAccount.accountId(), scope, input);
+        assertThat(observations.find(foreignOwner, brokerAccount.accountId(), id)).isEmpty();
+        assertThat(observations.find(owner, otherAccount, id)).isEmpty();
+        assertThat(observations.find(owner, brokerAccount.accountId(), id)).isPresent();
+        assertThat(jdbc.sql("SELECT count(*) FROM ledger_broker_observation WHERE ledger_id = :ledger")
+                .param("ledger", brokerAccount.ledgerId()).query(Long.class).single()).isOne();
+    }
+
+    @Test
+    void confirmedBrokerFactHasExactCashSeparateFromObservationAndStableEvidence() {
+        var scope = new Scope("fixture", Environment.SANDBOX, "canonical-account");
+        var account = seedBoundBrokerAccount(scope);
+        var originalRef = new ExternalRef("EXECUTION", "before-rename");
+        var newRef = new ExternalRef("EXECUTION", "after-rename");
+        var raw = new OriginalPayment("RUB", "-60.130000001");
+        var observed = evidenceObservation(account, scope, originalRef, Optional.of(raw));
+        var confirmation = new Evidence(UUID.randomUUID(), observed, "Independent booking evidence establishes payment role", List.of(originalRef));
+        var purchase = new Buy(purchase(instrument, cash("RUB", raw.amountText(), CASH_DAY), Optional.empty()));
+        var origins = List.of(new Origin(Component.CASH, observed, OriginMode.OBSERVED, "payment", null, null),
+                new Origin(Component.INSTRUMENT, observed, OriginMode.DERIVED, "lots", "lots-to-items:v1", "lots=1;lotSize=3"));
+        var operation = brokerLedger.confirm(owner, account.accountId(), confirmation, purchase, origins);
+        assertThat(brokerLedger.confirm(owner, account.accountId(), confirmation, purchase, origins.reversed())).isEqualTo(operation);
+        assertThatThrownBy(() -> brokerLedger.confirm(owner, account.accountId(), confirmation,
+                new Buy(purchase(instrument, cash("RUB", "-60", CASH_DAY), Optional.empty())), origins))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Local decision ID");
+        var subsequentlyObserved = evidenceObservation(account, scope, newRef, Optional.of(raw));
+        var reassociation = new Evidence(UUID.randomUUID(), subsequentlyObserved, "Same execution independently established after ID change", List.of(newRef));
+        assertThat(brokerLedger.review(owner, account.accountId(), reassociation, Status.CONFIRMED, operation))
+                .isEqualTo(reassociation.decisionId());
+        assertThat(brokerLedger.review(owner, account.accountId(), reassociation, Status.CONFIRMED, operation))
+                .isEqualTo(reassociation.decisionId());
+        var readback = brokerLedger.operationEvidence(owner, account.accountId(), operation).orElseThrow();
+        assertThat(readback.source()).isEqualTo("BROKER");
+        assertThat(readback.kind()).isEqualTo("BUY");
+        assertThat(readback.status()).isEqualTo("CONFIRMED");
+        assertThat(readback.origins()).containsExactlyInAnyOrderElementsOf(origins);
+        assertThat(readback.decisions()).extracting(review -> review.evidence()).containsExactlyInAnyOrder(confirmation, reassociation);
+        assertThat(observations.find(owner, account.accountId(), observed).orElseThrow().input().payment()).contains(raw);
+        assertThat(brokerLedger.confirmedCash(owner, account.accountId(), CASH_DAY.minusDays(1))).isEmpty();
+        assertThat(brokerLedger.confirmedCash(owner, account.accountId(), CASH_DAY).get("RUB")).isEqualByComparingTo(raw.amountText());
+        assertThat(operationCount(account.ledgerId())).isOne();
+    }
+
+    @Test
+    void confirmedBrokerBondPrincipalAndFxKeepIndependentDatedComponents() {
+        var scope = new Scope("fixture", Environment.SANDBOX, "principal-and-fx");
+        var account = seedBoundBrokerAccount(scope);
+        var ref = new ExternalRef("BROKER_FACT", "fixture-related-facts");
+        var observed = evidenceObservation(account, scope, ref, Optional.empty());
+        var nominal = new Nominal("RUB", amount("100"));
+        brokerLedger.confirm(owner, account.accountId(), new Evidence(UUID.randomUUID(), observed, "Executed bond purchase", List.of(ref)),
+                new BrokerLedgerService.Bond(new BondTrade(true, instrument, amount("2"), nominal, TRADE_DAY,
+                        TRADE_DAY.plusDays(1), cash("RUB", "-200", CASH_DAY), Optional.empty(), Optional.empty())),
+                List.of(new Origin(Component.CASH, observed, OriginMode.OBSERVED, "purchase.booking", null, null),
+                        new Origin(Component.BOND_EVENT, observed, OriginMode.OBSERVED, "purchase.delivery", null, null)));
+        var day = CASH_DAY.plusDays(3);
+        var effect = brokerLedger.confirm(owner, account.accountId(), new Evidence(UUID.randomUUID(), observed, "Confirmed amortization", List.of(ref)),
+                new BrokerLedgerService.Amortization(instrument, day, nominal, new Nominal("RUB", amount("80"))),
+                List.of(new Origin(Component.BOND_EVENT, observed, OriginMode.OBSERVED, "principal.nominal", null, null)));
+        var receipt = brokerLedger.confirm(owner, account.accountId(), new Evidence(UUID.randomUUID(), observed, "Confirmed booked principal", List.of(ref)),
+                new CashFact(CashKind.BOND_PRINCIPAL_CREDIT, cash("RUB", "40", day.plusDays(1))),
+                List.of(new Origin(Component.CASH, observed, OriginMode.OBSERVED, "principal.booking", null, null)));
+        var association = new Evidence(UUID.randomUUID(), observed, "Confirmed relation of receipt to amortization", List.of(ref));
+        brokerLedger.linkPrincipalReceipt(owner, account.accountId(), association, effect, receipt);
+        brokerLedger.linkPrincipalReceipt(owner, account.accountId(), association, effect, receipt);
+        assertThat(brokerLedger.confirmedCash(owner, account.accountId(), day).get("RUB")).isEqualByComparingTo("-200");
+        assertThat(brokerLedger.confirmedCash(owner, account.accountId(), day.plusDays(1)).get("RUB")).isEqualByComparingTo("-160");
+
+        brokerLedger.confirm(owner, account.accountId(), new Evidence(UUID.randomUUID(), observed, "Both native FX bookings", List.of(ref)),
+                new BrokerLedgerService.Exchange(new CurrencyExchange(cash("RUB", "-90", day.plusDays(2)),
+                        cash("USD", "1.000000001", day.plusDays(4)), Optional.empty())),
+                List.of(new Origin(Component.FX_DEBIT, observed, OriginMode.OBSERVED, "exchange.debit", null, null),
+                        new Origin(Component.FX_CREDIT, observed, OriginMode.OBSERVED, "exchange.credit", null, null)));
+        assertThat(brokerLedger.confirmedCash(owner, account.accountId(), day.plusDays(2))).doesNotContainKey("USD");
+        assertThat(brokerLedger.confirmedCash(owner, account.accountId(), day.plusDays(4)).get("USD")).isEqualByComparingTo("1.000000001");
+        assertThat(operationCount(account.ledgerId())).isEqualTo(4);
+        assertThat(jdbc.sql("SELECT cash_operation_id FROM ledger_bond_principal_cash WHERE effect_id = :id")
+                .param("id", effect).query(UUID.class).single()).isEqualTo(receipt);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"PARTIAL", "CONFLICT", "UNSUPPORTED"})
+    void unresolvedBrokerObservationDoesNotBecomeCash(String status) {
+        var scope = new Scope("fixture", Environment.SANDBOX, "unresolved-account");
+        var account = seedBoundBrokerAccount(scope);
+        var ref = new ExternalRef("ORDER", "not-an-execution");
+        var observed = evidenceObservation(account, scope, ref, Optional.of(new OriginalPayment("RUB", "-99")));
+        var assessment = new Evidence(UUID.randomUUID(), observed, "No independent booking evidence", List.of(ref));
+        var id = brokerLedger.review(owner, account.accountId(), assessment, Status.valueOf(status), null);
+        var review = brokerLedger.reviewDetails(owner, account.accountId(), id).orElseThrow();
+        assertThat(review.status().name()).isEqualTo(status);
+        assertThat(review.evidence()).isEqualTo(assessment);
+        assertThat(review.operationId()).isNull();
+        assertThat(brokerLedger.confirmedCash(owner, account.accountId(), CASH_DAY)).isEmpty();
+        assertThat(operationCount(account.ledgerId())).isZero();
+    }
+
+    @Test
+    void brokerDecisionRollbackKeepsRawEvidenceButPostsNothingWithoutMatchingProvenance() {
+        var scope = new Scope("fixture", Environment.SANDBOX, "rollback-account");
+        var account = seedBoundBrokerAccount(scope);
+        var other = seedBoundBrokerAccount(scope);
+        var ref = new ExternalRef("CASH_MOVEMENT", "deposit-ref");
+        var raw = new OriginalPayment("RUB", "100");
+        var observed = evidenceObservation(account, scope, ref, Optional.of(raw));
+        var unrelated = evidenceObservation(other, scope, ref, Optional.of(raw));
+        var decision = new Evidence(UUID.randomUUID(), observed, "Booking evidence", List.of(ref));
+        var fact = new CashFact(CashKind.DEPOSIT, cash("RUB", "100", CASH_DAY));
+        assertThatThrownBy(() -> brokerLedger.confirm(owner, account.accountId(), decision, fact, List.of(
+                new Origin(Component.CASH, unrelated, OriginMode.OBSERVED, "payment", null, null))))
+                .isInstanceOf(NoSuchElementException.class);
+        assertThatThrownBy(() -> brokerLedger.confirm(owner, account.accountId(), decision, fact, List.of()))
+                .isInstanceOfSatisfying(DataIntegrityViolationException.class,
+                        error -> assertThat(error.getMostSpecificCause()).isInstanceOfSatisfying(org.postgresql.util.PSQLException.class,
+                                sql -> assertThat(sql.getServerErrorMessage().getConstraint()).isEqualTo("ledger_operation_requires_evidence")));
+        assertThat(brokerLedger.reviewDetails(owner, account.accountId(), decision.decisionId())).isEmpty();
+        assertThat(brokerLedger.confirmedCash(owner, account.accountId(), CASH_DAY)).isEmpty();
+        assertThat(observations.find(owner, account.accountId(), observed)).isPresent();
+        assertThat(operationCount(account.ledgerId())).isZero();
+    }
+
+    @Test
+    void evidenceHttpReadUsesJwtOwnerAndExactStringsWithoutReturningRawPayload() throws Exception {
+        var scope = new Scope("fixture", Environment.SANDBOX, "http-account");
+        var account = seedBoundBrokerAccount(scope);
+        var ref = new ExternalRef("CASH_MOVEMENT", "deposit-ref");
+        var observed = evidenceObservation(account, scope, ref,
+                Optional.of(new OriginalPayment("RUB", "9007199254740993.123456789")));
+        var assessment = new Evidence(UUID.randomUUID(), observed, "Booking evidence", List.of(ref));
+        var operation = brokerLedger.confirm(owner, account.accountId(), assessment,
+                new CashFact(CashKind.DEPOSIT, cash("RUB", "9007199254740993.123456789", CASH_DAY)),
+                List.of(new Origin(Component.CASH, observed, OriginMode.OBSERVED, "payment", null, null)));
+        String base = "/api/ledger-accounts/" + account.accountId();
+        String token = bearerFor(owner);
+        mvc.perform(get(base + "/operations/" + operation + "/evidence").header("Authorization", token))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.operationId").value(operation.toString()))
+                .andExpect(jsonPath("$.source").value("BROKER"))
+                .andExpect(jsonPath("$.origins[0].observationId").value(observed.toString()))
+                .andExpect(jsonPath("$.decisions[0].evidence.links[0].value").value("deposit-ref"));
+        mvc.perform(get(base + "/observations/" + observed).header("Authorization", token)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.originalPayment.amountText").value("9007199254740993.123456789"))
+                .andExpect(jsonPath("$.sourceTimeText").value("2026-11-23T00:30:00.123456789+03:00"))
+                .andExpect(jsonPath("$.payload").doesNotExist());
+        mvc.perform(get(base + "/operations/" + operation + "/evidence").header("Authorization", bearerFor(newOwner())))
+                .andExpect(status().isNotFound());
+        mvc.perform(get(base + "/observations/" + observed).header("Authorization", bearerFor(newOwner())))
+                .andExpect(status().isNotFound());
+        mvc.perform(get(base + "/observations/" + observed).header("Authorization", "Bearer " + jwt.issueToken("wrong@example.invalid", owner)))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(get(base + "/decisions/" + assessment.decisionId()).header("Authorization", token)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("CONFIRMED"));
+        mvc.perform(get(base + "/observations/" + observed)).andExpect(status().isUnauthorized());
+    }
+
+    private String bearerFor(long user) {
+        var email = jdbc.sql("SELECT email FROM users WHERE id = :id").param("id", user).query(String.class).single();
+        return "Bearer " + jwt.issueToken(email, user);
+    }
+
+    @Test
+    void separatelyAppendedBrokerComponentCannotBypassProvenance() {
+        var scope = new Scope("fixture", Environment.SANDBOX, "guard-account");
+        var account = seedBoundBrokerAccount(scope);
+        var ref = new ExternalRef("EXECUTION", "purchase");
+        var observed = evidenceObservation(account, scope, ref, Optional.of(new OriginalPayment("RUB", "-100")));
+        var confirmation = new Evidence(UUID.randomUUID(), observed, "Booking evidence", List.of(ref));
+        var operation = brokerLedger.confirm(owner, account.accountId(), confirmation,
+                new Buy(purchase(instrument, cash("RUB", "-100", CASH_DAY), Optional.empty())),
+                List.of(new Origin(Component.CASH, observed, OriginMode.OBSERVED, "payment", null, null),
+                        new Origin(Component.INSTRUMENT, observed, OriginMode.OBSERVED, "quantity", null, null)));
+        assertThatThrownBy(() -> new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            jdbc.sql("""
+                    INSERT INTO ledger_fee (operation_id, currency, amount, cash_date, treatment)
+                    VALUES (:op, 'RUB', -1, :day, 'SEPARATE')
+                    """).param("op", operation).param("day", CASH_DAY).update();
+            // Explicit checkpoint preserves rollback even on the older schema where the invariant is missing.
+            jdbc.sql("SET CONSTRAINTS ALL IMMEDIATE").update();
+            status.setRollbackOnly();
+        })).isInstanceOfSatisfying(DataIntegrityViolationException.class,
+                error -> assertThat(error.getMostSpecificCause()).isInstanceOfSatisfying(org.postgresql.util.PSQLException.class,
+                        sql -> assertThat(sql.getServerErrorMessage().getConstraint()).isEqualTo("ledger_operation_requires_evidence")));
+        assertThat(brokerLedger.confirmedCash(owner, account.accountId(), CASH_DAY).get("RUB")).isEqualByComparingTo("-100");
+    }
+
+    @Test
+    void differentDecisionIdDoesNotBookTheSameObservedPaymentAgain() {
+        var scope = new Scope("fixture", Environment.SANDBOX, "stable-occurrence");
+        var account = seedBoundBrokerAccount(scope);
+        var ref = new ExternalRef("CASH_MOVEMENT", "deposit-one");
+        var payment = Optional.of(new OriginalPayment("RUB", "100"));
+        var observed = evidenceObservation(account, scope, ref, payment);
+        var origin = new Origin(Component.CASH, observed, OriginMode.OBSERVED, "payment", null, null);
+        var deposit = new CashFact(CashKind.DEPOSIT, cash("RUB", "100", CASH_DAY));
+        var first = brokerLedger.confirm(owner, account.accountId(),
+                new Evidence(UUID.randomUUID(), observed, "One independently confirmed occurrence", List.of(ref)), deposit, List.of(origin));
+        var repeat = new Evidence(UUID.randomUUID(), observed, "Same occurrence during another review", List.of(ref));
+        assertThat(brokerLedger.confirm(owner, account.accountId(), repeat, deposit, List.of(origin))).isEqualTo(first);
+        assertThat(brokerLedger.reviewDetails(owner, account.accountId(), repeat.decisionId()).orElseThrow().operationId()).isEqualTo(first);
+        assertThat(operationCount(account.ledgerId())).isOne();
+        assertThat(brokerLedger.confirmedCash(owner, account.accountId(), CASH_DAY).get("RUB")).isEqualByComparingTo("100");
+        var contradictory = new Evidence(UUID.randomUUID(), observed, "Same payment with a different assumed cash date", List.of(ref));
+        assertThatThrownBy(() -> brokerLedger.confirm(owner, account.accountId(), contradictory,
+                new CashFact(CashKind.DEPOSIT, cash("RUB", "100", CASH_DAY.plusDays(1))), List.of(origin)))
+                .isInstanceOfSatisfying(DataIntegrityViolationException.class,
+                        error -> assertThat(error.getMostSpecificCause()).isInstanceOfSatisfying(org.postgresql.util.PSQLException.class,
+                                sql -> assertThat(sql.getServerErrorMessage().getConstraint()).isEqualTo("ledger_observed_component_once")));
+        assertThat(brokerLedger.reviewDetails(owner, account.accountId(), contradictory.decisionId())).isEmpty();
+        assertThat(brokerLedger.confirmedCash(owner, account.accountId(), CASH_DAY.plusDays(1)).get("RUB")).isEqualByComparingTo("100");
+
+        var otherRef = new ExternalRef("CASH_MOVEMENT", "deposit-two");
+        var other = evidenceObservation(account, scope, otherRef, payment);
+        var independent = brokerLedger.confirm(owner, account.accountId(),
+                new Evidence(UUID.randomUUID(), other, "A separately confirmed second deposit", List.of(otherRef)), deposit,
+                List.of(new Origin(Component.CASH, other, OriginMode.OBSERVED, "payment", null, null)));
+        assertThat(independent).isNotEqualTo(first);
+        assertThat(operationCount(account.ledgerId())).isEqualTo(2);
+        assertThat(brokerLedger.confirmedCash(owner, account.accountId(), CASH_DAY).get("RUB")).isEqualByComparingTo("200");
+    }
+
+    @Test
+    void brokerCashConflictIsExposedWithoutDiscardingUnrelatedCash() throws Exception {
+        var scope = new Scope("fixture", Environment.SANDBOX, "conflicted-payment");
+        var account = seedBoundBrokerAccount(scope);
+        var disputed = confirmObservedDeposit(account, scope, "parent", "RUB", "100", CASH_DAY);
+        confirmObservedDeposit(account, scope, "independent-rub", "RUB", "30", CASH_DAY.minusDays(1));
+        confirmObservedDeposit(account, scope, "independent-usd", "USD", "10", CASH_DAY.minusDays(1));
+        var forkA = new ExternalRef("REVISION", "branch-a");
+        var forkB = new ExternalRef("REVISION", "branch-b");
+        brokerLedger.review(owner, account.accountId(), new Evidence(UUID.randomUUID(),
+                evidenceObservation(account, scope, forkA, Optional.of(new OriginalPayment("RUB", "110"))),
+                "Both branches supersede the same confirmed payment and cannot be ordered", List.of(forkA)), Status.CONFLICT, disputed);
+        brokerLedger.review(owner, account.accountId(), new Evidence(UUID.randomUUID(),
+                evidenceObservation(account, scope, forkB, Optional.of(new OriginalPayment("RUB", "120"))),
+                "Both branches supersede the same confirmed payment and cannot be ordered", List.of(forkB)), Status.CONFLICT, disputed);
+
+        assertThat(brokerLedger.operationEvidence(owner, account.accountId(), disputed).orElseThrow().status()).isEqualTo("CONFLICT");
+        assertThatThrownBy(() -> brokerLedger.confirmedCash(owner, account.accountId(), CASH_DAY))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("conflict");
+        assertThat(brokerLedger.confirmedCash(owner, account.accountId(), CASH_DAY.minusDays(1)).get("RUB")).isEqualByComparingTo("30");
+        String url = "/api/ledger-accounts/" + account.accountId() + "/cash";
+        mvc.perform(get(url).param("asOf", CASH_DAY.toString()).header("Authorization", bearerFor(owner)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("CONFLICT"))
+                .andExpect(jsonPath("$.currencies.RUB.status").value("CONFLICT"))
+                .andExpect(jsonPath("$.currencies.RUB.confirmedSubtotal").value("30"))
+                .andExpect(jsonPath("$.currencies.RUB.confirmedTotal").doesNotExist())
+                .andExpect(jsonPath("$.currencies.USD.confirmedTotal").value("10"));
+        mvc.perform(get(url).param("asOf", CASH_DAY.toString()).header("Authorization", bearerFor(newOwner())))
+                .andExpect(status().isNotFound());
+        assertThat(jdbc.sql("SELECT amount FROM ledger_cash_movement WHERE operation_id = :id")
+                .param("id", disputed).query(BigDecimal.class).single()).isEqualByComparingTo("100");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"WRONG_AMOUNT", "WRONG_CURRENCY", "MISSING_VALUE"})
+    void typedObservedPaymentCannotBeBookedWithDifferentAmountCurrencyOrAbsentSource(String scenario) {
+        var scope = new Scope("fixture", Environment.SANDBOX, "payment-check");
+        var account = seedBoundBrokerAccount(scope);
+        var ref = new ExternalRef("CASH_MOVEMENT", "deposit");
+        var observed = evidenceObservation(account, scope, ref, scenario.equals("MISSING_VALUE") ? Optional.empty()
+                : Optional.of(new OriginalPayment("RUB", "100.00")));
+        var evidence = new Evidence(UUID.randomUUID(), observed, "Direct source copy", List.of(ref));
+        var origin = new Origin(Component.CASH, observed, OriginMode.OBSERVED, "payment", null, null);
+        var cash = cash(scenario.equals("WRONG_CURRENCY") ? "USD" : "RUB", scenario.equals("WRONG_AMOUNT") ? "101" : "100", CASH_DAY);
+        assertThatThrownBy(() -> brokerLedger.confirm(owner, account.accountId(), evidence, new CashFact(CashKind.DEPOSIT, cash), List.of(origin)))
+                .isInstanceOfSatisfying(DataIntegrityViolationException.class,
+                        error -> assertThat(error.getMostSpecificCause()).isInstanceOfSatisfying(org.postgresql.util.PSQLException.class,
+                                sql -> assertThat(sql.getServerErrorMessage().getConstraint()).isEqualTo("ledger_observed_payment_matches_fact")));
+        assertThat(operationCount(account.ledgerId())).isZero();
+        assertThat(brokerLedger.reviewDetails(owner, account.accountId(), evidence.decisionId())).isEmpty();
+        assertThat(observations.find(owner, account.accountId(), observed)).isPresent();
+    }
+
+    @Test
+    void conflictOnOneExchangeLegDoesNotEraseConfirmedOtherLeg() {
+        var scope = new Scope("fixture", Environment.SANDBOX, "fx-conflict");
+        var account = seedBoundBrokerAccount(scope);
+        var ref = new ExternalRef("EXCHANGE", "fx-1");
+        var observed = evidenceObservation(account, scope, ref, Optional.empty());
+        var op = brokerLedger.confirm(owner, account.accountId(), new Evidence(UUID.randomUUID(), observed, "Both bookings", List.of(ref)),
+                new BrokerLedgerService.Exchange(new CurrencyExchange(cash("RUB", "-100", CASH_DAY),
+                        cash("USD", "1", CASH_DAY.plusDays(2)), Optional.empty())), List.of(
+                        new Origin(Component.FX_DEBIT, observed, OriginMode.OBSERVED, "debit.booking", null, null),
+                        new Origin(Component.FX_CREDIT, observed, OriginMode.OBSERVED, "credit.booking", null, null)));
+        var fork = new ExternalRef("REVISION", "fx-credit-conflict");
+        var revision = evidenceObservation(account, scope, fork, Optional.empty());
+        var evidence = new Evidence(UUID.randomUUID(), revision, "Proof concerns the credit only", List.of(fork));
+        assertThatThrownBy(() -> brokerLedger.review(owner, account.accountId(), evidence, Status.CONFLICT, op))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("explicit target");
+        brokerLedger.reviewComponentConflict(owner, account.accountId(), evidence, op, Component.FX_CREDIT);
+        assertThat(brokerLedger.reviewDetails(owner, account.accountId(), evidence.decisionId()).orElseThrow().conflictingComponent())
+                .isEqualTo(Component.FX_CREDIT);
+        assertThat(brokerLedger.cashSnapshot(owner, account.accountId(), CASH_DAY).status())
+                .isEqualTo(BrokerLedgerService.CashStatus.CONFIRMED_FACTS_ONLY);
+        var snapshot = brokerLedger.cashSnapshot(owner, account.accountId(), CASH_DAY.plusDays(2));
+        assertThat(snapshot.status()).isEqualTo(BrokerLedgerService.CashStatus.CONFLICT);
+        assertThat(snapshot.currencies().get("RUB").confirmedTotal()).isEqualTo("-100");
+        assertThat(snapshot.currencies().get("USD").confirmedSubtotal()).isNull();
+        assertThat(snapshot.currencies().get("USD").confirmedTotal()).isNull();
+    }
+
+    @Test
+    void explicitlyDerivedPaymentDoesNotOverwriteTheOriginalAmount() {
+        var scope = new Scope("fixture", Environment.SANDBOX, "derived-payment");
+        var account = seedBoundBrokerAccount(scope);
+        var ref = new ExternalRef("CASH_MOVEMENT", "derived");
+        var original = new OriginalPayment("RUB", "99.00");
+        var observed = evidenceObservation(account, scope, ref, Optional.of(original));
+        var evidence = new Evidence(UUID.randomUUID(), observed, "Fixture: separately proven result", List.of(ref));
+        var origin = new Origin(Component.CASH, observed, OriginMode.DERIVED, "payment", "reconcile:v1",
+                "payment:99.00 RUB; independently confirmed adjustment:1 RUB");
+        var op = brokerLedger.confirm(owner, account.accountId(), evidence,
+                new CashFact(CashKind.DEPOSIT, cash("RUB", "100", CASH_DAY)), List.of(origin));
+        assertThat(brokerLedger.operationEvidence(owner, account.accountId(), op).orElseThrow().origins()).containsExactly(origin);
+        assertThat(observations.find(owner, account.accountId(), observed).orElseThrow().input().payment()).contains(original);
+        assertThat(brokerLedger.confirmedCash(owner, account.accountId(), CASH_DAY).get("RUB")).isEqualByComparingTo("100");
+    }
+
+    private UUID confirmObservedDeposit(ManualLedgerService.Account account, Scope scope, String id, String currency, String value, LocalDate day) {
+        var ref = new ExternalRef("CASH_MOVEMENT", id);
+        var observation = evidenceObservation(account, scope, ref, Optional.of(new OriginalPayment(currency, value)));
+        return brokerLedger.confirm(owner, account.accountId(), new Evidence(UUID.randomUUID(), observation, "Independent booking", List.of(ref)),
+                new CashFact(CashKind.DEPOSIT, cash(currency, value, day)),
+                List.of(new Origin(Component.CASH, observation, OriginMode.OBSERVED, "payment", null, null)));
+    }
+
+    private UUID evidenceObservation(ManualLedgerService.Account account, Scope scope, ExternalRef ref,
+                                     Optional<OriginalPayment> payment) {
+        return observations.append(owner, account.accountId(), scope, new Input("fixture-operations", "range=fixture-1",
+                "EXTERNAL_STATUS", "2026-11-23T00:30:00.123456789+03:00", "fixture-binary", new byte[]{1, 0, 3},
+                payment, java.util.Set.of(ref)));
+    }
+
+    private ManualLedgerService.Account seedBoundBrokerAccount(Scope scope) {
+        var account = new ManualLedgerService.Account(UUID.randomUUID(), UUID.randomUUID());
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            jdbc.sql("INSERT INTO ledger_account (id, owner_id, mode) VALUES (:id, :owner, 'BROKER')")
+                    .param("id", account.accountId()).param("owner", owner).update();
+            jdbc.sql("INSERT INTO account_ledger (id, account_id) VALUES (:ledger, :account)")
+                    .param("ledger", account.ledgerId()).param("account", account.accountId()).update();
+            jdbc.sql("INSERT INTO ledger_broker_scope (ledger_id, broker, environment) VALUES (:ledger, :source, :env)")
+                    .param("ledger", account.ledgerId()).param("source", scope.broker()).param("env", scope.environment().name()).update();
+            jdbc.sql("INSERT INTO ledger_broker_account_ref (ledger_id, external_account_ref) VALUES (:ledger, :ref)")
+                    .param("ledger", account.ledgerId()).param("ref", scope.externalAccountRef()).update();
+        });
+        return account;
     }
 
     @Test
@@ -113,6 +547,82 @@ class ManualLedgerServiceIntegrationTest {
                 java.util.Map.of("RUB", amount("800.000000001")));
         assertThat(ledger.position(owner, account.accountId(), instrument)).isEqualTo(positionBefore);
         assertPostedCashOnly(operation, "DIVIDEND", dividend);
+        assertThat(jdbc.sql("SELECT count(*) FROM ledger_dividend_tax WHERE operation_id = :id")
+                .param("id", operation).query(Long.class).single()).isZero();
+    }
+
+    @Test
+    void alreadyWithheldDividendTaxDoesNotReduceTheNetCreditAgain() {
+        var account = ledger.openManualAccount(owner);
+        ledger.recordPurchase(owner, account.accountId(), purchase(instrument, cash("RUB", "-300", CASH_DAY), Optional.empty()));
+        var before = ledger.position(owner, account.accountId(), instrument);
+        var payout = cash("RUB", "87", CASH_DAY.plusDays(2));
+        var tax = cash("RUB", "-13", CASH_DAY.plusDays(1));
+
+        var operation = ledger.recordDividend(owner, account.accountId(), payout,
+                Optional.of(new DividendTax(tax, TaxTreatment.INCLUDED_IN_CASH)));
+
+        assertThat(ledger.cashTotals(owner, account.accountId())).containsExactlyEntriesOf(java.util.Map.of("RUB", amount("-213")));
+        assertThat(ledger.position(owner, account.accountId(), instrument)).isEqualTo(before);
+        assertPostedCashOnly(operation, "DIVIDEND", payout);
+        assertTaxFact(operation, tax, "INCLUDED_IN_CASH");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"RUB", "USD"})
+    void separatelyDebitedDividendTaxAppliesOnceInItsOwnCurrencyAndDate(String currency) {
+        var account = ledger.openManualAccount(owner);
+        ledger.recordPurchase(owner, account.accountId(), purchase(instrument, cash("RUB", "-300", CASH_DAY), Optional.empty()));
+        var before = ledger.position(owner, account.accountId(), instrument);
+        var payout = cash("RUB", "100", CASH_DAY.plusDays(2));
+        var tax = cash(currency, "RUB".equals(currency) ? "-13" : "-0.123456789", CASH_DAY.plusDays(6));
+
+        var operation = ledger.recordDividend(owner, account.accountId(), payout,
+                Optional.of(new DividendTax(tax, TaxTreatment.SEPARATE)));
+
+        var expectedTotals = "RUB".equals(currency) ? java.util.Map.of("RUB", amount("-213"))
+                : java.util.Map.of("RUB", amount("-200"), "USD", amount("-0.123456789"));
+        assertCashOn(account.accountId(), payout.date().minusDays(1), "-300");
+        assertCashOn(account.accountId(), payout.date(), "-200");
+        assertCashOn(account.accountId(), tax.date().minusDays(1), "-200");
+        assertThat(ledger.cashTotals(owner, account.accountId(), tax.date())).containsExactlyInAnyOrderEntriesOf(expectedTotals);
+        assertThat(ledger.cashTotals(owner, account.accountId())).containsExactlyInAnyOrderEntriesOf(expectedTotals);
+        assertThat(ledger.position(owner, account.accountId(), instrument)).isEqualTo(before);
+        assertPostedCashOnly(operation, "DIVIDEND", payout);
+        assertTaxFact(operation, tax, "SEPARATE");
+    }
+
+    @Test
+    void rejectsPositiveTaxAndIncludedTaxInDifferentCurrencyWithoutPosting() {
+        var account = ledger.openManualAccount(owner);
+        var dividend = cash("RUB", "87", CASH_DAY);
+        assertThatThrownBy(() -> new DividendTax(cash("RUB", "13", CASH_DAY), TaxTreatment.SEPARATE))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("outflow");
+        var mismatched = new DividendTax(cash("USD", "-13", CASH_DAY), TaxTreatment.INCLUDED_IN_CASH);
+        assertThatThrownBy(() -> ledger.recordDividend(owner, account.accountId(), dividend, Optional.of(mismatched)))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("currency of the credit");
+        assertThat(operationCount(account.ledgerId())).isZero();
+        assertThat(ledger.cashTotals(owner, account.accountId())).isEmpty();
+    }
+
+    @Test
+    void anotherOwnerCannotBookDividendOrLinkedTax() {
+        var account = ledger.openManualAccount(owner);
+        long other = newOwner();
+        var tax = new DividendTax(cash("RUB", "-13", CASH_DAY), TaxTreatment.SEPARATE);
+        assertThatThrownBy(() -> ledger.recordDividend(other, account.accountId(), cash("RUB", "100", CASH_DAY), Optional.of(tax)))
+                .isInstanceOf(NoSuchElementException.class);
+        assertThat(operationCount(account.ledgerId())).isZero();
+        assertThat(ledger.cashTotals(owner, account.accountId())).isEmpty();
+    }
+
+    private void assertTaxFact(UUID operation, Cash expectedCash, String treatment) {
+        var fact = jdbc.sql("""
+                SELECT currency, amount, cash_date, treatment FROM ledger_dividend_tax WHERE operation_id = :id
+                """).param("id", operation).query((rs, row) -> java.util.Map.entry(rs.getString("treatment"),
+                        new Cash(rs.getString("currency"), rs.getBigDecimal("amount"),
+                                rs.getObject("cash_date", LocalDate.class)))).single();
+        assertThat(fact).isEqualTo(java.util.Map.entry(treatment, expectedCash));
     }
 
     @Test
@@ -163,7 +673,7 @@ class ManualLedgerServiceIntegrationTest {
         var account = ledger.openManualAccount(owner);
         ledger.recordDeposit(owner, account.accountId(), cash("RUB", "100", CASH_DAY));
         var wrongAmount = amount("DIVIDEND".equals(kind) ? "-40" : "40");
-        var outer = new org.springframework.transaction.support.TransactionTemplate(transactionManager);
+        var outer = new TransactionTemplate(transactionManager);
         var op = UUID.randomUUID();
         assertThatThrownBy(() -> outer.executeWithoutResult(status -> {
             jdbc.sql("CREATE ROLE portfolio_runtime").update();
@@ -214,6 +724,360 @@ class ManualLedgerServiceIntegrationTest {
                 SELECT EXISTS (SELECT 1 FROM ledger_instrument_movement WHERE operation_id = :id)
                     OR EXISTS (SELECT 1 FROM ledger_fee WHERE operation_id = :id)
                 """).param("id", operation).query(Boolean.class).single()).isFalse();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"SEPARATE", "INCLUDED_IN_CASH"})
+    void confirmedFxMovesBothNativeAmountsWithIndependentDatesAndNoDoubleFee(String mode) {
+        var account = ledger.openManualAccount(owner);
+        ledger.recordPurchase(owner, account.accountId(), purchase(instrument, cash("RUB", "-60", CASH_DAY), Optional.empty()));
+        var before = ledger.position(owner, account.accountId(), instrument);
+        var debit = cash("RUB", "-100.000000001", CASH_DAY.plusDays(2));
+        var credit = cash("USD", "1.123456789", CASH_DAY.plusDays(3));
+        var treatment = FeeTreatment.valueOf(mode);
+        var fee = new Fee(treatment == FeeTreatment.SEPARATE
+                ? cash("EUR", "-0.01", CASH_DAY.plusDays(4))
+                : cash("RUB", "-0.01", debit.date()), treatment);
+        var operation = ledger.recordCurrencyExchange(owner, account.accountId(), new CurrencyExchange(debit, credit, Optional.of(fee)));
+        var totals = ledger.cashTotals(owner, account.accountId());
+        assertThat(totals).containsEntry("RUB", amount("-160.000000001")).containsEntry("USD", amount("1.123456789"));
+        if (treatment == FeeTreatment.SEPARATE) {
+            assertThat(totals).hasSize(3).containsEntry("EUR", amount("-0.01"));
+        } else {
+            assertThat(totals).hasSize(2);
+        }
+        assertThat(jdbc.sql("""
+                SELECT debit_currency, debit_amount, debit_date, credit_currency, credit_amount, credit_date
+                FROM ledger_fx_exchange WHERE operation_id = :id
+                """).param("id", operation).query((rs, row) -> List.of(
+                        new Cash(rs.getString(1), rs.getBigDecimal(2), rs.getObject(3, LocalDate.class)),
+                        new Cash(rs.getString(4), rs.getBigDecimal(5), rs.getObject(6, LocalDate.class)))).single())
+                .containsExactly(debit, credit);
+        assertThat(ledger.cashTotals(owner, account.accountId(), debit.date()))
+                .containsOnlyKeys("RUB").containsEntry("RUB", amount("-160.000000001"));
+        assertThat(ledger.cashTotals(owner, account.accountId(), credit.date()))
+                .containsOnlyKeys("RUB", "USD").containsEntry("USD", amount("1.123456789"));
+        assertThat(jdbc.sql("SELECT treatment FROM ledger_fee WHERE operation_id = :id")
+                .param("id", operation).query(String.class).single()).isEqualTo(mode);
+        assertThat(ledger.position(owner, account.accountId(), instrument)).isEqualTo(before);
+    }
+
+    @Test
+    void invalidFxPairOrOtherOwnerDoesNotPostAnyLeg() {
+        var account = ledger.openManualAccount(owner);
+        var debit = cash("RUB", "-100", CASH_DAY);
+        var credit = cash("USD", "1", CASH_DAY.plusDays(1));
+        assertThatThrownBy(() -> new CurrencyExchange(debit, cash("RUB", "1", CASH_DAY), Optional.empty()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("different currencies");
+        assertThatThrownBy(() -> new CurrencyExchange(credit, debit, Optional.empty()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("outflow and inflow");
+        var unrelatedFee = new Fee(cash("EUR", "-0.01", debit.date()), FeeTreatment.INCLUDED_IN_CASH);
+        assertThatThrownBy(() -> new CurrencyExchange(debit, credit, Optional.of(unrelatedFee)))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("same cash movement");
+        long other = newOwner();
+        assertThatThrownBy(() -> ledger.recordCurrencyExchange(other, account.accountId(),
+                new CurrencyExchange(debit, credit, Optional.empty()))).isInstanceOf(NoSuchElementException.class);
+        assertThat(operationCount(account.ledgerId())).isZero();
+        assertThat(ledger.cashTotals(owner, account.accountId())).isEmpty();
+    }
+
+    @Test
+    void bondTradePreservesAccruedInterestWithoutDoubleDebit() {
+        var account = ledger.openManualAccount(owner);
+        var total = cash("RUB", "-2954.535", CASH_DAY.plusDays(2));
+        var interest = cash("RUB", "-37.035", CASH_DAY.plusDays(1));
+        UUID operation = ledger.recordBondTrade(owner, account.accountId(), new BondTrade(true, instrument,
+                amount("3"), new Nominal("RUB", amount("1000")), TRADE_DAY, TRADE_DAY.plusDays(1), total,
+                Optional.of(new AccruedInterest(interest, FeeTreatment.INCLUDED_IN_CASH)), Optional.empty()));
+        assertThat(ledger.cashTotals(owner, account.accountId())).containsExactlyEntriesOf(java.util.Map.of("RUB", total.amount()));
+        assertThat(ledger.position(owner, account.accountId(), instrument).quantity()).isEqualByComparingTo("3");
+        assertThat(ledger.position(owner, account.accountId(), instrument).basis()).isEmpty();
+        assertThat(jdbc.sql("""
+                SELECT currency, amount, cash_date FROM ledger_bond_accrued_interest
+                WHERE operation_id = :id AND treatment = 'INCLUDED_IN_CASH'
+                """).param("id", operation).query((rs, row) -> new Cash(rs.getString(1), rs.getBigDecimal(2),
+                        rs.getObject(3, LocalDate.class))).single()).isEqualTo(interest);
+    }
+
+    @Test
+    void includedFeeCanReduceBondSaleNetCashBelowIncludedInterest() {
+        var account = ledger.openManualAccount(owner).accountId();
+        var nominal = new Nominal("RUB", amount("100"));
+        var sale = TRADE_DAY.plusDays(5);
+        var cashDay = sale.plusDays(2);
+        ledger.recordBondTrade(owner, account, new BondTrade(true, instrument, amount("1"), nominal, TRADE_DAY,
+                TRADE_DAY.plusDays(1), cash("RUB", "-100", CASH_DAY), Optional.empty(), Optional.empty()));
+
+        ledger.recordBondTrade(owner, account, new BondTrade(false, instrument, amount("1"), nominal, sale,
+                sale.plusDays(1), cash("RUB", "40", cashDay),
+                Optional.of(new AccruedInterest(cash("RUB", "50", sale), FeeTreatment.INCLUDED_IN_CASH)),
+                Optional.of(new Fee(cash("RUB", "-30", cashDay), FeeTreatment.INCLUDED_IN_CASH))));
+
+        assertCashOn(account, cashDay.minusDays(1), "-100");
+        assertCashOn(account, cashDay, "-60");
+        assertThat(ledger.bondPosition(owner, account, instrument, cashDay).quantity()).isZero();
+    }
+
+    @Test
+    void separateFeeDoesNotIncreaseTheLimitForIncludedBondSaleInterest() {
+        assertThatThrownBy(() -> new BondTrade(false, instrument, amount("1"), new Nominal("RUB", amount("100")),
+                TRADE_DAY, CASH_DAY, cash("RUB", "40", CASH_DAY),
+                Optional.of(new AccruedInterest(cash("RUB", "50", CASH_DAY), FeeTreatment.INCLUDED_IN_CASH)),
+                Optional.of(new Fee(cash("RUB", "-30", CASH_DAY), FeeTreatment.SEPARATE))))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Included accrued interest");
+    }
+
+    @Test
+    void differentTradeDaysCanShareABondPurchaseDeliveryDate() {
+        var account = ledger.openManualAccount(owner).accountId();
+        var nominal = new Nominal("RUB", amount("1000"));
+        var delivery = TRADE_DAY.plusDays(2);
+        ledger.recordBondTrade(owner, account, new BondTrade(true, instrument, amount("2"), nominal, TRADE_DAY,
+                delivery, cash("RUB", "-2000", delivery), Optional.empty(), Optional.empty()));
+        ledger.recordBondTrade(owner, account, new BondTrade(true, instrument, amount("1"), nominal, TRADE_DAY.plusDays(1),
+                delivery, cash("RUB", "-1000", delivery), Optional.empty(), Optional.empty()));
+
+        var beforeDelivery = ledger.bondPosition(owner, account, instrument, delivery.minusDays(1));
+        assertThat(beforeDelivery.quantity()).isEqualByComparingTo("3");
+        assertThat(beforeDelivery.settledQuantity()).isZero();
+        assertBondOn(account, delivery, "3", "3", "1000", "-3000");
+        assertThatThrownBy(() -> ledger.recordBondTrade(owner, account, new BondTrade(false, instrument,
+                amount("1"), nominal, delivery, delivery, cash("RUB", "1000", delivery), Optional.empty(), Optional.empty())))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("settlement history");
+        assertBondOn(account, delivery, "3", "3", "1000", "-3000");
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {0, -1})
+    void bondTradeRejectsNonPositiveInstrumentId(long invalidId) {
+        assertThatThrownBy(() -> new BondTrade(true, invalidId, amount("1"), new Nominal("RUB", amount("100")),
+                TRADE_DAY, CASH_DAY, cash("RUB", "-100", CASH_DAY), Optional.empty(), Optional.empty()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("instrument");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"nominal", "cash", "interest", "fee"})
+    void bondTradeRequiresExplicitFields(String missing) {
+        assertThatThrownBy(() -> new BondTrade(true, instrument, amount("1"),
+                missing.equals("nominal") ? null : new Nominal("RUB", amount("100")), TRADE_DAY, CASH_DAY,
+                missing.equals("cash") ? null : cash("RUB", "-100", CASH_DAY),
+                missing.equals("interest") ? null : Optional.empty(), missing.equals("fee") ? null : Optional.empty()))
+                .isInstanceOf(NullPointerException.class).hasMessageContaining(switch (missing) {
+                    case "nominal" -> "requires a nominal";
+                    case "cash" -> "requires cash";
+                    case "interest" -> "Accrued interest presence";
+                    default -> "Fee presence";
+                });
+    }
+
+    @Test
+    void fullBondSaleStopsAssertingTheOldNominal() {
+        var account = ledger.openManualAccount(owner).accountId();
+        var sale = recordFullBondExit(account);
+        var beforeDelivery = ledger.bondPosition(owner, account, instrument, sale);
+        assertThat(beforeDelivery.quantity()).isZero();
+        assertThat(beforeDelivery.settledQuantity()).isEqualByComparingTo("3");
+        assertThat(beforeDelivery.nominal()).isEmpty();
+        var afterDelivery = ledger.bondPosition(owner, account, instrument, sale.plusDays(2));
+        assertThat(afterDelivery.quantity()).isZero();
+        assertThat(afterDelivery.settledQuantity()).isZero();
+        assertThat(afterDelivery.nominal()).isEmpty();
+    }
+
+    @Test
+    void bondCanBeRepurchasedAtNewNominalAfterFullSale() {
+        var account = ledger.openManualAccount(owner).accountId();
+        var sale = recordFullBondExit(account);
+        var rebuy = sale.plusDays(30);
+        var nominal = new Nominal("RUB", amount("666.67"));
+
+        ledger.recordBondTrade(owner, account, new BondTrade(true, instrument, amount("2"), nominal, rebuy,
+                rebuy.plusDays(1), cash("RUB", "-1200", rebuy.plusDays(2)), Optional.empty(), Optional.empty()));
+
+        assertBondOn(account, sale.minusDays(1), "3", "3", "1000", "-3000");
+        assertBondOn(account, rebuy, "2", "0", "666.67", "-300");
+        assertBondOn(account, rebuy.plusDays(2), "2", "2", "666.67", "-1500");
+    }
+
+    private LocalDate recordFullBondExit(UUID account) {
+        var nominal = new Nominal("RUB", amount("1000"));
+        var sale = TRADE_DAY.plusDays(10);
+        ledger.recordBondTrade(owner, account, new BondTrade(true, instrument, amount("3"), nominal, TRADE_DAY,
+                TRADE_DAY.plusDays(1), cash("RUB", "-3000", CASH_DAY), Optional.empty(), Optional.empty()));
+        ledger.recordBondTrade(owner, account, new BondTrade(false, instrument, amount("3"), nominal, sale,
+                sale.plusDays(1), cash("RUB", "2700", sale.plusDays(1)), Optional.empty(), Optional.empty()));
+        return sale;
+    }
+
+    @Test
+    void bondCycleSeparatesDeliveryNominalAndCashDates() {
+        var account = ledger.openManualAccount(owner).accountId();
+        var opened = LocalDate.of(2026, 1, 5);
+        var trade = LocalDate.of(2026, 1, 7);
+        var delivery = LocalDate.of(2026, 1, 8);
+        var tradeCash = LocalDate.of(2026, 1, 9);
+        var coupon = LocalDate.of(2026, 2, 6);
+        var amortization = LocalDate.of(2026, 3, 2);
+        var firstReceipt = LocalDate.of(2026, 3, 3);
+        var redemption = LocalDate.of(2026, 4, 8);
+        var finalDelivery = LocalDate.of(2026, 4, 9);
+        var finalReceipt = LocalDate.of(2026, 4, 10);
+        var initial = new Nominal("RUB", amount("1000"));
+        var remaining = new Nominal("RUB", amount("666.67"));
+        ledger.recordDeposit(owner, account, cash("RUB", "4000", opened));
+        ledger.recordBondTrade(owner, account, new BondTrade(true, instrument, amount("3"), initial, trade, delivery,
+                cash("RUB", "-2954.535", tradeCash), Optional.of(new AccruedInterest(cash("RUB", "-37.035", tradeCash),
+                        FeeTreatment.INCLUDED_IN_CASH)), Optional.of(new Fee(cash("RUB", "-1.23", tradeCash), FeeTreatment.SEPARATE))));
+        ledger.recordStandaloneCash(owner, account, StandaloneCashKind.COUPON, cash("RUB", "99.999", coupon));
+        var partial = ledger.recordBondAmortization(owner, account, instrument, amortization, initial, remaining);
+        assertCashOn(account, firstReceipt, "1144.234");
+        ledger.recordBondPrincipalCash(owner, account, partial, cash("RUB", "999.99", firstReceipt));
+        var finalEffect = ledger.recordBondRedemption(owner, account, instrument, redemption, finalDelivery, remaining, amount("3"));
+        assertCashOn(account, finalReceipt, "2144.224");
+        ledger.recordBondPrincipalCash(owner, account, finalEffect, cash("RUB", "2000.01", finalReceipt));
+        assertBondOn(account, trade, "3", "0", "1000", "4000");
+        assertBondOn(account, delivery, "3", "3", "1000", "4000");
+        assertBondOn(account, tradeCash, "3", "3", "1000", "1044.235");
+        assertBondOn(account, coupon, "3", "3", "1000", "1144.234");
+        assertBondOn(account, amortization, "3", "3", "666.67", "1144.234");
+        assertBondOn(account, firstReceipt, "3", "3", "666.67", "2144.224");
+        assertBondOn(account, redemption, "0", "3", "0", "2144.224");
+        assertBondOn(account, finalDelivery, "0", "0", "0", "2144.224");
+        assertBondOn(account, finalReceipt, "0", "0", "0", "4144.234");
+        var lateBuy = finalReceipt.plusDays(1);
+        assertThatThrownBy(() -> ledger.recordBondTrade(owner, account, new BondTrade(true, instrument,
+                amount("1"), initial, lateBuy, lateBuy, cash("RUB", "-1000", lateBuy), Optional.empty(), Optional.empty())))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("nominal");
+        assertCashOn(account, lateBuy, "4144.234");
+        assertThat(ledger.position(owner, account, instrument).basis()).isEmpty();
+        assertThatThrownBy(() -> ledger.recordBondPrincipalCash(owner, account, finalEffect, cash("RUB", "2000.01", finalReceipt)))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("already recorded");
+        assertCashOn(account, finalReceipt, "4144.234");
+    }
+
+    private void assertBondOn(UUID account, LocalDate day, String quantity, String settled, String nominal, String balance) {
+        var asOf = ledger.bondPosition(owner, account, instrument, day);
+        assertThat(asOf.quantity()).as("economic quantity at %s", day).isEqualByComparingTo(quantity);
+        assertThat(asOf.settledQuantity()).as("settled quantity at %s", day).isEqualByComparingTo(settled);
+        assertThat(asOf.nominal()).contains(new Nominal("RUB", amount(nominal)));
+        assertCashOn(account, day, balance);
+    }
+
+    private void assertCashOn(UUID account, LocalDate day, String balance) {
+        assertThat(ledger.cashTotals(owner, account, day)).as("cash at %s", day).containsOnlyKeys("RUB");
+        assertThat(ledger.cashTotals(owner, account, day).get("RUB")).isEqualByComparingTo(balance);
+    }
+
+    @Test
+    void attachingPrincipalEvidenceDoesNotRebookKnownCash() {
+        var account = ledger.openManualAccount(owner).accountId();
+        var nominal = new Nominal("RUB", amount("1000"));
+        ledger.recordBondTrade(owner, account, new BondTrade(true, instrument, amount("3"), nominal, TRADE_DAY,
+                TRADE_DAY.plusDays(1), cash("RUB", "-3000", CASH_DAY), Optional.empty(), Optional.empty()));
+        var cashId = ledger.recordStandaloneCash(owner, account, StandaloneCashKind.BOND_PRINCIPAL_CREDIT,
+                cash("RUB", "950", CASH_DAY.plusDays(8)));
+        var effect = ledger.recordBondAmortization(owner, account, instrument, CASH_DAY.plusDays(7), nominal,
+                new Nominal("RUB", amount("666.67")));
+        assertCashOn(account, CASH_DAY.plusDays(8), "-2050");
+        var anotherAccount = ledger.openManualAccount(owner).accountId();
+        var otherReceipt = ledger.recordStandaloneCash(owner, anotherAccount, StandaloneCashKind.BOND_PRINCIPAL_CREDIT,
+                cash("RUB", "950", CASH_DAY.plusDays(8)));
+        assertThatThrownBy(() -> ledger.linkBondPrincipalCash(owner, account, effect, otherReceipt))
+                .isInstanceOf(NoSuchElementException.class).hasMessageContaining("owned account");
+        long other = newOwner();
+        assertThatThrownBy(() -> ledger.linkBondPrincipalCash(other, account, effect, cashId))
+                .isInstanceOf(NoSuchElementException.class);
+        ledger.linkBondPrincipalCash(owner, account, effect, cashId);
+        assertThat(jdbc.sql("SELECT cash_operation_id FROM ledger_bond_principal_cash WHERE effect_id = :effect")
+                .param("effect", effect).query(UUID.class).single()).isEqualTo(cashId);
+        assertCashOn(account, CASH_DAY.plusDays(8), "-2050");
+        assertThat(ledger.bondPosition(owner, account, instrument, CASH_DAY.plusDays(8)).quantity()).isEqualByComparingTo("3");
+    }
+
+    @Test
+    void separateAccruedInterestFromBondSaleMovesCashOnItsOwnDate() {
+        var account = ledger.openManualAccount(owner).accountId();
+        var nominal = new Nominal("RUB", amount("1000"));
+        var sell = TRADE_DAY.plusDays(5);
+        var sellCash = sell.plusDays(2);
+        var interestCash = sellCash.plusDays(1);
+        ledger.recordBondTrade(owner, account, new BondTrade(true, instrument, amount("3"), nominal, TRADE_DAY,
+                TRADE_DAY.plusDays(1), cash("RUB", "-3000", CASH_DAY), Optional.empty(), Optional.empty()));
+        ledger.recordBondTrade(owner, account, new BondTrade(false, instrument, amount("1"), nominal, sell,
+                sell.plusDays(1), cash("RUB", "1000", sellCash),
+                Optional.of(new AccruedInterest(cash("RUB", "0.125", interestCash), FeeTreatment.SEPARATE)), Optional.empty()));
+        assertBondOn(account, sell, "2", "3", "1000", "-3000");
+        assertBondOn(account, sellCash, "2", "2", "1000", "-2000");
+        assertBondOn(account, interestCash, "2", "2", "1000", "-1999.875");
+        assertThat(ledger.position(owner, account, instrument).basis()).isEmpty();
+    }
+
+    @Test
+    void conflictingBondEffectsAndMixedTradePathsDoNotMutateTheLedger() {
+        var account = ledger.openManualAccount(owner);
+        var nominal = new Nominal("RUB", amount("1000"));
+        var bond = new BondTrade(true, instrument, amount("3"), nominal, TRADE_DAY,
+                TRADE_DAY.plusDays(1), cash("RUB", "-3000", CASH_DAY), Optional.empty(), Optional.empty());
+        ledger.recordBondTrade(owner, account.accountId(), bond);
+        var date = CASH_DAY.plusDays(7);
+        assertThatThrownBy(() -> ledger.recordBondAmortization(owner, account.accountId(), instrument, date,
+                new Nominal("RUB", amount("900")), new Nominal("RUB", amount("666.67"))))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("confirmed holding, nominal");
+        assertThatThrownBy(() -> ledger.recordBondRedemption(owner, account.accountId(), instrument, date,
+                date.plusDays(1), nominal, amount("2")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("exactly the confirmed holding");
+        assertThatThrownBy(() -> ledger.recordBondTrade(owner, account.accountId(), bond))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("require replay");
+        assertThatThrownBy(() -> ledger.recordPurchase(owner, account.accountId(),
+                purchase(instrument, cash("RUB", "-60", CASH_DAY), Optional.empty())))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("bond history");
+        assertThat(operationCount(account.ledgerId())).isOne();
+        assertBondOn(account.accountId(), date, "3", "3", "1000", "-3000");
+        var ordinary = ledger.openManualAccount(owner);
+        ledger.recordPurchase(owner, ordinary.accountId(), purchase(instrument, cash("RUB", "-60", CASH_DAY), Optional.empty()));
+        assertThatThrownBy(() -> ledger.recordBondTrade(owner, ordinary.accountId(), bond))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("ordinary trades");
+        assertThat(operationCount(ordinary.ledgerId())).isOne();
+    }
+
+    @Test
+    void confirmedCashFactsNeedNoTradeOrTaxAttribution() {
+        var account = ledger.openManualAccount(owner);
+        ledger.recordPurchase(owner, account.accountId(), purchase(instrument, cash("RUB", "-60", CASH_DAY), Optional.empty()));
+        var before = ledger.position(owner, account.accountId(), instrument);
+        ledger.recordDividend(owner, account.accountId(), cash("RUB", "8.123456789", CASH_DAY.plusDays(1)));
+        assertStandaloneCash(account.accountId(), StandaloneCashKind.TAX_PAYMENT, cash("RUB", "-1.20", CASH_DAY.plusDays(2)));
+        assertStandaloneCash(account.accountId(), StandaloneCashKind.TAX_REFUND, cash("RUB", "0.30", CASH_DAY.plusDays(3)));
+        assertStandaloneCash(account.accountId(), StandaloneCashKind.ACCOUNT_FEE, cash("USD", "-0.000000001", CASH_DAY.plusDays(4)));
+        assertThat(ledger.cashTotals(owner, account.accountId())).containsExactlyInAnyOrderEntriesOf(
+                java.util.Map.of("RUB", amount("-52.776543211"), "USD", amount("-0.000000001")));
+        assertStandaloneCash(account.accountId(), StandaloneCashKind.COUPON, cash("USD", "2.50", CASH_DAY.plusDays(5)));
+        assertThat(ledger.cashTotals(owner, account.accountId())).containsExactlyInAnyOrderEntriesOf(
+                java.util.Map.of("RUB", amount("-52.776543211"), "USD", amount("2.499999999")));
+        assertThat(ledger.position(owner, account.accountId(), instrument)).isEqualTo(before);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"COUPON", "ACCOUNT_FEE", "TAX_PAYMENT", "TAX_REFUND"})
+    void standaloneCashRejectsWrongDirectionAndOtherOwner(String kindName) {
+        var kind = StandaloneCashKind.valueOf(kindName);
+        var account = ledger.openManualAccount(owner);
+        var valid = cash("RUB", kind == StandaloneCashKind.COUPON || kind == StandaloneCashKind.TAX_REFUND ? "1" : "-1", CASH_DAY);
+        var invalid = new Cash(valid.currency(), valid.amount().negate(), valid.date());
+        assertThatThrownBy(() -> ledger.recordStandaloneCash(owner, account.accountId(), kind, invalid))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("direction");
+        long other = newOwner();
+        assertThatThrownBy(() -> ledger.recordStandaloneCash(other, account.accountId(), kind, valid))
+                .isInstanceOf(NoSuchElementException.class);
+        assertThat(operationCount(account.ledgerId())).isZero();
+        assertThat(ledger.cashTotals(owner, account.accountId())).isEmpty();
+    }
+
+    private void assertStandaloneCash(UUID account, StandaloneCashKind kind, Cash cash) {
+        UUID operation = ledger.recordStandaloneCash(owner, account, kind, cash);
+        assertPostedCashOnly(operation, kind.name(), cash);
+        assertThat(jdbc.sql("SELECT count(*) FROM ledger_dividend_tax WHERE operation_id = :id")
+                .param("id", operation).query(Long.class).single()).isZero();
     }
 
     @Test
@@ -451,14 +1315,14 @@ class ManualLedgerServiceIntegrationTest {
             var second = pool.submit(sell);
             assertThat(ready.await(5, TimeUnit.SECONDS)).isTrue();
             start.countDown();
-            assertThat(java.util.List.of(first.get(15, TimeUnit.SECONDS), second.get(15, TimeUnit.SECONDS)))
+            assertThat(List.of(first.get(15, TimeUnit.SECONDS), second.get(15, TimeUnit.SECONDS)))
                     .containsExactlyInAnyOrder(true, false);
         }
         assertThat(operationCount(account.ledgerId())).isEqualTo(2);
         assertThat(ledger.position(owner, account.accountId(), instrument).quantity()).isEqualByComparingTo("1");
     }
 
-    @Autowired private org.springframework.transaction.PlatformTransactionManager transactionManager;
+    @Autowired private PlatformTransactionManager transactionManager;
 
     @Test
     void reviewForeignFeeMustNotHideProvenNativeAcquisitionCost() {
@@ -485,7 +1349,7 @@ class ManualLedgerServiceIntegrationTest {
         ledger.recordPurchase(owner, account.accountId(), purchase(instrument, cash("RUB", "-90", CASH_DAY),
                 Optional.empty()));
         var operation = UUID.randomUUID();
-        var write = new org.springframework.transaction.support.TransactionTemplate(transactionManager);
+        var write = new TransactionTemplate(transactionManager);
         try {
             write.executeWithoutResult(status -> {
                 jdbc.sql("""
@@ -516,14 +1380,33 @@ class ManualLedgerServiceIntegrationTest {
     }
 
     @Test
+    void legacyIncludedFeeCannotProduceNegativeAcquisitionCost() {
+        var account = ledger.openManualAccount(owner);
+        UUID operation = ledger.recordPurchase(owner, account.accountId(),
+                purchase(instrument, cash("RUB", "-100", CASH_DAY), Optional.empty()));
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            jdbc.sql("ALTER TABLE ledger_fee DISABLE TRIGGER ledger_fee_matches_trade_cash").update();
+            jdbc.sql("""
+                    INSERT INTO ledger_fee (operation_id, currency, amount, cash_date, treatment)
+                    VALUES (:op, 'RUB', -101, :day, 'INCLUDED_IN_CASH')
+                    """).param("op", operation).param("day", CASH_DAY).update();
+            jdbc.sql("SET CONSTRAINTS ALL IMMEDIATE").update();
+            jdbc.sql("ALTER TABLE ledger_fee ENABLE TRIGGER ledger_fee_matches_trade_cash").update();
+            status.setRollbackOnly();
+            assertThatThrownBy(() -> ledger.position(owner, account.accountId(), instrument))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("Included fee exceeds purchase cash");
+        });
+    }
+
+    @Test
     void rejectsSecondSaleFromAnOlderRepeatableReadSnapshot() throws Exception {
         var account = ledger.openManualAccount(owner);
         ledger.recordPurchase(owner, account.accountId(), purchase(instrument, cash("RUB", "-90", CASH_DAY),
                 Optional.empty()));
         var snapshots = new CountDownLatch(2);
         java.util.concurrent.Callable<Boolean> sell = () -> {
-            var outer = new org.springframework.transaction.support.TransactionTemplate(transactionManager);
-            outer.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_REPEATABLE_READ);
+            var outer = new TransactionTemplate(transactionManager);
+            outer.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
             try {
                 return outer.execute(status -> {
                     assertThat(jdbc.sql("SHOW transaction_isolation").query(String.class).single()).isEqualTo("repeatable read");
@@ -538,20 +1421,121 @@ class ManualLedgerServiceIntegrationTest {
                     ledger.recordSale(owner, account.accountId(), sale("2", TRADE_DAY.plusDays(1)));
                     return true;
                 });
-            } catch (IllegalArgumentException | org.springframework.dao.ConcurrencyFailureException rejected) {
+            } catch (IllegalArgumentException | ConcurrencyFailureException rejected) {
                 return false;
             }
         };
         try (var pool = Executors.newFixedThreadPool(2)) {
             var first = pool.submit(sell);
             var second = pool.submit(sell);
-            var outcomes = java.util.List.of(first.get(25, TimeUnit.SECONDS), second.get(25, TimeUnit.SECONDS));
+            var outcomes = List.of(first.get(25, TimeUnit.SECONDS), second.get(25, TimeUnit.SECONDS));
             var persistedSales = jdbc.sql("SELECT count(*) FROM ledger_operation WHERE ledger_id = :ledger AND kind = 'SELL'")
                     .param("ledger", account.ledgerId()).query(Long.class).single();
             assertThat(outcomes).as("concurrent repeatable-read outcomes, committed sales=%s", persistedSales)
                     .containsExactlyInAnyOrder(true, false);
             assertThat(persistedSales).isOne();
             assertThat(ledger.position(owner, account.accountId(), instrument).quantity()).isEqualByComparingTo("1");
+        }
+    }
+
+    @Test
+    void concurrentBondSalesFromRepeatableReadSnapshotsDoNotOversell() throws Exception {
+        var account = ledger.openManualAccount(owner);
+        var nominal = new Nominal("RUB", amount("100"));
+        ledger.recordBondTrade(owner, account.accountId(), new BondTrade(true, instrument, amount("3"), nominal,
+                TRADE_DAY, TRADE_DAY.plusDays(1), cash("RUB", "-300", CASH_DAY), Optional.empty(), Optional.empty()));
+        var sale = TRADE_DAY.plusDays(3);
+        var trade = new BondTrade(false, instrument, amount("2"), nominal, sale, sale.plusDays(1),
+                cash("RUB", "220", sale.plusDays(1)), Optional.empty(), Optional.empty());
+
+        Runnable initialSnapshot = () -> assertThat(ledger.bondPosition(owner, account.accountId(), instrument, sale)
+                .quantity()).isEqualByComparingTo("3");
+        Runnable write = () -> ledger.recordBondTrade(owner, account.accountId(), trade);
+        raceLedgerWrites(initialSnapshot, write, write, "same-day bond effects");
+
+        assertThat(operationCount(account.ledgerId())).isEqualTo(2);
+        assertBondOn(account.accountId(), sale.plusDays(1), "1", "1", "100", "-80");
+    }
+
+    @Test
+    void concurrentBondPrincipalCreditsFromRepeatableReadSnapshotsPostOnce() throws Exception {
+        var account = ledger.openManualAccount(owner);
+        var nominal = new Nominal("RUB", amount("100"));
+        ledger.recordBondTrade(owner, account.accountId(), new BondTrade(true, instrument, amount("3"), nominal,
+                TRADE_DAY, TRADE_DAY.plusDays(1), cash("RUB", "-300", CASH_DAY), Optional.empty(), Optional.empty()));
+        var day = TRADE_DAY.plusDays(5);
+        var amortization = ledger.recordBondAmortization(owner, account.accountId(), instrument, day, nominal,
+                new Nominal("RUB", amount("70")));
+        var receipt = cash("RUB", "90", day.plusDays(1));
+        Runnable initialSnapshot = () -> assertCashOn(account.accountId(), receipt.date(), "-300");
+        Runnable write = () -> ledger.recordBondPrincipalCash(owner, account.accountId(), amortization, receipt);
+        raceLedgerWrites(initialSnapshot, write, write, "already recorded");
+
+        assertThat(operationCount(account.ledgerId())).isEqualTo(3);
+        assertThat(jdbc.sql("""
+                SELECT count(*) FROM ledger_bond_principal_cash p JOIN ledger_operation o ON o.id = p.cash_operation_id
+                WHERE p.effect_id = :effect AND o.kind = 'BOND_PRINCIPAL_CREDIT' AND o.ledger_id = :ledger
+                """).param("effect", amortization).param("ledger", account.ledgerId()).query(Long.class).single()).isOne();
+        assertCashOn(account.accountId(), receipt.date(), "-210");
+    }
+
+    @Test
+    void concurrentOrdinaryAndBondPurchasesCannotShareNewLedgerHistory() throws Exception {
+        var account = ledger.openManualAccount(owner);
+        var cash = cash("RUB", "-300", CASH_DAY);
+        var trade = new BondTrade(true, instrument, amount("3"), new Nominal("RUB", amount("100")), TRADE_DAY,
+                TRADE_DAY.plusDays(1), cash, Optional.empty(), Optional.empty());
+        Runnable initialSnapshot = () -> {
+            assertThat(operationCount(account.ledgerId())).isZero();
+            assertThat(jdbc.sql("SELECT count(*) FROM ledger_trade_write_guard WHERE ledger_id = :ledger")
+                    .param("ledger", account.ledgerId()).query(Long.class).single()).isZero();
+        };
+        raceLedgerWrites(initialSnapshot,
+                () -> ledger.recordPurchase(owner, account.accountId(), purchase(instrument, cash, Optional.empty())),
+                () -> ledger.recordBondTrade(owner, account.accountId(), trade), "cannot share an instrument history");
+
+        assertThat(operationCount(account.ledgerId())).isOne();
+        assertThat(jdbc.sql("""
+                SELECT kind FROM ledger_operation WHERE ledger_id = :ledger
+                """).param("ledger", account.ledgerId()).query(String.class).single()).isIn("BUY", "BOND_EVENT");
+        assertThat(ledger.position(owner, account.accountId(), instrument).quantity()).isEqualByComparingTo("3");
+        assertCashOn(account.accountId(), CASH_DAY, "-300");
+    }
+
+    private void raceLedgerWrites(Runnable initialSnapshot, Runnable first, Runnable second, String rejection) throws Exception {
+        var snapshots = new CountDownLatch(2);
+        try (var pool = Executors.newFixedThreadPool(2)) {
+            var left = pool.submit(() -> tryLedgerWrite(initialSnapshot, first, rejection, snapshots));
+            var right = pool.submit(() -> tryLedgerWrite(initialSnapshot, second, rejection, snapshots));
+            assertThat(List.of(left.get(25, TimeUnit.SECONDS), right.get(25, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(true, false);
+        }
+    }
+
+    private boolean tryLedgerWrite(Runnable initialSnapshot, Runnable write, String rejection, CountDownLatch snapshots) {
+        var outer = new TransactionTemplate(transactionManager);
+        outer.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+        try {
+            outer.executeWithoutResult(status -> {
+                assertThat(jdbc.sql("SHOW transaction_isolation").query(String.class).single()).isEqualTo("repeatable read");
+                initialSnapshot.run();
+                snapshots.countDown();
+                try {
+                    assertThat(snapshots.await(15, TimeUnit.SECONDS)).as("both snapshots were established").isTrue();
+                } catch (InterruptedException exception) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(exception);
+                }
+                write.run();
+            });
+            return true;
+        } catch (IllegalArgumentException error) {
+            assertThat(error).hasMessageContaining(rejection);
+            return false;
+        } catch (ConcurrencyFailureException error) {
+            assertThat(error.getMostSpecificCause()).isInstanceOfSatisfying(SQLException.class,
+                    sql -> assertThat(sql.getSQLState()).isEqualTo("40001"));
+            return false;
         }
     }
 
