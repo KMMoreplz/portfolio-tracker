@@ -8,16 +8,53 @@ import java.util.List;
 import java.util.Optional;
 
 /** An empty basis means not applicable for zero holdings, or unknown for a nonzero holding. */
-public record ManualLedgerPosition(BigDecimal quantity, Optional<Basis> basis) {
-    /** The known fee part is a subtotal when conversion of a separate fee is unresolved. */
+public record ManualLedgerPosition(BigDecimal quantity, Optional<Basis> basis, boolean basisDisputed) {
+    ManualLedgerPosition(BigDecimal quantity, Optional<Basis> basis) {
+        this(quantity, basis, false);
+    }
+
+    static final class InconsistentHistory extends IllegalStateException {
+        InconsistentHistory(String message) {
+            super(message);
+        }
+    }
+
+    /** Independently known basis components. A null value means unknown, not zero. */
     public record Basis(String currency, ExactAmount acquisitionCost, ExactAmount knownCapitalizedPurchaseFee,
-                        boolean capitalizedPurchaseFeeComplete) {
+                        boolean capitalizedPurchaseFeeComplete, ExactAmount confirmedTotal) {
         public Optional<ExactAmount> capitalizedPurchaseFee() {
             return capitalizedPurchaseFeeComplete ? Optional.of(knownCapitalizedPurchaseFee) : Optional.empty();
         }
 
         public Optional<ExactAmount> totalCost() {
-            return capitalizedPurchaseFee().map(acquisitionCost::plus);
+            return Optional.ofNullable(confirmedTotal);
+        }
+
+        private Basis plus(Basis next) {
+            var knownFee = knownCapitalizedPurchaseFee == null ? next.knownCapitalizedPurchaseFee
+                    : next.knownCapitalizedPurchaseFee == null ? knownCapitalizedPurchaseFee
+                    : knownCapitalizedPurchaseFee.plus(next.knownCapitalizedPurchaseFee);
+            return new Basis(currency, exactSum(acquisitionCost, next.acquisitionCost), knownFee,
+                    capitalizedPurchaseFeeComplete && next.capitalizedPurchaseFeeComplete,
+                    exactSum(confirmedTotal, next.confirmedTotal));
+        }
+
+        private Basis retain(BigDecimal remaining, BigDecimal before) {
+            return new Basis(currency, proportional(acquisitionCost, remaining, before),
+                    proportional(knownCapitalizedPurchaseFee, remaining, before), capitalizedPurchaseFeeComplete,
+                    proportional(confirmedTotal, remaining, before));
+        }
+
+        private Basis ifAnyComponentKnown() {
+            return acquisitionCost == null && knownCapitalizedPurchaseFee == null && confirmedTotal == null ? null : this;
+        }
+
+        private static ExactAmount exactSum(ExactAmount left, ExactAmount right) {
+            return left == null || right == null ? null : left.plus(right);
+        }
+
+        private static ExactAmount proportional(ExactAmount value, BigDecimal remaining, BigDecimal before) {
+            return value == null ? null : value.retain(remaining, before);
         }
     }
 
@@ -57,33 +94,41 @@ public record ManualLedgerPosition(BigDecimal quantity, Optional<Basis> basis) {
         }
     }
 
-    static ManualLedgerPosition fromTrades(List<ManualLedgerRepository.TradeFact> trades) {
-        var quantity = BigDecimal.ZERO;
-        Basis basis = null;
+    static Basis openingBasis(ManualLedgerRepository.Opening opening) {
+        return opening == null || opening.cost() == null ? null : new Basis(opening.cost().currency(), null, null,
+                false, ExactAmount.of(opening.cost().amount()));
+    }
+
+    static ManualLedgerPosition fromFacts(ManualLedgerRepository.Opening opening, List<ManualLedgerRepository.TradeFact> trades) {
+        var quantity = opening == null ? BigDecimal.ZERO : opening.quantity();
+        Basis basis = openingBasis(opening);
+        boolean basisDisputed = false;
         LocalDate previousDay = null;
         boolean previousWasPurchase = false;
         for (var trade : trades) {
             if (trade.tradeDate().equals(previousDay) && previousWasPurchase != trade.isPurchase()) {
-                throw new IllegalStateException("Mixed trade sides lack execution order on the same day");
+                throw new InconsistentHistory("Mixed trade sides lack execution order on the same day");
             }
             var nextQuantity = quantity.add(trade.quantity());
             if (nextQuantity.signum() < 0) {
-                throw new IllegalStateException("Manual trade history has negative holdings");
+                throw new InconsistentHistory("Manual trade history has negative holdings");
             }
-            if (trade.isPurchase()) {
+            basisDisputed = nextQuantity.signum() != 0 && (basisDisputed || trade.cashDisputed() || trade.feeDisputed());
+            if (trade.adjusted()) {
+                // A manual quantity decision cannot establish cost or cash for the changed part.
+                basis = null;
+            } else if (trade.isPurchase()) {
                 basis = addPurchase(basis, quantity, trade);
             } else if (nextQuantity.signum() == 0) {
                 basis = null;
             } else if (basis != null) {
-                basis = new Basis(basis.currency(), basis.acquisitionCost().retain(nextQuantity, quantity),
-                        basis.knownCapitalizedPurchaseFee().retain(nextQuantity, quantity),
-                        basis.capitalizedPurchaseFeeComplete());
+                basis = basis.retain(nextQuantity, quantity);
             }
             quantity = nextQuantity;
             previousDay = trade.tradeDate();
             previousWasPurchase = trade.isPurchase();
         }
-        return new ManualLedgerPosition(quantity, Optional.ofNullable(basis));
+        return new ManualLedgerPosition(quantity, Optional.ofNullable(basis), basisDisputed);
     }
 
     private static Basis addPurchase(Basis basis, BigDecimal alreadyHeld, ManualLedgerRepository.TradeFact trade) {
@@ -93,17 +138,20 @@ public record ManualLedgerPosition(BigDecimal quantity, Optional<Basis> basis) {
                 || (alreadyHeld.signum() > 0 && (basis == null || !currency.equals(basis.currency())))) {
             return null;
         }
-        var fee = feeComparable && trade.feeAmount() != null ? trade.feeAmount().negate() : BigDecimal.ZERO;
-        var netPurchaseCost = trade.cashAmount().negate().subtract(trade.feeIncluded() ? fee : BigDecimal.ZERO);
-        if (netPurchaseCost.signum() < 0) {
-            throw new IllegalStateException("Included fee exceeds purchase cash");
+        // If only the fee is disputed, separate cash remains the acquisition cost; inclusive cash remains the total.
+        var cash = trade.cashDisputed() ? null : trade.cashAmount().negate();
+        boolean feeComplete = !trade.feeDisputed() && feeComparable && (trade.feeAmount() != null || cash != null);
+        var fee = !feeComplete ? null : trade.feeAmount() == null ? BigDecimal.ZERO : trade.feeAmount().negate();
+        var acquisition = cash == null ? null : !trade.feeIncluded() ? cash : fee == null ? null : cash.subtract(fee);
+        var total = cash == null ? null : trade.feeIncluded() ? cash : fee == null ? null : cash.add(fee);
+        if (acquisition != null && acquisition.signum() < 0) {
+            throw new InconsistentHistory("Included fee exceeds purchase cash");
         }
-        var purchaseCost = ExactAmount.of(netPurchaseCost);
-        var knownFee = ExactAmount.of(fee);
-        if (basis == null) {
-            return new Basis(currency, purchaseCost, knownFee, feeComparable);
-        }
-        return new Basis(currency, basis.acquisitionCost().plus(purchaseCost),
-                basis.knownCapitalizedPurchaseFee().plus(knownFee), basis.capitalizedPurchaseFeeComplete() && feeComparable);
+        var purchase = new Basis(currency, exact(acquisition), exact(fee), feeComplete, exact(total));
+        return (basis == null ? purchase : basis.plus(purchase)).ifAnyComponentKnown();
+    }
+
+    private static ExactAmount exact(BigDecimal amount) {
+        return amount == null ? null : ExactAmount.of(amount);
     }
 }

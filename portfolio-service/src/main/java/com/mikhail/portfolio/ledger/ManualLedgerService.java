@@ -1,11 +1,15 @@
 package com.mikhail.portfolio.ledger;
 
+import com.mikhail.portfolio.ledger.ManualLedgerPosition.InconsistentHistory;
 import com.mikhail.portfolio.ledger.ManualLedgerRepository.BondFact;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.time.OffsetDateTime;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -33,6 +37,194 @@ public class ManualLedgerService {
 
     private Target manualTarget(long ownerId, UUID accountId) {
         return new Target(ownerId, ownedLedger(ownerId, accountId), Source.MANUAL);
+    }
+
+    /** Documented total basis of the opening holding, inclusive of any capitalized fees; no breakdown is asserted. */
+    public record OpeningCost(String currency, BigDecimal amount) {
+        public OpeningCost {
+            validateCurrency(currency);
+            validateNumber(amount);
+            if (amount.signum() < 0) throw new IllegalArgumentException("Opening cost must not be negative");
+        }
+    }
+
+    public record OpeningPosition(UUID commandId, LocalDate asOf, BigDecimal quantity, String provenance,
+                                  OpeningCost cost, Boolean bond, Nominal bondNominal) {
+        public OpeningPosition {
+            bond = Boolean.TRUE.equals(bond);
+            if (commandId == null || asOf == null) throw new IllegalArgumentException("Opening needs an ID and a date");
+            validateDate(asOf, "Opening needs a date");
+            validateNumber(quantity);
+            if (quantity.signum() < 0) throw new IllegalArgumentException("Opening quantity must not be negative");
+            if (quantity.signum() == 0 && (cost != null || bondNominal != null)) {
+                throw new IllegalArgumentException("An empty opening has no holding cost or nominal");
+            }
+            validatePositionText(provenance);
+            if (bond && quantity.stripTrailingZeros().scale() > 0) {
+                throw new IllegalArgumentException("Bond opening quantity must be a whole number");
+            }
+            if (bondNominal != null && (!bond || bondNominal.amount().signum() == 0)) {
+                throw new IllegalArgumentException("Opening nominal must be positive and belong to a bond");
+            }
+        }
+    }
+
+    @Transactional
+    public UUID recordOpeningPosition(long owner, UUID account, long instrument, OpeningPosition command) {
+        UUID ledger = ownedPositionLedger(owner, account);
+        requirePositionInstrument(instrument);
+        repository.lockTrades(ledger);
+        var opening = new ManualLedgerRepository.Opening(command.commandId(), instrument, command.asOf(),
+                command.quantity(), command.provenance(), command.cost(), command.bond(), command.bondNominal());
+        var previous = repository.opening(ledger, instrument);
+        if (previous.isPresent()) {
+            if (sameOpening(previous.get(), opening)) return opening.id();
+            throw new IllegalArgumentException("Only one opening is allowed per instrument and journal");
+        }
+        if (repository.hasOrdinaryTrade(ledger, instrument) || !repository.bondEvents(ledger, instrument).isEmpty()) {
+            throw new IllegalArgumentException("An opening cannot be added to previously posted trade history");
+        }
+        repository.insertOpening(ledger, owner, opening);
+        return opening.id();
+    }
+
+    public record PositionAdjustment(UUID commandId, UUID operationId, BigDecimal expectedQuantity, BigDecimal quantity,
+                                     String reason, String provenance) {
+        public PositionAdjustment {
+            if (commandId == null || operationId == null) throw new IllegalArgumentException("Adjustment needs a command and target");
+            validateNumber(expectedQuantity);
+            validateNumber(quantity);
+            validatePositionText(reason);
+            validatePositionText(provenance);
+            if (quantity.signum() == 0 || expectedQuantity.signum() != quantity.signum()
+                    || expectedQuantity.compareTo(quantity) == 0) {
+                throw new IllegalArgumentException("Adjustment must change quantity without changing its direction");
+            }
+        }
+    }
+
+    public record PositionCancellation(UUID commandId, String reason) {
+        public PositionCancellation {
+            if (commandId == null) throw new IllegalArgumentException("Cancellation needs a command ID");
+            validatePositionText(reason);
+        }
+    }
+
+    public record PositionAdjustmentEvent(UUID id, UUID targetId, String targetKind, BigDecimal basisQuantity,
+                                          BigDecimal quantity, String reason, String provenance, long author,
+                                          OffsetDateTime recordedAt, UUID cancellationId, String cancellationReason,
+                                          OffsetDateTime cancelledAt) {}
+
+    public record OpeningEvidence(UUID id, LocalDate asOf, BigDecimal quantity, String provenance, OpeningCost cost,
+                                  boolean bond, Nominal bondNominal) {}
+    public record PositionEvents(OpeningEvidence opening, List<PositionAdjustmentEvent> adjustments) {}
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public PositionEvents positionEvents(long owner, UUID account, long instrument) {
+        UUID ledger = ownedPositionLedger(owner, account);
+        requirePositionInstrument(instrument);
+        var opening = repository.opening(ledger, instrument).map(o -> new OpeningEvidence(o.id(), o.asOf(), o.quantity(),
+                o.provenance(), o.cost(), o.bond(), o.nominal())).orElse(null);
+        return new PositionEvents(opening, repository.adjustments(ledger, instrument));
+    }
+
+    @Transactional
+    public UUID adjustPosition(long owner, UUID account, long instrument, PositionAdjustment command) {
+        UUID ledger = ownedPositionLedger(owner, account);
+        requirePositionInstrument(instrument);
+        repository.lockTrades(ledger);
+        var history = repository.adjustments(ledger, instrument);
+        for (var event : history) {
+            if (command.commandId().equals(event.id())) {
+                if (event.targetId().equals(command.operationId()) && event.basisQuantity().compareTo(command.expectedQuantity()) == 0
+                        && event.quantity().compareTo(command.quantity()) == 0 && event.reason().equals(command.reason())
+                        && event.provenance().equals(command.provenance())) return event.id();
+                throw new IllegalArgumentException("Position adjustment command ID was reused with different content");
+            }
+        }
+        var target = repository.positionFact(ledger, instrument, command.operationId())
+                .orElseThrow(() -> new NoSuchElementException("Position fact not found"));
+        if (target.conflicted() || target.quantity().compareTo(command.expectedQuantity()) != 0) {
+            throw new IllegalArgumentException("Adjustment basis is disputed or does not match the recorded fact");
+        }
+        if (history.stream().anyMatch(event -> event.targetId().equals(command.operationId()) && event.cancellationId() == null)) {
+            throw new IllegalArgumentException("Target already has an active adjustment");
+        }
+        if (target.bond()) validateBondQuantity(command.quantity().abs());
+        repository.insertAdjustment(ledger, instrument, owner, target.component(), command);
+        try {
+            projectPosition(ledger, instrument, MAX_DATE);
+            if (target.bond()) {
+                var facts = bondHistory(ledger, instrument);
+                for (var fact : facts) {
+                    if (fact.settlementDate() != null) projectBond(facts, fact.settlementDate());
+                }
+            }
+        } catch (InconsistentHistory badHistory) {
+            throw new IllegalArgumentException("Adjustment would make the position history inconsistent", badHistory);
+        }
+        return command.commandId();
+    }
+
+    @Transactional
+    public UUID cancelPositionAdjustment(long owner, UUID account, long instrument, UUID adjustment,
+                                         PositionCancellation command) {
+        UUID ledger = ownedPositionLedger(owner, account);
+        requirePositionInstrument(instrument);
+        repository.lockTrades(ledger);
+        var event = repository.adjustments(ledger, instrument).stream().filter(a -> a.id().equals(adjustment) && a.author() == owner)
+                .findFirst().orElseThrow(() -> new NoSuchElementException("Position adjustment not found"));
+        if (event.cancellationId() != null) {
+            if (event.cancellationId().equals(command.commandId()) && event.cancellationReason().equals(command.reason())) {
+                return event.cancellationId();
+            }
+            throw new IllegalArgumentException("Position adjustment is already cancelled");
+        }
+        repository.insertAdjustmentCancellation(adjustment, owner, command);
+        return command.commandId();
+    }
+
+    private static boolean sameOpening(ManualLedgerRepository.Opening a, ManualLedgerRepository.Opening b) {
+        return a.id().equals(b.id()) && a.asOf().equals(b.asOf()) && a.quantity().compareTo(b.quantity()) == 0
+                && a.provenance().equals(b.provenance()) && a.bond() == b.bond()
+                && (a.cost() == null ? b.cost() == null : b.cost() != null && a.cost().currency().equals(b.cost().currency())
+                    && a.cost().amount().compareTo(b.cost().amount()) == 0)
+                && (a.nominal() == null ? b.nominal() == null : b.nominal() != null && a.nominal().sameValue(b.nominal()));
+    }
+
+    private UUID ownedPositionLedger(long owner, UUID account) {
+        return ownedPositionAccount(owner, account).id();
+    }
+
+    private ManualLedgerRepository.PositionLedger ownedPositionAccount(long owner, UUID account) {
+        return repository.findPositionLedger(owner, account)
+                .orElseThrow(() -> new NoSuchElementException("Account not found"));
+    }
+
+    private void requirePositionInstrument(long instrument) {
+        if (instrument <= 0 || !repository.instrumentExists(instrument)) {
+            throw new NoSuchElementException("Instrument not found");
+        }
+    }
+
+    static void validatePositionText(String text) {
+        if (text == null || text.isBlank() || text.length() > 1000) {
+            throw new IllegalArgumentException("Position evidence needs non-blank text of at most 1000 characters");
+        }
+    }
+
+    private void rejectPositionConflict(UUID ledger, long instrument) {
+        if (repository.hasPositionConflict(ledger, instrument, MAX_DATE)) {
+            throw new IllegalStateException("Position is unavailable because its source fact is disputed");
+        }
+    }
+
+    private void checkOpening(UUID ledger, long instrument, boolean bond, LocalDate day) {
+        repository.opening(ledger, instrument).ifPresent(opening -> {
+            if (opening.bond() != bond || !day.isAfter(opening.asOf())) {
+                throw new IllegalArgumentException("Trade must follow the opening date and match the position type");
+            }
+        });
     }
 
     public record Cash(String currency, BigDecimal amount, LocalDate date) {
@@ -372,10 +564,14 @@ public class ManualLedgerService {
     public BondPosition bondPosition(long ownerId, UUID accountId, long instrumentId, LocalDate asOf) {
         validateDate(asOf, "Bond position needs an as-of date");
         UUID ledgerId = ownedLedger(ownerId, accountId);
-        if (repository.hasOrdinaryTrade(ledgerId, instrumentId)) {
-            throw new IllegalStateException("Ordinary trade history cannot prove a bond position");
+        if (repository.hasOrdinaryTrade(ledgerId, instrumentId)
+                || repository.opening(ledgerId, instrumentId).filter(o -> !o.bond()).isPresent()) {
+            throw new IllegalStateException("Ordinary history cannot prove a bond position");
         }
-        return projectBond(repository.bondEvents(ledgerId, instrumentId), asOf);
+        if (repository.hasPositionConflict(ledgerId, instrumentId, asOf)) {
+            throw new IllegalStateException("Bond position is unavailable because its source fact is disputed");
+        }
+        return projectBond(bondHistory(ledgerId, instrumentId), asOf);
     }
 
     private UUID insertBondEvent(Target target, long instrument, String kind, LocalDate date, LocalDate settlement,
@@ -386,13 +582,25 @@ public class ManualLedgerService {
         return operation;
     }
 
+    private List<BondFact> bondHistory(UUID ledger, long instrument) {
+        var facts = repository.bondEvents(ledger, instrument);
+        return repository.effectiveOpening(ledger, instrument).filter(ManualLedgerRepository.Opening::bond).map(opening -> {
+            var history = new ArrayList<BondFact>(facts.size() + 1);
+            history.add(new BondFact("OPENING", opening.asOf(), opening.asOf(), opening.quantity(), null, opening.nominal()));
+            history.addAll(facts);
+            return List.copyOf(history);
+        }).orElse(facts);
+    }
+
     private List<BondFact> lockBondHistory(UUID ledgerId, long instrument, LocalDate date) {
         validateDate(date, "Bond effect needs its own date");
         repository.lockTrades(ledgerId);
         if (repository.hasOrdinaryTrade(ledgerId, instrument)) {
             throw new IllegalArgumentException("Bond and ordinary trades cannot share an instrument history");
         }
-        var history = repository.bondEvents(ledgerId, instrument);
+        rejectPositionConflict(ledgerId, instrument);
+        checkOpening(ledgerId, instrument, true, date);
+        var history = bondHistory(ledgerId, instrument);
         if (history.stream().anyMatch(fact -> !fact.date().isBefore(date))) {
             throw new IllegalArgumentException("Unordered or same-day bond effects require replay");
         }
@@ -421,7 +629,7 @@ public class ManualLedgerService {
                     ? nominal == null || !nominal.sameValue(fact.nominalBefore())
                     : nominal != null && !nominal.sameValue(fact.nominal());
             if (fact.date().equals(previous) || conflictingNominal) {
-                throw new IllegalStateException("Bond facts conflict in date or nominal");
+                throw new InconsistentHistory("Bond facts conflict in date or nominal");
             }
             quantity = quantity.add(fact.quantity());
             if (fact.settlementDate() != null && !fact.settlementDate().isAfter(asOf)) {
@@ -429,7 +637,7 @@ public class ManualLedgerService {
             }
             if (quantity.signum() < 0 || settled.signum() < 0
                     || (fact.kind().equals("REDEMPTION") && quantity.signum() != 0)) {
-                throw new IllegalStateException("Bond facts conflict with the recorded holding");
+                throw new InconsistentHistory("Bond facts conflict with the recorded holding");
             }
             // A full sale ends the holding, not the issue. Zero after redemption is a terminal fact.
             nominal = fact.kind().equals("SELL") && quantity.signum() == 0 ? null : fact.nominal();
@@ -463,6 +671,8 @@ public class ManualLedgerService {
         purchase.fee().ifPresent(fee -> validateIncludedFee(purchase.cash(), fee));
         repository.lockTrades(ledgerId);
         rejectBondHistory(ledgerId, purchase.instrumentId());
+        rejectPositionConflict(ledgerId, purchase.instrumentId());
+        checkOpening(ledgerId, purchase.instrumentId(), false, purchase.tradeDate());
         if (repository.hasSaleOnOrAfter(ledgerId, purchase.instrumentId(), purchase.tradeDate())) {
             throw new IllegalArgumentException("Purchase on or before a recorded sale requires a separate replay");
         }
@@ -483,12 +693,15 @@ public class ManualLedgerService {
         sale.fee().ifPresent(fee -> validateIncludedFee(sale.cash(), fee));
         repository.lockTrades(ledgerId);
         rejectBondHistory(ledgerId, sale.instrumentId());
+        rejectPositionConflict(ledgerId, sale.instrumentId());
+        checkOpening(ledgerId, sale.instrumentId(), false, sale.tradeDate());
         var trades = repository.trades(ledgerId, sale.instrumentId());
         if (trades.stream().anyMatch(trade -> trade.tradeDate().isAfter(sale.tradeDate())
                 || (trade.isPurchase() && trade.tradeDate().equals(sale.tradeDate())))) {
             throw new IllegalArgumentException("Sale conflicts with date-only trade order; replay is not supported");
         }
-        if (ManualLedgerPosition.fromTrades(trades).quantity().compareTo(sale.quantity()) < 0) {
+        if (ManualLedgerPosition.fromFacts(repository.effectiveOpening(ledgerId, sale.instrumentId()).orElse(null), trades)
+                .quantity().compareTo(sale.quantity()) < 0) {
             throw new IllegalArgumentException("Sale exceeds recorded holdings");
         }
         UUID operation = recordCashOperation(target, "SELL", sale.cash());
@@ -504,18 +717,65 @@ public class ManualLedgerService {
         }
     }
 
-    /** Current position derived from confirmed facts, without an unapproved bond cost policy. */
-    @Transactional(readOnly = true)
+    /** Projects booked facts only. Use positionSnapshot for coverage-aware reads of a broker account. */
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public ManualLedgerPosition position(long ownerId, UUID accountId, long instrumentId) {
-        UUID ledgerId = ownedLedger(ownerId, accountId);
-        var bond = repository.bondEvents(ledgerId, instrumentId);
-        if (!bond.isEmpty()) {
-            if (repository.hasOrdinaryTrade(ledgerId, instrumentId)) {
-                throw new IllegalStateException("Bond and ordinary trade histories conflict");
-            }
-            return new ManualLedgerPosition(projectBond(bond, MAX_DATE).quantity(), Optional.empty());
+        var ledger = ownedPositionLedger(ownerId, accountId);
+        rejectPositionConflict(ledger, instrumentId);
+        return projectPosition(ledger, instrumentId, MAX_DATE);
+    }
+
+    public enum QuantityStatus { ESTABLISHED, PARTIAL_HISTORY, BEFORE_OPENING, CONFLICT }
+
+    public record PositionSnapshot(LocalDate asOf, String status, QuantityStatus quantityStatus,
+                                   ManualLedgerPosition position) {}
+
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    public PositionSnapshot positionSnapshot(long owner, UUID account, long instrument, LocalDate asOf) {
+        validateDate(asOf, "Position snapshot needs a date");
+        var scope = ownedPositionAccount(owner, account);
+        var ledger = scope.id();
+        requirePositionInstrument(instrument);
+        var opening = repository.opening(ledger, instrument);
+        if (opening.filter(o -> asOf.isBefore(o.asOf())).isPresent()) {
+            return new PositionSnapshot(asOf, "BEFORE_OPENING", QuantityStatus.BEFORE_OPENING, null);
         }
-        return ManualLedgerPosition.fromTrades(repository.trades(ledgerId, instrumentId));
+        if (repository.hasPositionConflict(ledger, instrument, asOf)) {
+            return new PositionSnapshot(asOf, "CONFLICT", QuantityStatus.CONFLICT, null);
+        }
+        // A binding proves ownership, not coverage. An opening establishes this instrument only on its own day.
+        var completeness = scope.broker() && opening.filter(o -> asOf.equals(o.asOf())).isEmpty()
+                ? QuantityStatus.PARTIAL_HISTORY : QuantityStatus.ESTABLISHED;
+        if (completeness == QuantityStatus.PARTIAL_HISTORY && opening.isEmpty()
+                && !repository.hasPositionFacts(ledger, instrument, asOf)) {
+            return new PositionSnapshot(asOf, "PARTIAL_HISTORY", completeness, null);
+        }
+        try {
+            var projection = projectPosition(ledger, instrument, asOf);
+            var status = projection.basisDisputed() ? "BASIS_CONFLICT"
+                    : repository.hasActivePositionAdjustment(ledger, instrument, asOf) ? "MANUAL_ADJUSTMENT"
+                    : completeness == QuantityStatus.PARTIAL_HISTORY ? "PARTIAL_HISTORY" : "CONFIRMED_FACTS_ONLY";
+            return new PositionSnapshot(asOf, status, completeness, projection);
+        } catch (InconsistentHistory inconsistentHistory) {
+            // Withdrawal of a manual assertion must not manufacture a quantity for now-inconsistent history.
+            return new PositionSnapshot(asOf, "CONFLICT", QuantityStatus.CONFLICT, null);
+        }
+    }
+
+    private ManualLedgerPosition projectPosition(UUID ledger, long instrument, LocalDate asOf) {
+        var bond = bondHistory(ledger, instrument);
+        var opening = repository.effectiveOpening(ledger, instrument).filter(o -> !o.asOf().isAfter(asOf)).orElse(null);
+        if (!bond.isEmpty()) {
+            if (repository.hasOrdinaryTrade(ledger, instrument)) {
+                throw new InconsistentHistory("Bond and ordinary histories conflict");
+            }
+            var quantity = projectBond(bond, asOf).quantity();
+            var basis = bond.stream().noneMatch(f -> !f.kind().equals("OPENING") && !f.date().isAfter(asOf))
+                    ? ManualLedgerPosition.openingBasis(opening) : null;
+            return new ManualLedgerPosition(quantity, Optional.ofNullable(basis));
+        }
+        var trades = repository.trades(ledger, instrument).stream().filter(t -> !t.tradeDate().isAfter(asOf)).toList();
+        return ManualLedgerPosition.fromFacts(opening, trades);
     }
 
     /** Sum recorded facts by currency, not an assertion about an external account balance. */

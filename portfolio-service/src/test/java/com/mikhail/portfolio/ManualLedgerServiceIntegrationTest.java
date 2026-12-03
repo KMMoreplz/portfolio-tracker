@@ -67,6 +67,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.SoftAssertions.assertSoftly;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -102,6 +103,389 @@ class ManualLedgerServiceIntegrationTest {
         instrument = jdbc.sql("""
                 INSERT INTO securities(ticker, name, currency) VALUES (:ticker, 'Fixture instrument', 'RUB') RETURNING id
                 """).param("ticker", "L" + owner).query(Long.class).single();
+    }
+
+    @Test
+    void boundBrokerWithoutCoverageDoesNotProveZeroQuantity() throws Exception {
+        var account = seedBoundBrokerAccount(new Scope("fixture", Environment.SANDBOX, "no-position-coverage"));
+        var path = "/api/ledger-accounts/" + account.accountId() + "/positions/" + instrument;
+        mvc.perform(get(path).param("asOf", TRADE_DAY.toString()).header("Authorization", bearerFor(owner)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.quantity").doesNotExist())
+                .andExpect(jsonPath("$.quantityStatus").value("PARTIAL_HISTORY"))
+                .andExpect(jsonPath("$.confirmedQuantity").doesNotExist());
+    }
+
+    @Test
+    void explicitlyRecordedBrokerZeroAppliesOnlyToTheDateOfTheOpening() throws Exception {
+        var account = seedBoundBrokerAccount(new Scope("fixture", Environment.SANDBOX, "confirmed-zero-opening"));
+        var path = "/api/ledger-accounts/" + account.accountId() + "/positions/" + instrument;
+        var body = """
+                {"commandId":"%s","asOf":"%s","quantity":"0","provenance":"dated statement confirms no holding"}
+                """.formatted(UUID.randomUUID(), TRADE_DAY);
+        for (int i = 0; i < 2; i++) {
+            mvc.perform(post(path + "/opening").header("Authorization", bearerFor(owner))
+                    .contentType("application/json").content(body)).andExpect(status().isCreated());
+        }
+        mvc.perform(get(path).param("asOf", TRADE_DAY.toString()).header("Authorization", bearerFor(owner)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.quantity").value("0"))
+                .andExpect(jsonPath("$.quantityStatus").value("ESTABLISHED"))
+                .andExpect(jsonPath("$.basis").doesNotExist());
+        mvc.perform(get(path).param("asOf", TRADE_DAY.plusDays(1).toString()).header("Authorization", bearerFor(owner)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.quantity").doesNotExist())
+                .andExpect(jsonPath("$.quantityStatus").value("PARTIAL_HISTORY"))
+                .andExpect(jsonPath("$.confirmedQuantity").value("0"));
+    }
+
+    @Test
+    void openingTotalDoesNotProveFeeBreakdown() throws Exception {
+        var account = ledger.openManualAccount(owner);
+        ledger.recordOpeningPosition(owner, account.accountId(), instrument, new ManualLedgerService.OpeningPosition(
+                UUID.randomUUID(), TRADE_DAY.minusDays(1), amount("6"), "statement shows total basis only",
+                new ManualLedgerService.OpeningCost("RUB", amount("120")), false, null));
+        var path = "/api/ledger-accounts/" + account.accountId() + "/positions/" + instrument;
+        mvc.perform(get(path).param("asOf", TRADE_DAY.minusDays(1).toString()).header("Authorization", bearerFor(owner)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.quantity").value("6"))
+                .andExpect(jsonPath("$.basis.acquisitionCost").doesNotExist())
+                .andExpect(jsonPath("$.basis.knownCapitalizedPurchaseFee").doesNotExist())
+                .andExpect(jsonPath("$.basis.capitalizedPurchaseFeeComplete").value(false))
+                .andExpect(jsonPath("$.basis.totalCost.numerator").value("120"));
+        var fee = new Fee(cash("RUB", "-2", CASH_DAY), FeeTreatment.SEPARATE);
+        ledger.recordPurchase(owner, account.accountId(), new Purchase(instrument, amount("2"), amount("20"), "RUB", TRADE_DAY,
+                cash("RUB", "-40", CASH_DAY), Optional.of(fee)));
+        ledger.recordSale(owner, account.accountId(), new Sale(instrument, amount("4"), amount("30"), "RUB", TRADE_DAY.plusDays(1),
+                cash("RUB", "120", CASH_DAY), Optional.empty()));
+        mvc.perform(get(path).param("asOf", TRADE_DAY.plusDays(1).toString()).header("Authorization", bearerFor(owner)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.quantity").value("4"))
+                .andExpect(jsonPath("$.basis.acquisitionCost").doesNotExist())
+                .andExpect(jsonPath("$.basis.knownCapitalizedPurchaseFee.numerator").value("1"))
+                .andExpect(jsonPath("$.basis.capitalizedPurchaseFeeComplete").value(false))
+                .andExpect(jsonPath("$.basis.totalCost.numerator").value("81"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void disputedFeePreservesExactlyTheIndependentPurchaseCost(boolean included) throws Exception {
+        var scope = new Scope("fixture", Environment.SANDBOX, "disputed-fee-" + included);
+        var account = seedBoundBrokerAccount(scope);
+        var ref = new ExternalRef("EXECUTION", "disputed-fee-execution");
+        var raw = new OriginalPayment("RUB", "-120");
+        var observation = evidenceObservation(account, scope, ref, Optional.of(raw));
+        var fee = new Fee(cash("RUB", "-2", CASH_DAY), included ? FeeTreatment.INCLUDED_IN_CASH : FeeTreatment.SEPARATE);
+        var operation = brokerLedger.confirm(owner, account.accountId(),
+                new Evidence(UUID.randomUUID(), observation, "purchase and evidenced fee", List.of(ref)),
+                new Buy(purchase(instrument, cash("RUB", "-120", CASH_DAY), Optional.of(fee))),
+                List.of(new Origin(Component.CASH, observation, OriginMode.OBSERVED, "payment", null, null),
+                        new Origin(Component.INSTRUMENT, observation, OriginMode.DERIVED, "lots", "lots-to-items:v1", "3"),
+                        new Origin(Component.FEE, observation, OriginMode.DERIVED, "fee", "statement:v1", "2")));
+        var path = "/api/ledger-accounts/" + account.accountId() + "/positions/" + instrument;
+        var read = get(path).param("asOf", TRADE_DAY.toString()).header("Authorization", bearerFor(owner));
+        var reader = new tools.jackson.databind.ObjectMapper();
+        var before = reader.readTree(mvc.perform(read).andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray());
+        var beforeBasis = before.hasNonNull("confirmedBasis") ? before.path("confirmedBasis") : before.path("basis");
+        assertThat(beforeBasis.path("acquisitionCost").path("numerator").asString()).isEqualTo(included ? "118" : "120");
+        assertThat(beforeBasis.path("capitalizedPurchaseFeeComplete").asBoolean()).isTrue();
+        var dispute = evidenceObservation(account, scope, ref, Optional.of(raw));
+        brokerLedger.reviewComponentConflict(owner, account.accountId(),
+                new Evidence(UUID.randomUUID(), dispute, "Contradictory purchase fee", List.of(ref)), operation, Component.FEE);
+        var after = reader.readTree(mvc.perform(read).andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("BASIS_CONFLICT")).andReturn().getResponse().getContentAsByteArray());
+        var basis = after.path("confirmedBasis");
+        if (included) {
+            assertThat(basis.path("totalCost").path("numerator").asString()).isEqualTo("120");
+            assertThat(basis.hasNonNull("acquisitionCost")).isFalse();
+        } else {
+            assertThat(basis.path("acquisitionCost").path("numerator").asString()).isEqualTo("120");
+            assertThat(basis.hasNonNull("totalCost")).isFalse();
+        }
+        assertThat(basis.hasNonNull("knownCapitalizedPurchaseFee")).isFalse();
+        assertThat(basis.path("capitalizedPurchaseFeeComplete").asBoolean()).isFalse();
+        assertThat(after.path("confirmedQuantity").asString()).isEqualTo("3");
+        assertThat(after.hasNonNull("quantity")).isFalse();
+    }
+
+    @Test
+    void newOpeningStillRequiresAnInstrumentWithoutPostedTrades() throws Exception {
+        var account = ledger.openManualAccount(owner);
+        ledger.recordPurchase(owner, account.accountId(), purchase(instrument, cash("RUB", "-120", CASH_DAY), Optional.empty()));
+        var path = "/api/ledger-accounts/" + account.accountId() + "/positions/" + instrument;
+        mvc.perform(post(path + "/opening").header("Authorization", bearerFor(owner)).contentType("application/json").content("""
+                {"commandId":"%s","asOf":"%s","quantity":"6","provenance":"earlier but not yet used to reconcile trades"}
+                """.formatted(UUID.randomUUID(), TRADE_DAY.minusDays(1)))).andExpect(status().isBadRequest());
+        mvc.perform(get(path).param("asOf", TRADE_DAY.toString()).header("Authorization", bearerFor(owner)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.quantity").value("3"));
+        assertThat(ledger.positionEvents(owner, account.accountId(), instrument).opening()).isNull();
+    }
+
+    @Test
+    void openingPositionIsADatedHoldingWithKnownBasisNotACashFlow() throws Exception {
+        var account = ledger.openManualAccount(owner);
+        var day = TRADE_DAY.minusDays(2);
+        var base = "/api/ledger-accounts/" + account.accountId() + "/positions/" + instrument;
+        mvc.perform(post(base + "/opening")
+                .header("Authorization", bearerFor(owner)).contentType("application/json").content("""
+                {"commandId":"%s","asOf":"%s","quantity":"6","provenance":"signed opening statement",
+                 "cost":{"currency":"RUB","amount":"120"}}
+                """.formatted(UUID.randomUUID(), day))).andExpect(status().isCreated());
+        mvc.perform(get(base).param("asOf", day.minusDays(1).toString()).header("Authorization", bearerFor(owner)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("BEFORE_OPENING"))
+                .andExpect(jsonPath("$.quantity").doesNotExist());
+        assertThat(ledger.cashTotals(owner, account.accountId())).isEmpty();
+        ledger.recordSale(owner, account.accountId(), new Sale(instrument, new BigDecimal("2"), new BigDecimal("30"),
+                "RUB", TRADE_DAY, new Cash("RUB", new BigDecimal("60"), CASH_DAY), Optional.empty()));
+        var position = ledger.position(owner, account.accountId(), instrument);
+        assertThat(position.quantity()).isEqualByComparingTo("4");
+        assertThat(position.basis().orElseThrow().totalCost().orElseThrow().toDecimal(2)).isEqualByComparingTo("80");
+        assertThat(ledger.cashTotals(owner, account.accountId()).get("RUB")).isEqualByComparingTo("60");
+    }
+
+    @Test
+    void positionCorrectionIsAnAuditedOverlayAndCancellationDoesNotReviveOnReplay() throws Exception {
+        var account = ledger.openManualAccount(owner);
+        var purchase = ledger.recordPurchase(owner, account.accountId(), new Purchase(instrument, new BigDecimal("6"),
+                new BigDecimal("20"), "RUB", TRADE_DAY, new Cash("RUB", new BigDecimal("-120"), CASH_DAY), Optional.empty()));
+        var path = "/api/ledger-accounts/" + account.accountId() + "/positions/" + instrument;
+        var correction = UUID.randomUUID();
+        var data = """
+                {"commandId":"%s","operationId":"%s","expectedQuantity":"6","quantity":"8",
+                 "reason":"two units omitted","provenance":"owner confirms original execution"}
+                """.formatted(correction, purchase);
+        var other = newOwner();
+        mvc.perform(post(path + "/adjustments").contentType("application/json").content(data))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(post(path + "/adjustments").header("Authorization", bearerFor(other))
+                .contentType("application/json").content(data)).andExpect(status().isNotFound());
+        for (int i = 0; i < 2; i++) {
+            mvc.perform(post(path + "/adjustments").header("Authorization", bearerFor(owner))
+                    .contentType("application/json").content(data)).andExpect(status().isCreated());
+        }
+        mvc.perform(get(path).param("asOf", TRADE_DAY.toString()).header("Authorization", bearerFor(owner)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.quantity").value("8"))
+                .andExpect(jsonPath("$.status").value("MANUAL_ADJUSTMENT"))
+                .andExpect(jsonPath("$.basis").doesNotExist());
+        assertThat(jdbc.sql("SELECT quantity FROM ledger_instrument_movement WHERE operation_id = :id")
+                .param("id", purchase).query(BigDecimal.class).single()).isEqualByComparingTo("6");
+        assertThat(ledger.cashTotals(owner, account.accountId()).get("RUB")).isEqualByComparingTo("-120");
+        var cancel = """
+                {"commandId":"%s","reason":"statement clarified the number of units"}
+                """.formatted(UUID.randomUUID());
+        for (int i = 0; i < 2; i++) {
+            mvc.perform(post(path + "/adjustments/" + correction + "/cancel").header("Authorization", bearerFor(owner))
+                    .contentType("application/json").content(cancel)).andExpect(status().isCreated());
+        }
+        mvc.perform(post(path + "/adjustments").header("Authorization", bearerFor(owner))
+                .contentType("application/json").content(data)).andExpect(status().isCreated());
+        mvc.perform(get(path).param("asOf", TRADE_DAY.toString()).header("Authorization", bearerFor(owner)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.quantity").value("6"));
+        mvc.perform(get(path + "/events").header("Authorization", bearerFor(owner)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.adjustments[0].id").value(correction.toString()))
+                .andExpect(jsonPath("$.adjustments[0].cancellationId").exists());
+    }
+
+    @Test
+    void openingWithoutCostIsNotZeroCostAndCannotOverlapHistory() throws Exception {
+        var account = ledger.openManualAccount(owner);
+        var path = "/api/ledger-accounts/" + account.accountId() + "/positions/" + instrument;
+        var json = """
+                {"commandId":"%s","asOf":"%s","quantity":"3","provenance":"opening statement"}
+                """.formatted(UUID.randomUUID(), TRADE_DAY);
+        for (int i = 0; i < 2; i++) {
+            mvc.perform(post(path + "/opening").header("Authorization", bearerFor(owner))
+                    .contentType("application/json").content(json)).andExpect(status().isCreated());
+        }
+        mvc.perform(post(path + "/opening").header("Authorization", bearerFor(owner))
+                .contentType("application/json").content(json.replace("3\"", "4\""))).andExpect(status().isBadRequest());
+        assertThat(ledger.position(owner, account.accountId(), instrument).basis()).isEmpty();
+        assertThatThrownBy(() -> ledger.recordPurchase(owner, account.accountId(), new Purchase(instrument, BigDecimal.ONE,
+                BigDecimal.TEN, "RUB", TRADE_DAY, new Cash("RUB", BigDecimal.TEN.negate(), CASH_DAY), Optional.empty())))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("opening date");
+        assertThat(ledger.cashTotals(owner, account.accountId())).isEmpty();
+    }
+
+    @Test
+    void brokerPositionAdjustmentSurvivesRelinkingButDoesNotMaskProvenConflict() throws Exception {
+        var scope = new Scope("fixture", Environment.SANDBOX, "position-adjustments");
+        var account = seedBoundBrokerAccount(scope);
+        var ref = new ExternalRef("EXECUTION", "before-rename");
+        var raw = new OriginalPayment("RUB", "-120");
+        var observation = evidenceObservation(account, scope, ref, Optional.of(raw));
+        var purchase = brokerLedger.confirm(owner, account.accountId(),
+                new Evidence(UUID.randomUUID(), observation, "Independent booking", List.of(ref)),
+                new Buy(purchase(instrument, cash("RUB", "-120", CASH_DAY), Optional.empty())),
+                List.of(new Origin(Component.CASH, observation, OriginMode.OBSERVED, "payment", null, null),
+                        new Origin(Component.INSTRUMENT, observation, OriginMode.DERIVED, "lots", "lots-to-items:v1", "3")));
+        var otherInstrument = jdbc.sql("INSERT INTO securities(ticker, name, currency) VALUES (:ticker, 'Independent', 'RUB') RETURNING id")
+                .param("ticker", "LI" + owner).query(Long.class).single();
+        ledger.recordOpeningPosition(owner, account.accountId(), otherInstrument, new ManualLedgerService.OpeningPosition(
+                UUID.randomUUID(), TRADE_DAY, amount("2"), "separate opening evidence", null, false, null));
+        var path = "/api/ledger-accounts/" + account.accountId() + "/positions/" + instrument;
+        var command = new ManualLedgerService.PositionAdjustment(UUID.randomUUID(), purchase, amount("3"), amount("4"),
+                "quantity discrepancy", "local supporting document");
+        ledger.adjustPosition(owner, account.accountId(), instrument, command);
+        var renamed = new ExternalRef("EXECUTION", "after-rename");
+        var repeat = evidenceObservation(account, scope, renamed, Optional.of(raw));
+        brokerLedger.review(owner, account.accountId(), new Evidence(UUID.randomUUID(), repeat, "Same execution", List.of(renamed)),
+                Status.CONFIRMED, purchase);
+        assertThat(ledger.position(owner, account.accountId(), instrument).quantity()).isEqualByComparingTo("4");
+        var dispute = evidenceObservation(account, scope, renamed, Optional.of(raw));
+        brokerLedger.reviewComponentConflict(owner, account.accountId(),
+                new Evidence(UUID.randomUUID(), dispute, "Contradictory execution quantity independently established", List.of(renamed)),
+                purchase, Component.INSTRUMENT);
+        mvc.perform(get(path).param("asOf", TRADE_DAY.toString()).header("Authorization", bearerFor(owner)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("CONFLICT"))
+                .andExpect(jsonPath("$.quantity").doesNotExist());
+        assertThat(ledger.position(owner, account.accountId(), otherInstrument).quantity()).isEqualByComparingTo("2");
+        assertThat(brokerLedger.confirmedCash(owner, account.accountId(), CASH_DAY).get("RUB")).isEqualByComparingTo("-120");
+        assertThat(ledger.adjustPosition(owner, account.accountId(), instrument, command)).isEqualTo(command.commandId());
+        ledger.cancelPositionAdjustment(owner, account.accountId(), instrument, command.commandId(),
+                new ManualLedgerService.PositionCancellation(UUID.randomUUID(), "withdraw local claim"));
+        assertThat(ledger.positionSnapshot(owner, account.accountId(), instrument, TRADE_DAY).status()).isEqualTo("CONFLICT");
+        assertThat(ledger.positionEvents(owner, account.accountId(), instrument).adjustments()).singleElement()
+                .satisfies(a -> assertThat(a.cancellationId()).isNotNull());
+        var rawPath = "/api/ledger-accounts/" + account.accountId() + "/observations/" + observation;
+        for (String method : List.of("POST", "PUT", "PATCH", "DELETE")) {
+            mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.request(
+                    org.springframework.http.HttpMethod.valueOf(method), rawPath).header("Authorization", bearerFor(owner))
+                    .contentType("application/json").content("{}"))
+                    .andExpect(status().isMethodNotAllowed());
+        }
+        assertThat(observations.find(owner, account.accountId(), observation).orElseThrow().input().payment()).contains(raw);
+        assertThat(jdbc.sql("SELECT quantity FROM ledger_instrument_movement WHERE operation_id = :id")
+                .param("id", purchase).query(BigDecimal.class).single()).isEqualByComparingTo("3");
+    }
+
+    @Test
+    void bondOpeningStartsBothQuantityViewsWithoutInventingNominalOrCash() {
+        var account = ledger.openManualAccount(owner);
+        var day = TRADE_DAY.minusDays(1);
+        ledger.recordOpeningPosition(owner, account.accountId(), instrument, new ManualLedgerService.OpeningPosition(
+                UUID.randomUUID(), day, amount("6"), "dated bond holdings", null, true, null));
+        var initial = ledger.bondPosition(owner, account.accountId(), instrument, day);
+        assertThat(initial.quantity()).isEqualByComparingTo("6");
+        assertThat(initial.settledQuantity()).isEqualByComparingTo("6");
+        assertThat(initial.nominal()).isEmpty();
+        assertThat(ledger.cashTotals(owner, account.accountId())).isEmpty();
+        ledger.recordBondTrade(owner, account.accountId(), new BondTrade(false, instrument, amount("2"),
+                new Nominal("RUB", amount("100")), TRADE_DAY, TRADE_DAY.plusDays(1),
+                cash("RUB", "200", CASH_DAY), Optional.empty(), Optional.empty()));
+        assertThat(ledger.bondPosition(owner, account.accountId(), instrument, TRADE_DAY).settledQuantity()).isEqualByComparingTo("6");
+        assertThat(ledger.bondPosition(owner, account.accountId(), instrument, CASH_DAY).settledQuantity()).isEqualByComparingTo("4");
+        assertThat(ledger.position(owner, account.accountId(), instrument).quantity()).isEqualByComparingTo("4");
+    }
+
+    @Test
+    void positionAdjustmentNeedsCurrentExactTargetAndCannotStackOrOversell() {
+        var account = ledger.openManualAccount(owner);
+        var purchase = ledger.recordPurchase(owner, account.accountId(), new Purchase(instrument, amount("6"),
+                amount("20"), "RUB", TRADE_DAY, cash("RUB", "-120", CASH_DAY), Optional.empty()));
+        ledger.recordSale(owner, account.accountId(), new Sale(instrument, amount("4"), amount("25"), "RUB",
+                TRADE_DAY.plusDays(1), cash("RUB", "100", CASH_DAY), Optional.empty()));
+        var other = ledger.openManualAccount(owner);
+        var command = new ManualLedgerService.PositionAdjustment(UUID.randomUUID(), purchase, amount("6"), amount("3"), "test", "proof");
+        assertThatThrownBy(() -> ledger.adjustPosition(owner, other.accountId(), instrument, command))
+                .isInstanceOf(NoSuchElementException.class);
+        assertThatThrownBy(() -> ledger.adjustPosition(owner, account.accountId(), instrument, command))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("inconsistent");
+        var stale = new ManualLedgerService.PositionAdjustment(UUID.randomUUID(), purchase, amount("7"), amount("8"), "test", "proof");
+        assertThatThrownBy(() -> ledger.adjustPosition(owner, account.accountId(), instrument, stale))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("does not match");
+        assertThat(ledger.positionEvents(owner, account.accountId(), instrument).adjustments()).isEmpty();
+        var valid = new ManualLedgerService.PositionAdjustment(UUID.randomUUID(), purchase, amount("6"), amount("7"), "test", "proof");
+        ledger.adjustPosition(owner, account.accountId(), instrument, valid);
+        var stack = new ManualLedgerService.PositionAdjustment(UUID.randomUUID(), purchase, amount("6"), amount("8"), "test", "proof");
+        assertThatThrownBy(() -> ledger.adjustPosition(owner, account.accountId(), instrument, stack))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("active");
+        assertThat(ledger.position(owner, account.accountId(), instrument).quantity()).isEqualByComparingTo("3");
+    }
+
+    @Test
+    void disputedPurchaseCashDoesNotHideKnownQuantityOrAssertItsBasis() throws Exception {
+        var scope = new Scope("fixture", Environment.SANDBOX, "position-basis-conflict");
+        var account = seedBoundBrokerAccount(scope);
+        var ref = new ExternalRef("EXECUTION", "conflicted-payment");
+        var raw = new OriginalPayment("RUB", "-120");
+        var observation = evidenceObservation(account, scope, ref, Optional.of(raw));
+        var operation = brokerLedger.confirm(owner, account.accountId(),
+                new Evidence(UUID.randomUUID(), observation, "Independent booking", List.of(ref)),
+                new Buy(purchase(instrument, cash("RUB", "-120", CASH_DAY), Optional.empty())),
+                List.of(new Origin(Component.CASH, observation, OriginMode.OBSERVED, "payment", null, null),
+                        new Origin(Component.INSTRUMENT, observation, OriginMode.DERIVED, "lots", "lots-to-items:v1", "3")));
+        var path = "/api/ledger-accounts/" + account.accountId() + "/positions/" + instrument;
+        mvc.perform(get(path).param("asOf", TRADE_DAY.toString()).header("Authorization", bearerFor(owner)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.confirmedBasis.currency").value("RUB"))
+                .andExpect(jsonPath("$.quantityStatus").value("PARTIAL_HISTORY"))
+                .andExpect(jsonPath("$.quantity").doesNotExist());
+        var dispute = evidenceObservation(account, scope, ref, Optional.of(new OriginalPayment("RUB", "-130")));
+        brokerLedger.reviewComponentConflict(owner, account.accountId(),
+                new Evidence(UUID.randomUUID(), dispute, "Contradictory purchase settlement", List.of(ref)), operation, Component.CASH);
+        mvc.perform(get(path).param("asOf", TRADE_DAY.toString()).header("Authorization", bearerFor(owner)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("BASIS_CONFLICT"))
+                .andExpect(jsonPath("$.confirmedQuantity").value("3"))
+                .andExpect(jsonPath("$.confirmedBasis").doesNotExist()).andExpect(jsonPath("$.quantity").doesNotExist());
+    }
+
+    @Test
+    void cancellationPersistsEvenWhenCurrentTradesNoLongerReconcile() throws Exception {
+        var account = ledger.openManualAccount(owner);
+        var opening = ledger.recordOpeningPosition(owner, account.accountId(), instrument, new ManualLedgerService.OpeningPosition(
+                UUID.randomUUID(), TRADE_DAY.minusDays(1), amount("2"), "first dated count", null, false, null));
+        var adjusted = ledger.adjustPosition(owner, account.accountId(), instrument, new ManualLedgerService.PositionAdjustment(
+                UUID.randomUUID(), opening, amount("2"), amount("4"), "received second count", "revised count"));
+        ledger.recordSale(owner, account.accountId(), new Sale(instrument, amount("3"), amount("25"), "RUB", TRADE_DAY,
+                cash("RUB", "75", CASH_DAY), Optional.empty()));
+        assertThat(ledger.position(owner, account.accountId(), instrument).quantity()).isEqualByComparingTo("1");
+        ledger.cancelPositionAdjustment(owner, account.accountId(), instrument, adjusted,
+                new ManualLedgerService.PositionCancellation(UUID.randomUUID(), "second count retracted"));
+        assertThat(ledger.positionSnapshot(owner, account.accountId(), instrument, TRADE_DAY).status()).isEqualTo("CONFLICT");
+        assertThat(ledger.positionSnapshot(owner, account.accountId(), instrument, TRADE_DAY.minusDays(1)).position().quantity())
+                .isEqualByComparingTo("2");
+        assertThat(ledger.cashTotals(owner, account.accountId()).get("RUB")).isEqualByComparingTo("75");
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {TransactionDefinition.ISOLATION_READ_COMMITTED, TransactionDefinition.ISOLATION_REPEATABLE_READ})
+    void simultaneousAdjustmentsCannotBothApplyToTheSameFact(int isolation) throws Exception {
+        var account = ledger.openManualAccount(owner);
+        var opening = ledger.recordOpeningPosition(owner, account.accountId(), instrument, new ManualLedgerService.OpeningPosition(
+                UUID.randomUUID(), TRADE_DAY, amount("4"), "statement", null, false, null));
+        var bothReady = new CountDownLatch(2);
+        try (var executor = Executors.newFixedThreadPool(2)) {
+            var first = executor.submit(() -> tryPositionAdjustment(account.accountId(), opening, "5", isolation, bothReady));
+            var second = executor.submit(() -> tryPositionAdjustment(account.accountId(), opening, "6", isolation, bothReady));
+            assertThat(List.of(first.get(15, TimeUnit.SECONDS), second.get(15, TimeUnit.SECONDS)))
+                    .containsExactlyInAnyOrder(true, false);
+        }
+        var events = ledger.positionEvents(owner, account.accountId(), instrument).adjustments();
+        assertThat(events).hasSize(1);
+        assertThat(ledger.position(owner, account.accountId(), instrument).quantity())
+                .isEqualByComparingTo(events.getFirst().quantity());
+    }
+
+    private boolean tryPositionAdjustment(UUID account, UUID opening, String replacement, int isolation, CountDownLatch ready) {
+        var transaction = new TransactionTemplate(transactionManager);
+        transaction.setIsolationLevel(isolation);
+        try {
+            return Boolean.TRUE.equals(transaction.execute(status -> {
+                // Before entering the write guard, both outer transactions must have read the original history.
+                assertThat(jdbc.sql("SELECT count(*) FROM ledger_position_adjustment WHERE target_id = :target")
+                        .param("target", opening).query(Long.class).single()).isZero();
+                ready.countDown();
+                try {
+                    assertThat(ready.await(8, TimeUnit.SECONDS)).isTrue();
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(ex);
+                }
+                ledger.adjustPosition(owner, account, instrument, new ManualLedgerService.PositionAdjustment(
+                        UUID.randomUUID(), opening, amount("4"), amount(replacement), "manual recount", "fixture"));
+                return true;
+            }));
+        } catch (ConcurrencyFailureException ex) {
+            if (isolation != TransactionDefinition.ISOLATION_REPEATABLE_READ) throw ex;
+            return false;
+        } catch (IllegalArgumentException ex) {
+            assertThat(ex).hasMessageContaining("active adjustment");
+            return false;
+        }
     }
 
     @Test
