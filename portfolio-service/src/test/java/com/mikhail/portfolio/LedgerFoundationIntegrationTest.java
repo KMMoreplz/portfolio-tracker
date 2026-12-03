@@ -38,7 +38,8 @@ class LedgerFoundationIntegrationTest {
     private static final String[] LEDGER_TABLES = {
             "ledger_account", "account_ledger", "ledger_operation",
             "ledger_cash_movement", "ledger_instrument_movement", "ledger_fee", "ledger_dividend_tax",
-            "ledger_fx_exchange", "ledger_bond_event", "ledger_bond_accrued_interest", "ledger_bond_principal_cash"
+            "ledger_fx_exchange", "ledger_bond_event", "ledger_bond_accrued_interest", "ledger_bond_principal_cash",
+            "ledger_position_opening", "ledger_position_adjustment", "ledger_position_adjustment_cancellation"
     };
     private static JdbcClient database;
     private static TransactionTemplate transaction;
@@ -61,7 +62,8 @@ class LedgerFoundationIntegrationTest {
                 WHERE table_schema = 'public' AND table_name IN (
                     'ledger_account', 'account_ledger', 'ledger_operation',
                     'ledger_cash_movement', 'ledger_instrument_movement', 'ledger_fee', 'ledger_dividend_tax',
-                    'ledger_fx_exchange', 'ledger_bond_event', 'ledger_bond_accrued_interest', 'ledger_bond_principal_cash')
+                    'ledger_fx_exchange', 'ledger_bond_event', 'ledger_bond_accrued_interest', 'ledger_bond_principal_cash',
+                    'ledger_position_opening', 'ledger_position_adjustment', 'ledger_position_adjustment_cancellation')
                 """).query(String.class).list();
         assertThat(tables).as("ledger schema is created by Flyway")
                 .containsExactlyInAnyOrder(LEDGER_TABLES);
@@ -342,6 +344,103 @@ class LedgerFoundationIntegrationTest {
             insertBondFixtureOperation(foreign, journal, "DEPOSIT");
             status.setRollbackOnly();
         }), "ledger_operation_matches_owner");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"EMPTY", "NEGATIVE", "EMPTY_WITH_COST"})
+    void positionOpeningAcceptsOnlyAnUnvaluedExplicitZero(String scenario) {
+        Runnable attempt = () -> transaction.executeWithoutResult(status -> {
+            status.setRollbackOnly();
+            long owner = newFixtureOwner();
+            long instrument = newFixtureInstrument(owner);
+            UUID journal = newBondFixtureLedger(owner);
+            UUID id = UUID.randomUUID();
+            becomePortfolioRuntime();
+            database.sql("""
+                    INSERT INTO ledger_position_opening (id, ledger_id, instrument_id, as_of, quantity, provenance,
+                        bond, recorded_by, cost_currency, cost_amount)
+                    VALUES (:id, :journal, :instrument, DATE '2026-03-10', :quantity, 'dated statement', false, :owner,
+                        :currency, :cost)
+                    """).param("id", id).param("journal", journal).param("instrument", instrument)
+                    .param("quantity", scenario.equals("NEGATIVE") ? -1 : 0).param("owner", owner)
+                    .param("currency", scenario.equals("EMPTY_WITH_COST") ? "RUB" : null)
+                    .param("cost", scenario.equals("EMPTY_WITH_COST") ? BigDecimal.ONE : null).update();
+            assertThat(database.sql("SELECT quantity FROM ledger_position_opening WHERE id = :id")
+                    .param("id", id).query(BigDecimal.class).single()).isZero();
+        });
+        switch (scenario) {
+            case "EMPTY" -> org.junit.jupiter.api.Assertions.assertDoesNotThrow(attempt::run);
+            case "NEGATIVE" -> assertTradeConstraint(attempt, "ledger_position_opening_quantity_check");
+            case "EMPTY_WITH_COST" -> assertTradeConstraint(attempt, "ledger_position_empty_opening_no_basis");
+            default -> throw new AssertionError(scenario);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"MATCH", "FOREIGN_OWNER", "STALE_BASIS", "OTHER_JOURNAL", "SECOND_ADJUSTMENT", "FOREIGN_CANCEL", "OVERLAP_TRADE"})
+    void positionFactsAreScopedAndAppendOnlyAtRuntime(String scenario) {
+        Runnable attempt = () -> transaction.executeWithoutResult(status -> {
+            // Even the unexpected-success branch must roll back this synthetic fixture.
+            status.setRollbackOnly();
+            long owner = newFixtureOwner();
+            long otherOwner = newFixtureOwner();
+            long instrument = newFixtureInstrument(owner);
+            UUID journal = newBondFixtureLedger(owner);
+            UUID otherJournal = newBondFixtureLedger(owner);
+            UUID opening = UUID.randomUUID();
+            UUID adjustment = UUID.randomUUID();
+            becomePortfolioRuntime();
+            database.sql("""
+                    INSERT INTO ledger_position_opening (id, ledger_id, instrument_id, as_of, quantity, provenance, bond, recorded_by)
+                    VALUES (:id, :ledger, :instrument, DATE '2026-03-10', 4, 'statement', false, :author)
+                    """).param("id", opening).param("ledger", journal).param("instrument", instrument)
+                    .param("author", scenario.equals("FOREIGN_OWNER") ? otherOwner : owner).update();
+            if (scenario.equals("OVERLAP_TRADE")) {
+                var trade = insertBondFixtureOperation(owner, journal, "BUY");
+                database.sql("""
+                        INSERT INTO ledger_instrument_movement (operation_id, instrument_id, quantity, unit_price, price_currency, trade_date)
+                        VALUES (:operation, :instrument, 1, 10, 'RUB', DATE '2026-03-10')
+                        """).param("operation", trade).param("instrument", instrument).update();
+                return;
+            }
+            insertOpeningAdjustment(adjustment, scenario.equals("OTHER_JOURNAL") ? otherJournal : journal, instrument,
+                    opening, owner, scenario.equals("STALE_BASIS") ? 3 : 4);
+            if (scenario.equals("SECOND_ADJUSTMENT")) {
+                insertOpeningAdjustment(UUID.randomUUID(), journal, instrument, opening, owner, 4);
+                return;
+            }
+            assertThat(database.sql("SELECT replacement_quantity FROM ledger_active_position_adjustment WHERE id = :id")
+                    .param("id", adjustment).query(BigDecimal.class).single()).isEqualByComparingTo("5");
+            database.sql("""
+                    INSERT INTO ledger_position_adjustment_cancellation (id, adjustment_id, reason, recorded_by)
+                    VALUES (:id, :adjustment, 'withdrawn', :owner)
+                    """).param("id", UUID.randomUUID()).param("adjustment", adjustment)
+                    .param("owner", scenario.equals("FOREIGN_CANCEL") ? otherOwner : owner).update();
+            assertThat(database.sql("SELECT count(*) FROM ledger_active_position_adjustment WHERE id = :id")
+                    .param("id", adjustment).query(Long.class).single()).isZero();
+            assertThat(database.sql("SELECT quantity FROM ledger_position_opening WHERE id = :id")
+                    .param("id", opening).query(BigDecimal.class).single()).isEqualByComparingTo("4");
+        });
+        switch (scenario) {
+            case "MATCH" -> attempt.run();
+            case "FOREIGN_OWNER" -> assertTradeConstraint(attempt, "ledger_position_opening_matches_owner");
+            case "STALE_BASIS", "OTHER_JOURNAL" -> assertTradeConstraint(attempt, "ledger_position_adjustment_matches_fact");
+            case "SECOND_ADJUSTMENT" -> assertTradeConstraint(attempt, "ledger_position_adjustment_one_active");
+            case "FOREIGN_CANCEL" -> assertTradeConstraint(attempt, "ledger_position_cancellation_matches_author");
+            case "OVERLAP_TRADE" -> assertTradeConstraint(attempt, "ledger_trade_after_compatible_opening");
+            default -> throw new AssertionError(scenario);
+        }
+        assertThat(database.sql("SELECT count(*) FROM ledger_position_opening").query(Long.class).single()).isZero();
+        assertThat(database.sql("SELECT count(*) FROM ledger_position_adjustment").query(Long.class).single()).isZero();
+    }
+
+    private void insertOpeningAdjustment(UUID id, UUID journal, long instrument, UUID opening, long owner, int basis) {
+        database.sql("""
+                INSERT INTO ledger_position_adjustment (id, ledger_id, instrument_id, target_id, target_kind, basis_quantity,
+                    replacement_quantity, reason, provenance, recorded_by)
+                VALUES (:id, :journal, :instrument, :target, 'OPENING', :basis, 5, 'reason', 'support', :author)
+                """).param("id", id).param("journal", journal).param("instrument", instrument).param("target", opening)
+                .param("basis", basis).param("author", owner).update();
     }
 
     private long newFixtureOwner() {

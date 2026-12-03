@@ -1,0 +1,2 @@
+GRANT SELECT, INSERT ON ledger_position_adjustment, ledger_position_adjustment_cancellation TO portfolio_runtime;
+GRANT SELECT ON ledger_position_fact, ledger_active_position_adjustment TO portfolio_runtime;
