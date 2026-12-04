@@ -560,7 +560,8 @@ public class ManualLedgerService {
         }
     }
 
-    @Transactional(readOnly = true)
+    // Opening and movements are read separately and can be committed together.
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public BondPosition bondPosition(long ownerId, UUID accountId, long instrumentId, LocalDate asOf) {
         validateDate(asOf, "Bond position needs an as-of date");
         UUID ledgerId = ownedLedger(ownerId, accountId);

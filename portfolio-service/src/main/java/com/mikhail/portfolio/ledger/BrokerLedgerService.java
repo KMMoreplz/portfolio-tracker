@@ -12,6 +12,7 @@ import com.mikhail.portfolio.ledger.ManualLedgerService.StandaloneCashKind;
 import com.mikhail.portfolio.ledger.ManualLedgerService.Target;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.ObjectMapper;
 
@@ -269,7 +270,8 @@ public class BrokerLedgerService {
                 .optional().map(this::withLinks);
     }
 
-    @Transactional(readOnly = true)
+    // A cancellation and its decision must come from the same committed snapshot.
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public Optional<OperationEvidence> operationEvidence(long ownerId, UUID accountId, UUID operationId) {
         var header = jdbc.sql("""
                 SELECT o.source, o.status, o.kind FROM ledger_operation o JOIN account_ledger l ON l.id = o.ledger_id
