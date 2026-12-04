@@ -1,6 +1,7 @@
 package com.mikhail.portfolio.web;
 
 import com.mikhail.common.domain.Currency;
+import com.mikhail.common.marketdata.QuoteFreshness;
 
 import java.math.BigDecimal;
 import java.time.OffsetDateTime;
@@ -12,9 +13,10 @@ public record PositionMetricsDto(
         BigDecimal quantity,
         BigDecimal averagePrice,
         BigDecimal currentPrice,
-        /** Откуда взята currentPrice: источник котировки либо average-price, если котировки нет. */
         String priceSource,
+        QuoteFreshness priceStatus,
         OffsetDateTime priceAsOf,
+        OffsetDateTime priceCapturedAt,
         Currency currency,
         BigDecimal value,
         BigDecimal cost,

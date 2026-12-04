@@ -1,6 +1,8 @@
 package com.mikhail.marketdata.service;
 
 import com.mikhail.common.marketdata.Quote;
+import com.mikhail.common.marketdata.QuoteObservation;
+import com.mikhail.marketdata.config.QuoteFreshnessProperties;
 import com.mikhail.marketdata.config.MarketDataProperties;
 import com.mikhail.marketdata.event.PriceChangedEvent;
 import com.mikhail.marketdata.event.PriceEventPublisher;
@@ -30,6 +32,7 @@ public class QuoteRefreshService {
     private static final Logger log = LoggerFactory.getLogger(QuoteRefreshService.class);
 
     private final MarketDataProperties properties;
+    private final QuoteFreshnessProperties freshness;
     private final QuoteService quoteService;
     private final PriceQuoteRepository priceQuoteRepository;
     private final TrackedTickerRepository trackedTickerRepository;
@@ -38,12 +41,14 @@ public class QuoteRefreshService {
 
     public QuoteRefreshService(
             MarketDataProperties properties,
+            QuoteFreshnessProperties freshness,
             QuoteService quoteService,
             PriceQuoteRepository priceQuoteRepository,
             TrackedTickerRepository trackedTickerRepository,
             TrackedUniverseService trackedUniverse,
             PriceEventPublisher priceEventPublisher) {
         this.properties = properties;
+        this.freshness = freshness;
         this.quoteService = quoteService;
         this.priceQuoteRepository = priceQuoteRepository;
         this.trackedTickerRepository = trackedTickerRepository;
@@ -60,7 +65,7 @@ public class QuoteRefreshService {
         List<String> failed = new ArrayList<>();
         for (String ticker : tickers) {
             try {
-                Optional<Quote> quote = quoteService.fetchLiveQuote(ticker);
+                Optional<QuoteObservation> quote = quoteService.fetchLiveQuote(ticker);
                 if (quote.isEmpty()) {
                     failed.add(ticker);
                     log.debug("Котировка {} не получена ни одним источником", ticker);
@@ -91,10 +96,18 @@ public class QuoteRefreshService {
         trackedTickerRepository.delete(ticker);
     }
 
-    private void store(Quote quote) {
-        Optional<Quote> previous = priceQuoteRepository.findLatest(quote.ticker());
-        priceQuoteRepository.insert(quote);
-        previous.filter(last -> last.price().signum() > 0)
+    private void store(QuoteObservation observation) {
+        Quote quote = observation.quote();
+        var capturedAt = observation.capturedAt();
+        // Чтение API сохраняет fallback, но не сдвигает базу сравнения оповещений.
+        var previous = priceQuoteRepository.findLatestObservation(quote.ticker(),
+                capturedAt.minus(freshness.maxAge()), capturedAt, true).map(QuoteObservation::quote);
+        if (previous.filter(last -> last.quotedAt().isAfter(quote.quotedAt())).isPresent()
+                || !priceQuoteRepository.insertObservation(observation, true)
+                || quote.quotedAt().isBefore(capturedAt.minus(freshness.freshFor()))) {
+            return;
+        }
+        previous.filter(last -> last.currency().equals(quote.currency()))
                 .ifPresent(last -> publishIfSignificant(last, quote));
     }
 

@@ -3,6 +3,9 @@ package com.mikhail.marketdata.service;
 import com.mikhail.common.marketdata.MarketDataProvider;
 import com.mikhail.common.marketdata.Quote;
 import com.mikhail.common.marketdata.QuoteCandle;
+import com.mikhail.common.marketdata.QuoteFreshness;
+import com.mikhail.common.marketdata.QuoteObservation;
+import com.mikhail.marketdata.config.QuoteFreshnessProperties;
 import com.mikhail.marketdata.repository.PriceQuoteRepository;
 import com.mikhail.marketdata.resilience.ExternalSourceUnavailableException;
 import com.mikhail.marketdata.resilience.ResilienceExecutor;
@@ -12,17 +15,16 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
+import java.math.BigDecimal;
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
-/**
- * Чтение котировок: сначала внешние источники (в порядке приоритета, каждый —
- * под ретраями и circuit breaker'ом), при недоступности всех — fallback на
- * последние сохранённые котировки с флагом {@code cached}.
- */
+/** Рыночная свежесть по времени рынка, а не по времени вызова поставщика. */
 @Service
 public class QuoteService {
 
@@ -30,19 +32,24 @@ public class QuoteService {
 
     private final List<MarketDataProvider> providers;
     private final ResilienceExecutor resilience;
+    private static final BigDecimal MAX_PRICE = new BigDecimal("999999999999.99999999");
+
     private final PriceQuoteRepository priceQuoteRepository;
+    private final QuoteFreshnessProperties freshness;
 
     public QuoteService(
             List<MarketDataProvider> providers,
             ResilienceExecutor resilience,
-            PriceQuoteRepository priceQuoteRepository) {
+            PriceQuoteRepository priceQuoteRepository, QuoteFreshnessProperties freshness) {
         this.providers = providers;
         this.resilience = resilience;
         this.priceQuoteRepository = priceQuoteRepository;
+        this.freshness = freshness;
     }
 
-    /** Живая котировка из внешних источников без fallback на БД. */
-    public Optional<Quote> fetchLiveQuote(String ticker) {
+    /** Наблюдение внешнего источника (без fallback); время получения фиксируется после ответа. */
+    public Optional<QuoteObservation> fetchLiveQuote(String ticker) {
+        QuoteObservation latest = null;
         for (MarketDataProvider provider : providers) {
             if (!provider.isEnabled()) {
                 continue;
@@ -50,8 +57,15 @@ public class QuoteService {
             try {
                 Optional<Quote> quote = resilience.execute(
                         provider.sourceName(), () -> provider.findQuote(ticker));
-                if (quote.isPresent()) {
-                    return quote;
+                Instant capturedAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
+                if (quote.isPresent() && isAdmissible(provider, ticker, quote.get(), capturedAt)) {
+                    Quote candidate = quote.get();
+                    if (latest == null || candidate.quotedAt().isAfter(latest.quote().quotedAt())) {
+                        latest = new QuoteObservation(candidate, capturedAt);
+                    }
+                    if (!candidate.quotedAt().isBefore(capturedAt.minus(freshness.freshFor()))) {
+                        return Optional.of(latest);
+                    }
                 }
             } catch (ExternalSourceUnavailableException exception) {
                 log.warn("Источник '{}' недоступен для {}: {}",
@@ -59,15 +73,35 @@ public class QuoteService {
                                 ? exception.getCause().getMessage() : exception.getMessage());
             }
         }
-        return Optional.empty();
+        return Optional.ofNullable(latest);
+    }
+
+    private boolean isAdmissible(MarketDataProvider provider, String ticker, Quote quote, Instant capturedAt) {
+        return ticker.equals(quote.ticker()) && provider.sourceName().equals(quote.source())
+                && quote.price() != null && quote.price().signum() > 0 && quote.price().compareTo(MAX_PRICE) <= 0
+                && quote.price().stripTrailingZeros().scale() <= 8
+                && quote.currency() != null && quote.currency().matches("[A-Z]{3}")
+                && quote.quotedAt() != null && !quote.quotedAt().isAfter(capturedAt)
+                && !quote.quotedAt().isBefore(capturedAt.minus(freshness.maxAge()));
     }
 
     public Optional<QuoteDto> getQuote(String ticker) {
-        Optional<Quote> live = fetchLiveQuote(ticker);
-        if (live.isPresent()) {
-            return Optional.of(QuoteDto.live(live.get()));
-        }
-        return priceQuoteRepository.findLatest(ticker).map(QuoteDto::cached);
+        var live = fetchLiveQuote(ticker);
+        Instant now = Instant.now();
+        Instant oldest = now.minus(freshness.maxAge());
+        live.filter(observed -> !observed.quote().quotedAt().isBefore(oldest))
+                .ifPresent(observed -> priceQuoteRepository.insertObservation(observed, false));
+        return priceQuoteRepository.findLatestObservation(ticker, oldest, now, false).map(observed -> {
+            boolean cached = live.isEmpty() || !sameQuote(live.get().quote(), observed.quote());
+            boolean stale = cached || observed.quote().quotedAt().isBefore(now.minus(freshness.freshFor()));
+            return QuoteDto.of(observed, cached, stale ? QuoteFreshness.STALE : QuoteFreshness.FRESH);
+        });
+    }
+
+    private static boolean sameQuote(Quote a, Quote b) {
+        return a.quotedAt().truncatedTo(ChronoUnit.MICROS).equals(b.quotedAt())
+                && a.source().equals(b.source()) && a.currency().equals(b.currency())
+                && a.price().compareTo(b.price()) == 0;
     }
 
     public List<QuoteDto> getQuotes(Collection<String> tickers) {

@@ -103,8 +103,8 @@ export default function SecurityPage() {
                   {formatMoney(quote.price)} {quote.currency}
                 </div>
                 <div className="muted">
-                  на {formatDateTime(quote.quotedAt)} · источник: {quote.source}
-                  {quote.cached && <span className="badge badge-cached"> из архива</span>}
+                  Рыночное время: {formatDateTime(quote.quotedAt)} · получена: {formatDateTime(quote.capturedAt)} · {quote.source}
+                  {quote.freshness === 'STALE' && <span className="badge badge-cached"> Устарела</span>}
                 </div>
               </div>
             )}

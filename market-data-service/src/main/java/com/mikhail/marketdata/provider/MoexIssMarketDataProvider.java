@@ -17,6 +17,8 @@ import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.format.DateTimeParseException;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -56,29 +58,22 @@ public class MoexIssMarketDataProvider implements MarketDataProvider {
 
     @Override
     public Optional<Quote> findQuote(String ticker) {
-        Optional<JsonNode> response = get("engines/stock/markets/shares/securities/" + ticker + ".json",
-                Map.of("iss.only", "marketdata,securities"));
-        if (response.isEmpty()) {
-            return Optional.empty();
-        }
-        JsonNode marketData = response.get().get("marketdata");
-        if (marketData == null) {
-            return Optional.empty();
-        }
-        Map<String, Integer> columns = columns(marketData);
-        List<JsonNode> rows = rows(marketData);
-        if (rows.isEmpty()) {
-            log.debug("MOEX ISS: нет данных marketdata для {}", ticker);
-            return Optional.empty();
-        }
-        JsonNode row = rows.get(0);
-        BigDecimal price = firstNonNullPrice(row, columns, "LAST", "CLOSEPRICE", "MARKETPRICE", "WAPRICE");
-        if (price == null) {
-            return Optional.empty();
-        }
-        String currency = currencyOf(response.get(), "RUB");
-        Instant quotedAt = instantOf(row, columns, "SYSTIME").orElseGet(Instant::now);
-        return Optional.of(new Quote(ticker, price, currency, quotedAt, SOURCE_NAME));
+        String path = "engines/stock/markets/shares/securities/" + ticker;
+        JsonNode trades = get(path + "/trades.json", Map.of("iss.only", "trades", "reversed", "1", "limit", "1"))
+                .map(response -> response.get("trades")).orElse(null);
+        if (trades == null || rows(trades).isEmpty()) return Optional.empty();
+        var columns = columns(trades);
+        var trade = rows(trades).getFirst();
+        String board = textAt(trade, columns, "BOARDID");
+        var price = decimalAt(trade, columns, "PRICE");
+        var quotedAt = tradeInstant(trade, columns);
+        if (!ticker.equals(textAt(trade, columns, "SECID")) || board.isBlank()
+                || price == null || quotedAt.isEmpty()) return Optional.empty();
+
+        return get(path + ".json", Map.of("iss.only", "securities"))
+                .map(response -> response.get("securities"))
+                .flatMap(securities -> boardCurrency(securities, board))
+                .map(currency -> new Quote(ticker, price, currency, quotedAt.get(), SOURCE_NAME));
     }
 
     @Override
@@ -216,16 +211,6 @@ public class MoexIssMarketDataProvider implements MarketDataProvider {
         return result;
     }
 
-    private BigDecimal firstNonNullPrice(JsonNode row, Map<String, Integer> columns, String... candidates) {
-        for (String candidate : candidates) {
-            BigDecimal value = decimalAt(row, columns, candidate);
-            if (value != null) {
-                return value;
-            }
-        }
-        return null;
-    }
-
     private BigDecimal decimalAt(JsonNode row, Map<String, Integer> columns, String column) {
         Integer index = columns.get(column);
         if (index == null || index >= row.size()) {
@@ -243,28 +228,34 @@ public class MoexIssMarketDataProvider implements MarketDataProvider {
         return value == null ? 0L : value.longValue();
     }
 
-    private String currencyOf(JsonNode response, String fallback) {
-        Map<String, String> description = description(response);
-        return description.getOrDefault("CURRENCYID", fallback);
+    private Optional<String> boardCurrency(JsonNode securities, String board) {
+        var columns = columns(securities);
+        return rows(securities).stream()
+                .filter(row -> board.equals(textAt(row, columns, "BOARDID")))
+                .map(row -> textAt(row, columns, "CURRENCYID"))
+                .map(currency -> "SUR".equals(currency) ? "RUB" : currency)
+                .filter(currency -> currency.matches("[A-Z]{3}"))
+                .findFirst();
     }
 
-    private Optional<Instant> instantOf(JsonNode row, Map<String, Integer> columns, String column) {
-        Integer index = columns.get(column);
-        if (index == null || index >= row.size()) {
-            return Optional.empty();
-        }
-        JsonNode cell = row.get(index);
-        if (cell == null || cell.isNull()) {
-            return Optional.empty();
-        }
-        String text = cell.asText();
+    private Optional<Instant> tradeInstant(JsonNode row, Map<String, Integer> columns) {
         try {
-            LocalDateTime dateTime = LocalDateTime.parse(text.replace(' ', 'T'));
-            return Optional.of(dateTime.atZone(MOEX_ZONE).toInstant());
-        } catch (RuntimeException exception) {
-            log.debug("Не удалось разобрать время '{}' из колонки {}", text, column);
+            var time = LocalTime.parse(textAt(row, columns, "TRADETIME"));
+            String date = textAt(row, columns, "TRADEDATE");
+            if (!date.isBlank()) return Optional.of(LocalDate.parse(date).atTime(time).atZone(MOEX_ZONE).toInstant());
+            // В ленте сделок SYSTIME — время регистрации именно этой сделки, а не время снимка рынка.
+            var recorded = LocalDateTime.parse(textAt(row, columns, "SYSTIME").replace(' ', 'T'));
+            var executed = recorded.toLocalDate().atTime(time);
+            if (executed.isAfter(recorded)) return Optional.empty();
+            return Optional.of(executed.atZone(MOEX_ZONE).toInstant());
+        } catch (DateTimeParseException invalidTime) {
             return Optional.empty();
         }
+    }
+
+    private String textAt(JsonNode row, Map<String, Integer> columns, String column) {
+        Integer index = columns.get(column);
+        return index == null || index >= row.size() ? "" : row.get(index).asText("");
     }
 
     private LocalDate dateOf(JsonNode row, Map<String, Integer> columns, String column) {

@@ -16,6 +16,7 @@ public record PortfolioMetrics(
         BigDecimal profit,
         BigDecimal profitPercent,
         BigDecimal dividendsReceived,
-        List<PositionValue> positions
+        List<PositionValue> positions,
+        String valuationStatus
 ) {
 }

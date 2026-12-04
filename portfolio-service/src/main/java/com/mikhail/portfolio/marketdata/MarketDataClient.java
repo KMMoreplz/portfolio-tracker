@@ -1,6 +1,8 @@
 package com.mikhail.portfolio.marketdata;
 
 import com.mikhail.common.marketdata.Quote;
+import com.mikhail.common.marketdata.QuoteFreshness;
+import com.mikhail.common.marketdata.QuoteObservation;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
@@ -51,22 +53,28 @@ public class MarketDataClient {
         return configured;
     }
 
-    /** Cached responses are not promoted to market valuations before E3.2 defines their admissible age. */
-    public Optional<Quote> currentQuote(String ticker) {
+    /** Политика возраста принадлежит market-data; незнакомый/старый контракт не считаем рыночным. */
+    public Optional<CurrentQuote> currentQuote(String ticker) {
         if (!configured) return Optional.empty();
         try {
             QuoteResponse response = restClient.get()
                     .uri("/api/quotes/{ticker}", ticker)
                     .retrieve()
                     .body(QuoteResponse.class);
-            if (response == null || !ticker.equals(response.ticker()) || !Boolean.FALSE.equals(response.cached())
+            if (response == null || !ticker.equals(response.ticker()) || response.cached() == null
+                    || (response.freshness() != QuoteFreshness.FRESH && response.freshness() != QuoteFreshness.STALE)
+                    || (response.cached() && response.freshness() == QuoteFreshness.FRESH)
+                    || !auditableTime(response.capturedAt())
                     || response.currency() == null || !response.currency().matches("[A-Z]{3}")
                     || response.source() == null || response.source().isBlank() || response.source().length() > 50
                     || InMemoryMarketDataProvider.SOURCE.equals(response.source())
-                    || !auditablePrice(response.price()) || !auditableTime(response.quotedAt())) {
+                    || !auditablePrice(response.price()) || !auditableTime(response.quotedAt())
+                    || response.quotedAt().isAfter(response.capturedAt())
+                    || response.capturedAt().isAfter(Instant.now().plusSeconds(5))) {
                 return Optional.empty();
             }
-            return Optional.of(new Quote(ticker, response.price(), response.currency(), response.quotedAt(), response.source()));
+            var quote = new Quote(ticker, response.price(), response.currency(), response.quotedAt(), response.source());
+            return Optional.of(new CurrentQuote(new QuoteObservation(quote, response.capturedAt()), response.freshness()));
         } catch (org.springframework.web.client.HttpClientErrorException.NotFound e) {
             return Optional.empty();
         } catch (RestClientException e) {
@@ -84,7 +92,9 @@ public class MarketDataClient {
     }
 
     private record QuoteResponse(String ticker, BigDecimal price, String currency, Instant quotedAt, String source,
-                                 Boolean cached) {}
+                                 Boolean cached, Instant capturedAt, QuoteFreshness freshness) {}
+
+    public record CurrentQuote(QuoteObservation observation, QuoteFreshness freshness) {}
 
     /**
      * Предстоящие и прошедшие выплаты по тикеру.

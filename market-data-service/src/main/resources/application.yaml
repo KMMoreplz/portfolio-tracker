@@ -18,6 +18,9 @@ market-data:
     - SBER
     - GAZP
   refresh-interval-ms: 300000
+  quote-freshness:
+    fresh-for: PT20M
+    max-age: P7D
   trading-hours:
     enforced: true
     start: "10:00"

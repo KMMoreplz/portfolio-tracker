@@ -83,23 +83,26 @@ public final class MessageFormatter {
         if (portfolios.isEmpty()) {
             return "Портфелей пока нет — создайте их в веб-приложении.";
         }
-        BigDecimal totalValue = BigDecimal.ZERO;
-        BigDecimal totalProfit = BigDecimal.ZERO;
-        List<PositionValue> allPositions = new ArrayList<>();
-        for (PortfolioMetrics portfolio : portfolios) {
-            if (portfolio.totalValue() != null) {
-                totalValue = totalValue.add(portfolio.totalValue());
-            }
-            if (portfolio.profit() != null) {
-                totalProfit = totalProfit.add(portfolio.profit());
-            }
-            allPositions.addAll(portfolio.positions());
-        }
         String currency = portfolios.getFirst().baseCurrency();
+        boolean full = portfolios.stream().allMatch(item -> item.totalValue() != null && item.profit() != null
+                && !"UNAVAILABLE".equals(item.valuationStatus()));
+        boolean stale = portfolios.stream().anyMatch(item -> "STALE".equals(item.valuationStatus()));
+        boolean commonCurrency = portfolios.stream().allMatch(item -> currency.equals(item.baseCurrency()));
+        BigDecimal totalValue = full && commonCurrency ? portfolios.stream().map(PortfolioMetrics::totalValue)
+                .reduce(BigDecimal.ZERO, BigDecimal::add) : null;
+        BigDecimal totalProfit = full && commonCurrency ? portfolios.stream().map(PortfolioMetrics::profit)
+                .reduce(BigDecimal.ZERO, BigDecimal::add) : null;
 
         StringBuilder text = new StringBuilder("Сводка портфеля\n")
-                .append("Стоимость: ").append(formatAmount(totalValue)).append(' ').append(currency).append('\n')
-                .append("Результат (P&L): ").append(formatSigned(totalProfit)).append(' ').append(currency);
+                .append("Стоимость: ").append(formatAmount(totalValue))
+                .append(totalValue == null ? "" : " " + currency).append('\n')
+                .append("Результат (P&L): ").append(formatSigned(totalProfit))
+                .append(totalProfit == null ? "" : " " + currency);
+        if (!full) text.append("\nРыночный итог недоступен: неполная оценка.");
+        if (!commonCurrency) text.append("\nИтоги не суммируются: разные базовые валюты.");
+        if (stale) text.append("\nВ оценке есть устаревшие котировки.");
+
+        List<PositionValue> allPositions = new ArrayList<>();
         for (PortfolioMetrics portfolio : portfolios) {
             text.append('\n').append("— «").append(portfolio.portfolioName()).append("»: ")
                     .append(formatAmount(portfolio.totalValue())).append(' ').append(portfolio.baseCurrency())
@@ -107,6 +110,8 @@ public final class MessageFormatter {
             if (portfolio.profitPercent() != null) {
                 text.append(" (").append(formatSigned(portfolio.profitPercent())).append("%)");
             }
+            if (commonCurrency) portfolio.positions().stream().filter(item -> item.valueInBase() != null)
+                    .forEach(allPositions::add);
         }
 
         allPositions.sort(Comparator.comparing(

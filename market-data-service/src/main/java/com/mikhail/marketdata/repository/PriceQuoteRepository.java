@@ -1,6 +1,7 @@
 package com.mikhail.marketdata.repository;
 
 import com.mikhail.common.marketdata.Quote;
+import com.mikhail.common.marketdata.QuoteObservation;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
@@ -8,6 +9,7 @@ import org.springframework.stereotype.Repository;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
@@ -37,16 +39,45 @@ public class PriceQuoteRepository {
     }
 
     public void insert(Quote quote) {
-        jdbcClient.sql("""
-                INSERT INTO %sprice_quotes (ticker, price, currency, quoted_at, source)
-                VALUES (:ticker, :price, :currency, :quotedAt, :source)
+        insertObservation(new QuoteObservation(quote, Instant.now()), true);
+    }
+
+    public boolean insertObservation(QuoteObservation observation, boolean refresh) {
+        Quote quote = observation.quote();
+        return jdbcClient.sql("""
+                INSERT INTO %sprice_quotes (ticker, price, currency, quoted_at, source, captured_at,
+                    market_time_verified, refresh_observation)
+                VALUES (:ticker, :price, :currency, :quotedAt, :source, :capturedAt, TRUE, :refresh)
+                ON CONFLICT (ticker, quoted_at, source, currency, price, refresh_observation)
+                    WHERE market_time_verified DO NOTHING
                 """.formatted(SCHEMA))
                 .param("ticker", quote.ticker())
                 .param("price", quote.price())
                 .param("currency", quote.currency())
-                .param("quotedAt", OffsetDateTime.ofInstant(quote.quotedAt(), ZoneOffset.UTC))
+                .param("quotedAt", OffsetDateTime.ofInstant(quote.quotedAt().truncatedTo(ChronoUnit.MICROS), ZoneOffset.UTC))
                 .param("source", quote.source())
-                .update();
+                .param("capturedAt", OffsetDateTime.ofInstant(observation.capturedAt().truncatedTo(ChronoUnit.MICROS), ZoneOffset.UTC))
+                .param("refresh", refresh)
+                .update() == 1;
+    }
+
+    public Optional<QuoteObservation> findLatestObservation(String ticker, Instant oldest, Instant now,
+                                                            boolean refreshOnly) {
+        return jdbcClient.sql("""
+                SELECT %s, captured_at FROM %sprice_quotes
+                WHERE ticker = :ticker AND market_time_verified AND price > 0
+                    AND quoted_at >= :oldest AND quoted_at <= captured_at AND captured_at <= :now
+                    AND (NOT :refreshOnly OR refresh_observation)
+                ORDER BY quoted_at DESC, captured_at DESC, id DESC
+                LIMIT 1
+                """.formatted(COLUMNS, SCHEMA))
+                .param("ticker", ticker)
+                .param("oldest", OffsetDateTime.ofInstant(oldest, ZoneOffset.UTC))
+                .param("now", OffsetDateTime.ofInstant(now.truncatedTo(ChronoUnit.MICROS), ZoneOffset.UTC))
+                .param("refreshOnly", refreshOnly)
+                .query((rs, row) -> new QuoteObservation(ROW_MAPPER.mapRow(rs, row),
+                        rs.getObject("captured_at", OffsetDateTime.class).toInstant()))
+                .optional();
     }
 
     public Optional<Quote> findLatest(String ticker) {

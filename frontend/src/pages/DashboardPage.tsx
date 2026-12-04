@@ -26,6 +26,12 @@ import { usePortfolios } from '../portfolios/PortfoliosContext'
 
 const HISTORY_DAYS = 30
 
+const amountIn = (amount: number | null, currency: string) =>
+  amount == null ? '—' : `${formatMoney(amount)} ${currency}`
+
+const signClass = (amount: number | null) =>
+  amount == null ? '' : amount >= 0 ? 'positive' : 'negative'
+
 /** Дашборд: показатели портфеля, график стоимости и таблица позиций. */
 export default function DashboardPage() {
   const {
@@ -140,14 +146,22 @@ export default function DashboardPage() {
             <div className="stat-card">
               <div className="stat-label">Стоимость портфеля</div>
               <div className="stat-value">
-                {formatMoney(metrics.totalValue)} {metrics.baseCurrency}
+                {amountIn(metrics.totalValue, metrics.baseCurrency)}
               </div>
+              {metrics.valuationStatus === 'STALE' && (
+                <div className="muted small">По устаревшим котировкам</div>
+              )}
+              {metrics.valuationStatus === 'UNAVAILABLE' && (
+                <div className="muted small">Неполная оценка: нет котировок для части позиций</div>
+              )}
             </div>
             <div className="stat-card">
               <div className="stat-label">Результат (P&amp;L)</div>
-              <div className={`stat-value ${metrics.profit >= 0 ? 'positive' : 'negative'}`}>
-                {formatMoney(metrics.profit)} {metrics.baseCurrency}
-                <span className="stat-sub"> {formatPercent(metrics.profitPercent)}</span>
+              <div className={`stat-value ${signClass(metrics.profit)}`}>
+                {amountIn(metrics.profit, metrics.baseCurrency)}
+                {metrics.profitPercent != null && (
+                  <span className="stat-sub"> {formatPercent(metrics.profitPercent)}</span>
+                )}
               </div>
             </div>
             <div className="stat-card">
@@ -264,18 +278,23 @@ export default function DashboardPage() {
                             {formatMoney(position.averagePrice)} {position.currency}
                           </td>
                           <td className="num">
-                            {formatMoney(position.currentPrice)} {position.currency}
-                            {position.priceSource === 'average-price' && (
-                              <div className="muted small">без котировки</div>
+                            {amountIn(position.currentPrice, position.currency)}
+                            {position.priceStatus === 'UNAVAILABLE' && (
+                              <div className="muted small">Нет котировки</div>
+                            )}
+                            {position.priceStatus === 'STALE' && (
+                              <div className="muted small">Устарела · {formatDateTime(position.priceAsOf)}</div>
                             )}
                           </td>
                           <td className="num">
-                            {formatMoney(position.valueInBase)} {metrics.baseCurrency}
+                            {amountIn(position.valueInBase, metrics.baseCurrency)}
                           </td>
                           <td className="num">{formatPercent(position.weightPercent)}</td>
-                          <td className={`num ${position.profit >= 0 ? 'positive' : 'negative'}`}>
-                            {formatMoney(position.profit)} {metrics.baseCurrency}
-                            <div className="small">{formatPercent(position.profitPercent)}</div>
+                          <td className={`num ${signClass(position.profit)}`}>
+                            {amountIn(position.profit, metrics.baseCurrency)}
+                            {position.profitPercent != null && (
+                              <div className="small">{formatPercent(position.profitPercent)}</div>
+                            )}
                           </td>
                         </tr>
                       ))}

@@ -113,6 +113,7 @@ class MarketDataServiceIntegrationTest {
     @BeforeEach
     void resetState() {
         wireMock.resetAll();
+        jdbcClient.sql("DELETE FROM market_data.price_quotes").update();
         resilienceExecutor.reset("t-invest");
         resilienceExecutor.reset("moex-iss");
         resilienceExecutor.reset("smart-lab");
@@ -213,6 +214,82 @@ class MarketDataServiceIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[0].price").value(250.10))
                 .andExpect(jsonPath("$[0].cached").value(true));
+    }
+
+    @Test
+    void successfulReadSurvivesProviderOutageWithOriginalObservationTime() throws Exception {
+        stubInstrument("SBER");
+        var tradedAt = Instant.now().minusSeconds(10).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        stubLastPrice("SBER", "329", 0L, tradedAt);
+        String capturedAt = tools.jackson.databind.json.JsonMapper.builder().build().readTree(
+                mockMvc.perform(get("/api/quotes/SBER"))
+                        .andExpect(status().isOk())
+                        .andExpect(jsonPath("$.price").value(329))
+                        .andExpect(jsonPath("$.quotedAt").value(tradedAt.toString()))
+                        .andReturn().getResponse().getContentAsString()).path("capturedAt").asText("");
+        stubAllSourcesWithServerError();
+        mockMvc.perform(get("/api/quotes/SBER"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.price").value(329))
+                .andExpect(jsonPath("$.freshness").value("STALE"))
+                .andExpect(jsonPath("$.cached").value(true))
+                .andExpect(jsonPath("$.capturedAt").value(capturedAt))
+                .andExpect(jsonPath("$.quotedAt").value(tradedAt.toString()));
+        assertThat(Instant.parse(capturedAt)).isAfter(tradedAt);
+    }
+
+    @Test
+    void successfulResponseWithOldMarketTimeIsNotFresh() throws Exception {
+        stubInstrument("SBER");
+        stubLastPrice("SBER", "323", 0L, Instant.now().minusSeconds(3600));
+        mockMvc.perform(get("/api/quotes/SBER"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.cached").value(false))
+                .andExpect(jsonPath("$.freshness").value("STALE"));
+    }
+
+    @Test
+    void expiredProviderQuoteDoesNotBecomeAvailable() throws Exception {
+        stubInstrument("SBER");
+        stubLastPrice("SBER", "324", 0L, Instant.now().minusSeconds(8 * 86400));
+        mockMvc.perform(get("/api/quotes/SBER"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.freshness").value("UNAVAILABLE"));
+    }
+
+    @Test
+    void missingProviderTimestampDoesNotUseLocalClockAsMarketTime() throws Exception {
+        stubInstrument("SBER");
+        wireMock.stubFor(WireMock.post(WireMock.urlEqualTo(GET_LAST_PRICES_PATH))
+                .willReturn(WireMock.okJson("""
+                        {"lastPrices":[{"price":{"units":"324","nano":0}}]}
+                        """)));
+        wireMock.stubFor(WireMock.get(WireMock.urlPathMatching("/engines/.*"))
+                .willReturn(WireMock.okJson("{}")));
+        mockMvc.perform(get("/api/quotes/SBER")).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void moexUsesTheTradeTimeAndCurrencyOfItsOwnBoard() throws Exception {
+        stubAllSourcesWithServerError();
+        var marketTime = java.time.ZonedDateTime.now(java.time.ZoneId.of("Europe/Moscow"))
+                .minusSeconds(10).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        wireMock.stubFor(WireMock.get(WireMock.urlPathEqualTo("/engines/stock/markets/shares/securities/SBER/trades.json"))
+                .withQueryParam("reversed", WireMock.equalTo("1"))
+                .willReturn(WireMock.okJson("""
+                        {"trades":{"columns":["SECID","BOARDID","PRICE","TRADETIME","TRADEDATE"],
+                        "data":[["SBER","TQBR",318.50,"%s","%s"]]}}
+                        """.formatted(marketTime.toLocalTime(), marketTime.toLocalDate()))));
+        wireMock.stubFor(WireMock.get(WireMock.urlPathEqualTo("/engines/stock/markets/shares/securities/SBER.json"))
+                .willReturn(WireMock.okJson("""
+                        {"securities":{"columns":["BOARDID","CURRENCYID"],"data":[["OTHER","USD"],["TQBR","SUR"]]}}
+                        """)));
+        mockMvc.perform(get("/api/quotes/SBER"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.price").value(318.50))
+                .andExpect(jsonPath("$.currency").value("RUB"))
+                .andExpect(jsonPath("$.source").value("moex-iss"))
+                .andExpect(jsonPath("$.quotedAt").value(marketTime.toInstant().toString()));
     }
 
     @Test

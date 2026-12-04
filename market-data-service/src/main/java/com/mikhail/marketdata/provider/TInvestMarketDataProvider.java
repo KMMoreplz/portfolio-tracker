@@ -19,6 +19,7 @@ import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -88,9 +89,15 @@ public class TInvestMarketDataProvider implements MarketDataProvider {
         if (price == null) {
             return Optional.empty();
         }
-        Instant quotedAt = lastPrice.hasNonNull("time")
-                ? Instant.parse(lastPrice.get("time").asText())
-                : Instant.now();
+        if (!lastPrice.hasNonNull("time")) {
+            return Optional.empty();
+        }
+        Instant quotedAt;
+        try {
+            quotedAt = Instant.parse(lastPrice.get("time").asText());
+        } catch (DateTimeParseException invalidTime) {
+            return Optional.empty();
+        }
         return Optional.of(new Quote(
                 ticker,
                 price,

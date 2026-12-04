@@ -20,30 +20,35 @@ export interface Portfolio {
   createdAt: string
 }
 
+export type QuoteFreshness = 'FRESH' | 'STALE' | 'UNAVAILABLE'
+
 export interface PositionMetrics {
   ticker: string
   instrumentName: string | null
   quantity: number
   averagePrice: number
-  currentPrice: number
-  priceSource: string
+  currentPrice: number | null
+  priceSource: string | null
+  priceStatus: QuoteFreshness
   priceAsOf: string | null
+  priceCapturedAt: string | null
   currency: string
-  value: number
+  value: number | null
   cost: number
-  profit: number
+  profit: number | null
   profitPercent: number | null
-  weightPercent: number
-  valueInBase: number
+  weightPercent: number | null
+  valueInBase: number | null
 }
 
 export interface Metrics {
   portfolioId: number
   portfolioName: string
   baseCurrency: string
-  totalValue: number
+  valuationStatus: QuoteFreshness
+  totalValue: number | null
   totalCost: number
-  profit: number
+  profit: number | null
   profitPercent: number | null
   dividendsReceived: number
   positions: PositionMetrics[]
@@ -130,6 +135,8 @@ export interface Quote {
   quotedAt: string
   source: string
   cached: boolean
+  capturedAt: string
+  freshness: QuoteFreshness
 }
 
 export interface QuoteCandle {

@@ -114,19 +114,19 @@ class MetricsApiIntegrationTest {
     }
 
     @Test
-    void unknownTicker_valuedAtAveragePriceAndFlagged() throws Exception {
+    void unknownTicker_keepsCostButHasNoMarketValue() throws Exception {
         long portfolioId = createPortfolio("Без котировки", "RUB");
         buy(portfolioId, "ZZZZ", "5", "100", null, null);
 
         mockMvc.perform(get("/api/portfolios/" + portfolioId + "/metrics"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.totalValue").value(500.00))
+                .andExpect(jsonPath("$.totalValue").doesNotExist())
                 .andExpect(jsonPath("$.totalCost").value(500.00))
-                .andExpect(jsonPath("$.profit").value(0.00))
-                .andExpect(jsonPath("$.profitPercent").value(0.00))
-                .andExpect(jsonPath("$.positions[0].priceSource").value("average-price"))
+                .andExpect(jsonPath("$.profit").doesNotExist())
+                .andExpect(jsonPath("$.profitPercent").doesNotExist())
+                .andExpect(jsonPath("$.positions[0].priceStatus").value("UNAVAILABLE"))
                 .andExpect(jsonPath("$.positions[0].priceAsOf").doesNotExist())
-                .andExpect(jsonPath("$.positions[0].currentPrice").value(100));
+                .andExpect(jsonPath("$.positions[0].currentPrice").doesNotExist());
     }
 
     @Test

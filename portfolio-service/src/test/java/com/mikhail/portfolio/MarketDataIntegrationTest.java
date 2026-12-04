@@ -238,19 +238,20 @@ class MarketDataIntegrationTest {
                 ON CONFLICT DO NOTHING
                 """).update();
         var metrics = "/api/portfolios/" + portfolioId + "/metrics";
-        currentQuote = quote("SBER", "321.25", "RUB", "2026-01-02T10:00:00Z", false);
+        currentQuote = quote("SBER", "321.25", "RUB", latestFixtureTime(120), false);
         mockMvc.perform(get(metrics)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.positions[0].quantity").value(10))
                 .andExpect(jsonPath("$.totalValue").value(3212.50))
                 .andExpect(jsonPath("$.totalCost").value(3000.00))
                 .andExpect(jsonPath("$.positions[0].priceSource").value("fixture-market"));
 
-        currentQuote = quote("SBER", "344.10", "RUB", "2026-01-02T10:05:00Z", false);
+        String updatedAt = latestFixtureTime(60);
+        currentQuote = quote("SBER", "344.10", "RUB", updatedAt, false);
         mockMvc.perform(get(metrics)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.positions[0].quantity").value(10))
                 .andExpect(jsonPath("$.totalValue").value(3441.00))
                 .andExpect(jsonPath("$.totalCost").value(3000.00))
-                .andExpect(jsonPath("$.positions[0].priceAsOf").value("2026-01-02T10:05:00Z"));
+                .andExpect(jsonPath("$.positions[0].priceAsOf").value(updatedAt));
 
         assertEquals(2, QUOTE_REQUESTS.get());
         assertEquals(List.of("321.25000000", "344.10000000"), jdbc.sql("""
@@ -260,15 +261,49 @@ class MarketDataIntegrationTest {
     }
 
     @Test
+    void staleMarketObservationStillValuesPositionWithAnExplicitWarning() throws Exception {
+        long portfolioId = createPortfolio("Устаревшая котировка");
+        buy(portfolioId, "SBER", "10", "300");
+        String quotedAt = java.time.Instant.now().minusSeconds(3600).toString();
+        String capturedAt = latestFixtureTime(60);
+        currentQuote = quote("SBER", "345.00", "RUB", quotedAt, capturedAt, true, "STALE");
+        mockMvc.perform(get("/api/portfolios/" + portfolioId + "/metrics"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalValue").value(3450.00))
+                .andExpect(jsonPath("$.valuationStatus").value("STALE"))
+                .andExpect(jsonPath("$.positions[0].priceStatus").value("STALE"))
+                .andExpect(jsonPath("$.positions[0].priceCapturedAt").value(capturedAt));
+    }
+
+    @Test
+    void oneMissingQuoteMakesTheTotalUnavailableWithoutHidingKnownPositions() throws Exception {
+        long portfolioId = createPortfolio("Неполная оценка");
+        buy(portfolioId, "SBER", "10", "300");
+        buy(portfolioId, "MISS", "2", "50");
+        String quotedAt = java.time.Instant.now().minusSeconds(60).toString();
+        currentQuote = quote("SBER", "345.00", "RUB", quotedAt, quotedAt, false, "FRESH");
+        mockMvc.perform(get("/api/portfolios/" + portfolioId + "/metrics"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalValue").doesNotExist())
+                .andExpect(jsonPath("$.profit").doesNotExist())
+                .andExpect(jsonPath("$.totalCost").value(3100.00))
+                .andExpect(jsonPath("$.valuationStatus").value("UNAVAILABLE"))
+                .andExpect(jsonPath("$.positions[0].ticker").value("SBER"))
+                .andExpect(jsonPath("$.positions[0].valueInBase").value(3450.00))
+                .andExpect(jsonPath("$.positions[0].weightPercent").doesNotExist())
+                .andExpect(jsonPath("$.positions[1].currentPrice").doesNotExist());
+    }
+
+    @Test
     void configuredMarketFailureNeverSwitchesToLocalAuditOrStub() throws Exception {
         long portfolioId = createPortfolio("Источник недоступен");
         buy(portfolioId, "SBER", "10", "300");
         var metrics = "/api/portfolios/" + portfolioId + "/metrics";
-        currentQuote = quote("SBER", "351.20", "RUB", "2026-01-03T10:00:00Z", false);
+        currentQuote = quote("SBER", "351.20", "RUB", latestFixtureTime(120), false);
         mockMvc.perform(get(metrics)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.totalValue").value(3512.00));
         down = true;
-        expectAveragePrice(metrics);
+        expectUnavailable(metrics);
     }
 
     @Test
@@ -276,7 +311,7 @@ class MarketDataIntegrationTest {
         long portfolioId = createPortfolio("Непригодная котировка");
         buy(portfolioId, "SBER", "10", "300");
         var metrics = "/api/portfolios/" + portfolioId + "/metrics";
-        String timestamp = "2026-01-04T10:00:00Z";
+        String timestamp = latestFixtureTime(120);
         long before = auditRowsAt(timestamp);
         for (String invalid : List.of(
                 quote("GAZP", "321.00", "RUB", timestamp, false),
@@ -287,7 +322,7 @@ class MarketDataIntegrationTest {
                 quote("SBER", "0.000000001", "RUB", timestamp, false),
                 "{\"ticker\":\"SBER\",\"price\":321,\"currency\":\"RUB\",\"source\":\"fixture-market\"}")) {
             currentQuote = invalid;
-            expectAveragePrice(metrics);
+            expectUnavailable(metrics);
         }
         assertEquals(before, auditRowsAt(timestamp));
     }
@@ -297,17 +332,27 @@ class MarketDataIntegrationTest {
                 .param("at", timestamp).query(Long.class).single();
     }
 
-    private void expectAveragePrice(String metrics) throws Exception {
+    private void expectUnavailable(String metrics) throws Exception {
         mockMvc.perform(get(metrics)).andExpect(status().isOk())
-                .andExpect(jsonPath("$.totalValue").value(3000.00))
-                .andExpect(jsonPath("$.positions[0].priceSource").value("average-price"))
+                .andExpect(jsonPath("$.totalValue").doesNotExist())
+                .andExpect(jsonPath("$.positions[0].priceStatus").value("UNAVAILABLE"))
                 .andExpect(jsonPath("$.positions[0].priceAsOf").doesNotExist());
     }
 
     private static String quote(String ticker, String price, String currency, String quotedAt, boolean cached) {
+        return quote(ticker, price, currency, quotedAt, quotedAt, cached, "FRESH");
+    }
+
+    private static String quote(String ticker, String price, String currency, String quotedAt,
+                                String capturedAt, boolean cached, String freshness) {
         return """
-                {"ticker":"%s","price":%s,"currency":"%s","quotedAt":"%s","source":"fixture-market","cached":%s}
-                """.formatted(ticker, price, currency, quotedAt, cached);
+                {"ticker":"%s","price":%s,"currency":"%s","quotedAt":"%s","capturedAt":"%s",
+                 "source":"fixture-market","cached":%s,"freshness":"%s"}
+                """.formatted(ticker, price, currency, quotedAt, capturedAt, cached, freshness);
+    }
+
+    private static String latestFixtureTime(long ageSeconds) {
+        return java.time.Instant.now().minusSeconds(ageSeconds).truncatedTo(java.time.temporal.ChronoUnit.SECONDS).toString();
     }
 
     // --- стаб market-data-service ---

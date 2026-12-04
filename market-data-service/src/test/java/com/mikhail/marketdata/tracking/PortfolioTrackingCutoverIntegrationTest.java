@@ -1,6 +1,8 @@
 package com.mikhail.marketdata.tracking;
 
 import com.mikhail.common.marketdata.Quote;
+import com.mikhail.common.marketdata.QuoteFreshness;
+import com.mikhail.common.marketdata.QuoteObservation;
 import com.mikhail.marketdata.config.MarketDataProperties;
 import com.mikhail.marketdata.repository.PortfolioPositionTickerRepository;
 import com.mikhail.marketdata.repository.TrackedTickerRepository;
@@ -105,8 +107,9 @@ class PortfolioTrackingCutoverIntegrationTest {
     @Test
     void bothConsumersSwitchAndKeepLastProvedMembershipWithoutCrossSchemaSql() throws Exception {
         when(quoteService.getQuotes(anyList())).thenAnswer(call -> call.<List<String>>getArgument(0).stream()
-                .map(PortfolioTrackingCutoverIntegrationTest::quote).map(QuoteDto::live).toList());
-        when(quoteService.fetchLiveQuote(anyString())).thenAnswer(call -> Optional.of(quote(call.getArgument(0))));
+                .map(PortfolioTrackingCutoverIntegrationTest::quote)
+                .map(q -> QuoteDto.of(observation(q), false, QuoteFreshness.FRESH)).toList());
+        when(quoteService.fetchLiveQuote(anyString())).thenAnswer(call -> Optional.of(observation(quote(call.getArgument(0)))));
         jdbc.sql("INSERT INTO market_data.tracked_tickers (ticker) VALUES ('MANUAL')").update();
         jdbc.sql("INSERT INTO public.position (ticker) VALUES ('LEGACYONLY')").update();
         jdbc.sql("REVOKE SELECT (ticker) ON public.position FROM market_runtime").update();
@@ -195,6 +198,10 @@ class PortfolioTrackingCutoverIntegrationTest {
     }
 
     @FunctionalInterface interface ThrowingBlock { void run() throws Exception; }
+
+    private static QuoteObservation observation(Quote quote) {
+        return new QuoteObservation(quote, Instant.now());
+    }
 
     private static Quote quote(String ticker) {
         return new Quote(ticker, BigDecimal.TEN, "RUB", Instant.now(), "fixture-quote");

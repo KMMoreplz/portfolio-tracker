@@ -3,9 +3,11 @@ package com.mikhail.portfolio.service;
 import com.mikhail.common.domain.Currency;
 import com.mikhail.common.domain.Money;
 import com.mikhail.common.marketdata.MarketDataProvider;
-import com.mikhail.common.marketdata.Quote;
+import com.mikhail.common.marketdata.QuoteFreshness;
+import com.mikhail.common.marketdata.QuoteObservation;
 import com.mikhail.portfolio.error.NoExchangeRateException;
 import com.mikhail.portfolio.marketdata.MarketDataClient;
+import com.mikhail.portfolio.marketdata.MarketDataClient.CurrentQuote;
 import com.mikhail.portfolio.marketdata.MarketDataUnavailableException;
 import com.mikhail.portfolio.model.DividendTotal;
 import com.mikhail.portfolio.model.Portfolio;
@@ -21,6 +23,7 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.Comparator;
@@ -31,15 +34,13 @@ import java.util.Optional;
  * Расчёт метрик портфеля.
  *
  * Источник цены позиции — market-data-service. price_quotes сохраняет аудит, но не задаёт текущую цену.
- * Если допустимой котировки нет, позиция считается
- * по средней цене покупки, и поле priceSource сообщает об этом клиенту.
+ * Без допустимой котировки себестоимость остаётся доступной отдельно от рыночной оценки.
  * Валюты пересчитываются в базовую валюту портфеля, по неизвестной валюте
  * возвращается понятная ошибка, а не молчаливая подмена.
  */
 @Service
 public class MetricsService {
 
-    private static final String AVERAGE_PRICE_SOURCE = "average-price";
     private static final int MONEY_SCALE = 2;
     private static final int PRICE_SCALE = 8;
 
@@ -75,14 +76,18 @@ public class MetricsService {
 
         List<Evaluated> evaluated = positionRepository.findByPortfolioId(portfolioId).stream()
                 .map(position -> evaluate(position, base))
-                .sorted(Comparator.comparing(Evaluated::valueInBase).reversed()
+                .sorted(Comparator.comparing(Evaluated::valueInBase, Comparator.nullsLast(Comparator.reverseOrder()))
                         .thenComparing(Evaluated::ticker))
                 .toList();
 
-        BigDecimal totalValue = sum(evaluated, Evaluated::valueInBase);
+        QuoteFreshness valuationStatus = evaluated.stream().anyMatch(item -> item.priceStatus() == QuoteFreshness.UNAVAILABLE)
+                ? QuoteFreshness.UNAVAILABLE
+                : evaluated.stream().anyMatch(item -> item.priceStatus() == QuoteFreshness.STALE)
+                        ? QuoteFreshness.STALE : QuoteFreshness.FRESH;
+        BigDecimal totalValue = valuationStatus == QuoteFreshness.UNAVAILABLE ? null : sum(evaluated, Evaluated::valueInBase);
         BigDecimal totalCost = sum(evaluated, Evaluated::costInBase);
-        BigDecimal profit = totalValue.subtract(totalCost);
-        BigDecimal profitPercent = percent(profit, totalCost);
+        BigDecimal profit = totalValue == null ? null : totalValue.subtract(totalCost);
+        BigDecimal profitPercent = profit == null ? null : percent(profit, totalCost);
         BigDecimal dividends = dividendsInBase(portfolioId, base);
 
         List<PositionMetricsDto> positions = evaluated.stream()
@@ -93,9 +98,10 @@ public class MetricsService {
                 portfolioId,
                 portfolio.getName(),
                 base,
-                totalValue.setScale(MONEY_SCALE, RoundingMode.HALF_UP),
+                valuationStatus,
+                rounded(totalValue),
                 totalCost.setScale(MONEY_SCALE, RoundingMode.HALF_UP),
-                profit.setScale(MONEY_SCALE, RoundingMode.HALF_UP),
+                rounded(profit),
                 profitPercent,
                 dividends.setScale(MONEY_SCALE, RoundingMode.HALF_UP),
                 positions,
@@ -104,40 +110,44 @@ public class MetricsService {
 
     private Evaluated evaluate(Position position, Currency base) {
         Currency positionCurrency = requireCurrency(position.getCurrency());
-        Optional<Quote> quote = currentQuote(position.getTicker());
+        CurrentQuote current = currentQuote(position.getTicker())
+                .filter(item -> positionCurrency.getCode().equals(item.observation().quote().currency()))
+                .orElse(null);
 
-        BigDecimal currentPrice;
-        String priceSource;
+        BigDecimal currentPrice = null;
+        String priceSource = null;
         OffsetDateTime priceAsOf = null;
-        if (quote.isPresent() && positionCurrency.getCode().equals(quote.get().currency())) {
-            Quote found = quote.get();
+        OffsetDateTime priceCapturedAt = null;
+        QuoteFreshness priceStatus = QuoteFreshness.UNAVAILABLE;
+        if (current != null) {
+            var found = current.observation().quote();
             currentPrice = found.price();
             priceSource = found.source();
             priceAsOf = OffsetDateTime.ofInstant(found.quotedAt(), ZoneOffset.UTC);
+            priceCapturedAt = OffsetDateTime.ofInstant(current.observation().capturedAt(), ZoneOffset.UTC);
+            priceStatus = current.freshness();
             if (marketDataClient.isConfigured()) {
                 priceQuoteRepository.insertIfAbsent(found);
             }
-        } else {
-            currentPrice = position.getAveragePrice();
-            priceSource = AVERAGE_PRICE_SOURCE;
         }
 
-        BigDecimal value = position.getQuantity().multiply(currentPrice)
+        BigDecimal value = currentPrice == null ? null : position.getQuantity().multiply(currentPrice)
                 .setScale(PRICE_SCALE, RoundingMode.HALF_UP);
         BigDecimal cost = position.getQuantity().multiply(position.getAveragePrice())
                 .setScale(PRICE_SCALE, RoundingMode.HALF_UP);
-        BigDecimal valueInBase = exchangeRateProvider
+        BigDecimal valueInBase = value == null ? null : exchangeRateProvider
                 .convert(Money.of(value, positionCurrency), base).amount();
         BigDecimal costInBase = exchangeRateProvider
                 .convert(Money.of(cost, positionCurrency), base).amount();
 
-        return new Evaluated(position, positionCurrency, currentPrice, priceSource, priceAsOf,
+        return new Evaluated(position, positionCurrency, currentPrice, priceSource, priceStatus, priceAsOf, priceCapturedAt,
                 value, cost, valueInBase, costInBase);
     }
 
-    private Optional<Quote> currentQuote(String ticker) {
+    private Optional<CurrentQuote> currentQuote(String ticker) {
         if (!marketDataClient.isConfigured()) {
-            return testMarketDataProvider.flatMap(provider -> provider.findQuote(ticker));
+            return testMarketDataProvider.flatMap(provider -> provider.findQuote(ticker))
+                    .map(quote -> new CurrentQuote(new QuoteObservation(quote, Instant.now()), QuoteFreshness.FRESH));
         }
         try {
             return marketDataClient.currentQuote(ticker);
@@ -165,7 +175,11 @@ public class MetricsService {
         return currency;
     }
 
-    private BigDecimal percent(BigDecimal part, BigDecimal whole) {
+    private static BigDecimal rounded(BigDecimal amount) {
+        return amount == null ? null : amount.setScale(MONEY_SCALE, RoundingMode.HALF_UP);
+    }
+
+    private static BigDecimal percent(BigDecimal part, BigDecimal whole) {
         if (whole.signum() == 0) {
             return null;
         }
@@ -182,7 +196,9 @@ public class MetricsService {
                              Currency currency,
                              BigDecimal currentPrice,
                              String priceSource,
+                             QuoteFreshness priceStatus,
                              OffsetDateTime priceAsOf,
+                             OffsetDateTime priceCapturedAt,
                              BigDecimal value,
                              BigDecimal cost,
                              BigDecimal valueInBase,
@@ -193,14 +209,10 @@ public class MetricsService {
         }
 
         PositionMetricsDto toDto(BigDecimal totalValue) {
-            BigDecimal profit = valueInBase.subtract(costInBase);
-            BigDecimal profitPercent = costInBase.signum() == 0
-                    ? null
-                    : percentOf(profit, costInBase);
-            BigDecimal weightPercent = totalValue.signum() == 0
-                    ? BigDecimal.ZERO
-                    : valueInBase.multiply(BigDecimal.valueOf(100))
-                            .divide(totalValue, MONEY_SCALE, RoundingMode.HALF_UP);
+            BigDecimal profit = valueInBase == null ? null : valueInBase.subtract(costInBase);
+            BigDecimal profitPercent = profit == null ? null : percent(profit, costInBase);
+            BigDecimal weightPercent = totalValue == null || valueInBase == null
+                    ? null : totalValue.signum() == 0 ? BigDecimal.ZERO : percent(valueInBase, totalValue);
             return new PositionMetricsDto(
                     position.getTicker(),
                     position.getInstrumentName(),
@@ -208,19 +220,17 @@ public class MetricsService {
                     position.getAveragePrice(),
                     currentPrice,
                     priceSource,
+                    priceStatus,
                     priceAsOf,
+                    priceCapturedAt,
                     currency,
-                    value.setScale(MONEY_SCALE, RoundingMode.HALF_UP),
+                    rounded(value),
                     cost.setScale(MONEY_SCALE, RoundingMode.HALF_UP),
-                    profit.setScale(MONEY_SCALE, RoundingMode.HALF_UP),
+                    rounded(profit),
                     profitPercent,
                     weightPercent,
-                    valueInBase.setScale(MONEY_SCALE, RoundingMode.HALF_UP));
+                    rounded(valueInBase));
         }
 
-        private BigDecimal percentOf(BigDecimal part, BigDecimal whole) {
-            return part.multiply(BigDecimal.valueOf(100))
-                    .divide(whole, MONEY_SCALE, RoundingMode.HALF_UP);
-        }
     }
 }

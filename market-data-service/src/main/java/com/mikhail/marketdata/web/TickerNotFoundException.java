@@ -4,6 +4,6 @@ package com.mikhail.marketdata.web;
 public class TickerNotFoundException extends RuntimeException {
 
     public TickerNotFoundException(String ticker) {
-        super("Тикер " + ticker + " не найден");
+        super("Тикер " + ticker + ": допустимая котировка недоступна");
     }
 }
