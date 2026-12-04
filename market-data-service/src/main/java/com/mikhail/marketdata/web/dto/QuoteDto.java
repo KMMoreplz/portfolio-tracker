@@ -1,5 +1,7 @@
 package com.mikhail.marketdata.web.dto;
 
+import com.mikhail.common.marketdata.BondPrice;
+import com.mikhail.common.marketdata.InstrumentIdentity;
 import com.mikhail.common.marketdata.QuoteFreshness;
 import com.mikhail.common.marketdata.QuoteObservation;
 
@@ -15,11 +17,13 @@ public record QuoteDto(
         String source,
         boolean cached,
         Instant capturedAt,
-        QuoteFreshness freshness
+        QuoteFreshness freshness,
+        InstrumentIdentity instrument,
+        BondPrice bondPrice
 ) {
     public static QuoteDto of(QuoteObservation observation, boolean cached, QuoteFreshness freshness) {
         var quote = observation.quote();
         return new QuoteDto(quote.ticker(), quote.price(), quote.currency(), quote.quotedAt(), quote.source(),
-                cached, observation.capturedAt(), freshness);
+                cached, observation.capturedAt(), freshness, quote.instrument(), quote.bondPrice());
     }
 }

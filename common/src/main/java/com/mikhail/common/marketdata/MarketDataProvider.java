@@ -18,6 +18,11 @@ public interface MarketDataProvider {
     /** Последняя цена по тикеру; {@link Optional#empty()}, если тикер не найден у источника. */
     Optional<Quote> findQuote(String ticker);
 
+    default Optional<Quote> findQuote(String ticker, String expectedIsin) {
+        return findQuote(ticker).filter(quote -> expectedIsin == null
+                || quote.instrument() != null && expectedIsin.equals(quote.instrument().isin()));
+    }
+
     /** Справка по инструменту (наименование, ISIN, валюта, лот); пусто, если не найден. */
     Optional<InstrumentInfo> findInstrument(String ticker);
 

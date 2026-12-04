@@ -116,6 +116,7 @@ class MarketDataIntegrationTest {
     void restoreStab() {
         down = false;
         jdbc.sql("DELETE FROM price_quotes WHERE source = 'fixture-market'").update();
+        jdbc.sql("UPDATE securities SET isin = NULL WHERE ticker = 'SBER'").update();
     }
 
     // --- дивидендный календарь ---
@@ -295,6 +296,47 @@ class MarketDataIntegrationTest {
     }
 
     @Test
+    void knownIsinRejectsSameTickerAndCurrencyOfDifferentIssue() throws Exception {
+        long portfolioId = createPortfolio("Совпали тикер и валюта");
+        buy(portfolioId, "SBER", "10", "300");
+        jdbc.sql("UPDATE securities SET isin = 'RU0009029540' WHERE ticker = 'SBER'").update();
+        var marketTime = latestFixtureTime(10);
+        currentQuote = withIdentity(rawQuote("SBER", "345.00", "RUB", marketTime, marketTime, false, "FRESH"),
+                "US0000000001", "share", null);
+        var path = "/api/portfolios/" + portfolioId + "/metrics";
+        expectUnavailable(path);
+        currentQuote = withIdentity(rawQuote("SBER", "345.00", "RUB", marketTime, marketTime, false, "FRESH"),
+                "RU0009029540", "share", null);
+        mockMvc.perform(get(path)).andExpect(status().isOk()).andExpect(jsonPath("$.totalValue").value(3450.00));
+    }
+
+    @Test
+    void verifiedBondUsesDirtyMoneyButNotAClaimedOrAmbiguousPercentAsMoney() throws Exception {
+        long portfolioId = createPortfolio("Денежная оценка облигации");
+        buy(portfolioId, "SBER", "10", "300");
+        jdbc.sql("UPDATE securities SET isin = 'RU0009029540' WHERE ticker = 'SBER'").update();
+        var marketTime = latestFixtureTime(5);
+        var marketDate = java.time.Instant.parse(marketTime).atZone(java.time.ZoneId.of("Europe/Moscow")).toLocalDate();
+        var basis = """
+                {"cleanPercent":95.5,"nominal":1000,"accruedInterest":17.25,"marketDate":"%s"}
+                """.formatted(marketDate);
+        var path = "/api/portfolios/" + portfolioId + "/metrics";
+        currentQuote = withIdentity(rawQuote("SBER", "95.5", "RUB", marketTime, marketTime, false, "FRESH"), "RU0009029540", "bond", basis);
+        expectUnavailable(path);
+        currentQuote = withIdentity(rawQuote("SBER", "972.25", "RUB", marketTime, marketTime, false, "FRESH"), "RU0009029540", "bond", basis);
+        mockMvc.perform(get(path)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalValue").value(9722.50));
+    }
+
+    private static String withIdentity(String quote, String isin, String kind, String bond) {
+        String body = quote.strip();
+        return body.substring(0, body.length() - 1) + """
+                ,"instrument":{"externalId":"uid-SBER","instrumentUid":"uid-SBER","isin":"%s",
+                "tradingClass":"TQBR","kind":"%s"},"bondPrice":%s}
+                """.formatted(isin, kind, bond == null ? "null" : bond);
+    }
+
+    @Test
     void configuredMarketFailureNeverSwitchesToLocalAuditOrStub() throws Exception {
         long portfolioId = createPortfolio("Источник недоступен");
         buy(portfolioId, "SBER", "10", "300");
@@ -340,11 +382,18 @@ class MarketDataIntegrationTest {
     }
 
     private static String quote(String ticker, String price, String currency, String quotedAt, boolean cached) {
-        return quote(ticker, price, currency, quotedAt, quotedAt, cached, "FRESH");
+        return withIdentity(rawQuote(ticker, price, currency, quotedAt, quotedAt, cached, "FRESH"),
+                "RU0009029540", "share", null);
     }
 
     private static String quote(String ticker, String price, String currency, String quotedAt,
                                 String capturedAt, boolean cached, String freshness) {
+        return withIdentity(rawQuote(ticker, price, currency, quotedAt, capturedAt, cached, freshness),
+                "RU0009029540", "share", null);
+    }
+
+    private static String rawQuote(String ticker, String price, String currency, String quotedAt,
+                                   String capturedAt, boolean cached, String freshness) {
         return """
                 {"ticker":"%s","price":%s,"currency":"%s","quotedAt":"%s","capturedAt":"%s",
                  "source":"fixture-market","cached":%s,"freshness":"%s"}

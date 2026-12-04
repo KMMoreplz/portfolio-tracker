@@ -2,6 +2,9 @@ package com.mikhail.portfolio.service;
 
 import com.mikhail.common.domain.Currency;
 import com.mikhail.common.domain.Money;
+import com.mikhail.common.domain.Security;
+import com.mikhail.common.marketdata.BondPrice;
+import com.mikhail.common.marketdata.InstrumentIdentity;
 import com.mikhail.common.marketdata.MarketDataProvider;
 import com.mikhail.common.marketdata.QuoteFreshness;
 import com.mikhail.common.marketdata.QuoteObservation;
@@ -15,6 +18,7 @@ import com.mikhail.portfolio.model.Position;
 import com.mikhail.portfolio.repository.DividendEventRepository;
 import com.mikhail.portfolio.repository.PositionRepository;
 import com.mikhail.portfolio.repository.PriceQuoteRepository;
+import com.mikhail.portfolio.repository.SecurityRepository;
 import com.mikhail.portfolio.web.MetricsDto;
 import com.mikhail.portfolio.web.PositionMetricsDto;
 import com.mikhail.portfolio.service.PortfolioService.OwnerIdentity;
@@ -46,6 +50,7 @@ public class MetricsService {
 
     private final PortfolioService portfolioService;
     private final PositionRepository positionRepository;
+    private final SecurityRepository securityRepository;
     private final PriceQuoteRepository priceQuoteRepository;
     private final DividendEventRepository dividendEventRepository;
     private final MarketDataClient marketDataClient;
@@ -54,6 +59,7 @@ public class MetricsService {
 
     public MetricsService(PortfolioService portfolioService,
                           PositionRepository positionRepository,
+                          SecurityRepository securityRepository,
                           PriceQuoteRepository priceQuoteRepository,
                           DividendEventRepository dividendEventRepository,
                           MarketDataClient marketDataClient,
@@ -61,6 +67,7 @@ public class MetricsService {
                           InMemoryExchangeRateProvider exchangeRateProvider) {
         this.portfolioService = portfolioService;
         this.positionRepository = positionRepository;
+        this.securityRepository = securityRepository;
         this.priceQuoteRepository = priceQuoteRepository;
         this.dividendEventRepository = dividendEventRepository;
         this.marketDataClient = marketDataClient;
@@ -119,6 +126,8 @@ public class MetricsService {
         OffsetDateTime priceAsOf = null;
         OffsetDateTime priceCapturedAt = null;
         QuoteFreshness priceStatus = QuoteFreshness.UNAVAILABLE;
+        InstrumentIdentity marketInstrument = null;
+        BondPrice bondPrice = null;
         if (current != null) {
             var found = current.observation().quote();
             currentPrice = found.price();
@@ -126,7 +135,10 @@ public class MetricsService {
             priceAsOf = OffsetDateTime.ofInstant(found.quotedAt(), ZoneOffset.UTC);
             priceCapturedAt = OffsetDateTime.ofInstant(current.observation().capturedAt(), ZoneOffset.UTC);
             priceStatus = current.freshness();
-            if (marketDataClient.isConfigured()) {
+            marketInstrument = found.instrument();
+            bondPrice = found.bondPrice();
+            // Legacy-аудит используется ещё и историческим графиком, который не знает базы облигационной цены.
+            if (marketDataClient.isConfigured() && bondPrice == null) {
                 priceQuoteRepository.insertIfAbsent(found);
             }
         }
@@ -141,7 +153,7 @@ public class MetricsService {
                 .convert(Money.of(cost, positionCurrency), base).amount();
 
         return new Evaluated(position, positionCurrency, currentPrice, priceSource, priceStatus, priceAsOf, priceCapturedAt,
-                value, cost, valueInBase, costInBase);
+                marketInstrument, bondPrice, value, cost, valueInBase, costInBase);
     }
 
     private Optional<CurrentQuote> currentQuote(String ticker) {
@@ -150,7 +162,8 @@ public class MetricsService {
                     .map(quote -> new CurrentQuote(new QuoteObservation(quote, Instant.now()), QuoteFreshness.FRESH));
         }
         try {
-            return marketDataClient.currentQuote(ticker);
+            String expectedIsin = securityRepository.findByTicker(ticker).map(Security::isin).orElse(null);
+            return marketDataClient.currentQuote(ticker, expectedIsin);
         } catch (MarketDataUnavailableException unavailable) {
             return Optional.empty();
         }
@@ -199,6 +212,8 @@ public class MetricsService {
                              QuoteFreshness priceStatus,
                              OffsetDateTime priceAsOf,
                              OffsetDateTime priceCapturedAt,
+                             InstrumentIdentity marketInstrument,
+                             BondPrice bondPrice,
                              BigDecimal value,
                              BigDecimal cost,
                              BigDecimal valueInBase,
@@ -223,6 +238,8 @@ public class MetricsService {
                     priceStatus,
                     priceAsOf,
                     priceCapturedAt,
+                    marketInstrument,
+                    bondPrice,
                     currency,
                     rounded(value),
                     cost.setScale(MONEY_SCALE, RoundingMode.HALF_UP),

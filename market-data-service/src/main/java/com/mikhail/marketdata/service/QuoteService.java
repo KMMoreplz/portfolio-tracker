@@ -1,5 +1,6 @@
 package com.mikhail.marketdata.service;
 
+import com.mikhail.common.marketdata.AmbiguousInstrumentException;
 import com.mikhail.common.marketdata.MarketDataProvider;
 import com.mikhail.common.marketdata.Quote;
 import com.mikhail.common.marketdata.QuoteCandle;
@@ -49,6 +50,10 @@ public class QuoteService {
 
     /** Наблюдение внешнего источника (без fallback); время получения фиксируется после ответа. */
     public Optional<QuoteObservation> fetchLiveQuote(String ticker) {
+        return fetchLiveQuote(ticker, null);
+    }
+
+    private Optional<QuoteObservation> fetchLiveQuote(String ticker, String expectedIsin) {
         QuoteObservation latest = null;
         for (MarketDataProvider provider : providers) {
             if (!provider.isEnabled()) {
@@ -56,10 +61,11 @@ public class QuoteService {
             }
             try {
                 Optional<Quote> quote = resilience.execute(
-                        provider.sourceName(), () -> provider.findQuote(ticker));
+                        provider.sourceName(), () -> provider.findQuote(ticker, expectedIsin));
                 Instant capturedAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
                 if (quote.isPresent() && isAdmissible(provider, ticker, quote.get(), capturedAt)) {
                     Quote candidate = quote.get();
+                    if (latest != null && !compatible(candidate, latest.quote())) continue;
                     if (latest == null || candidate.quotedAt().isAfter(latest.quote().quotedAt())) {
                         latest = new QuoteObservation(candidate, capturedAt);
                     }
@@ -78,6 +84,11 @@ public class QuoteService {
 
     private boolean isAdmissible(MarketDataProvider provider, String ticker, Quote quote, Instant capturedAt) {
         return ticker.equals(quote.ticker()) && provider.sourceName().equals(quote.source())
+                && quote.instrument() != null && quote.instrument().isValid()
+                && (quote.instrument().isBond()
+                        ? quote.bondPrice() != null && quote.bondPrice().isValid() && quote.price() != null
+                                && quote.bondPrice().dirtyPrice().compareTo(quote.price()) == 0
+                        : quote.bondPrice() == null)
                 && quote.price() != null && quote.price().signum() > 0 && quote.price().compareTo(MAX_PRICE) <= 0
                 && quote.price().stripTrailingZeros().scale() <= 8
                 && quote.currency() != null && quote.currency().matches("[A-Z]{3}")
@@ -86,21 +97,39 @@ public class QuoteService {
     }
 
     public Optional<QuoteDto> getQuote(String ticker) {
-        var live = fetchLiveQuote(ticker);
+        return getQuote(ticker, null);
+    }
+
+    public Optional<QuoteDto> getQuote(String ticker, String expectedIsin) {
+        Optional<QuoteObservation> live;
+        try {
+            live = fetchLiveQuote(ticker, expectedIsin);
+        } catch (AmbiguousInstrumentException ambiguity) {
+            return Optional.empty();
+        }
         Instant now = Instant.now();
         Instant oldest = now.minus(freshness.maxAge());
         live.filter(observed -> !observed.quote().quotedAt().isBefore(oldest))
                 .ifPresent(observed -> priceQuoteRepository.insertObservation(observed, false));
-        return priceQuoteRepository.findLatestObservation(ticker, oldest, now, false).map(observed -> {
+        return priceQuoteRepository.findLatestObservation(ticker, oldest, now, false,
+                expectedIsin, live.map(QuoteObservation::quote).orElse(null)).map(observed -> {
             boolean cached = live.isEmpty() || !sameQuote(live.get().quote(), observed.quote());
             boolean stale = cached || observed.quote().quotedAt().isBefore(now.minus(freshness.freshFor()));
             return QuoteDto.of(observed, cached, stale ? QuoteFreshness.STALE : QuoteFreshness.FRESH);
         });
     }
 
+    private static boolean compatible(Quote a, Quote b) {
+        var x = a.instrument();
+        var y = b.instrument();
+        return a.currency().equals(b.currency()) && x.isin() != null && x.isin().equals(y.isin())
+                && x.tradingClass().equals(y.tradingClass()) && x.kind().equals(y.kind());
+    }
+
     private static boolean sameQuote(Quote a, Quote b) {
         return a.quotedAt().truncatedTo(ChronoUnit.MICROS).equals(b.quotedAt())
                 && a.source().equals(b.source()) && a.currency().equals(b.currency())
+                && a.instrument().sameListing(b.instrument())
                 && a.price().compareTo(b.price()) == 0;
     }
 

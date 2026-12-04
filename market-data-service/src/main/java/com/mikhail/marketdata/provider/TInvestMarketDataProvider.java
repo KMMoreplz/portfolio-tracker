@@ -1,5 +1,8 @@
 package com.mikhail.marketdata.provider;
 
+import com.mikhail.common.marketdata.AmbiguousInstrumentException;
+import com.mikhail.common.marketdata.BondPrice;
+import com.mikhail.common.marketdata.InstrumentIdentity;
 import com.mikhail.common.marketdata.InstrumentInfo;
 import com.mikhail.common.marketdata.MarketDataProvider;
 import com.mikhail.common.marketdata.Quote;
@@ -19,13 +22,12 @@ import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
+import java.time.ZoneId;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Провайдер T-Invest API (Т-Банк) через официальный REST-прокси:
@@ -45,8 +47,7 @@ public class TInvestMarketDataProvider implements MarketDataProvider {
     private final RestClient restClient;
     private final ObjectMapper objectMapper;
     private final TInvestProperties properties;
-    private final Map<String, Optional<InstrumentInfo>> instrumentCache = new ConcurrentHashMap<>();
-    private final Map<String, String> instrumentUids = new ConcurrentHashMap<>();
+    private static final ZoneId MARKET_ZONE = ZoneId.of("Europe/Moscow");
 
     public TInvestMarketDataProvider(
             RestClient tInvestRestClient,
@@ -69,73 +70,67 @@ public class TInvestMarketDataProvider implements MarketDataProvider {
 
     @Override
     public Optional<Quote> findQuote(String ticker) {
-        Optional<InstrumentInfo> instrument = findInstrument(ticker);
-        if (instrument.isEmpty()) {
-            return Optional.empty();
+        return findQuote(ticker, null);
+    }
+
+    @Override
+    public Optional<Quote> findQuote(String ticker, String expectedIsin) {
+        var selected = resolve(ticker, expectedIsin, true).orElse(null);
+        if (selected == null) return Optional.empty();
+        var info = selected.info();
+        var identity = info.identity();
+        JsonNode prices = post("MarketDataService/GetLastPrices",
+                "{\"instrumentId\":[\"" + identity.instrumentUid() + "\"]}")
+                .map(response -> response.get("lastPrices")).orElse(null);
+        if (prices == null || !prices.isArray()) return Optional.empty();
+        JsonNode match = null;
+        for (JsonNode candidate : prices) {
+            if (!identity.instrumentUid().equals(text(candidate, "instrumentUid"))) continue;
+            if (match != null) return Optional.empty();
+            String figi = text(candidate, "figi");
+            if (figi != null && identity.figi() != null && !figi.equals(identity.figi())) return Optional.empty();
+            match = candidate;
         }
-        // GetLastPrices принимает figi, instrument_uid или ticker_класс; используем uid
-        Optional<JsonNode> response = post("MarketDataService/GetLastPrices",
-                "{\"instrumentId\":[\"" + instrumentUid(ticker) + "\"]}");
-        if (response.isEmpty()) {
-            return Optional.empty();
-        }
-        JsonNode lastPrices = response.get().get("lastPrices");
-        if (lastPrices == null || !lastPrices.isArray() || lastPrices.isEmpty()) {
-            log.debug("T-Invest: нет цен последней сделки для {}", ticker);
-            return Optional.empty();
-        }
-        JsonNode lastPrice = lastPrices.get(0);
-        BigDecimal price = quotation(lastPrice.get("price"));
-        if (price == null) {
-            return Optional.empty();
-        }
-        if (!lastPrice.hasNonNull("time")) {
-            return Optional.empty();
-        }
-        Instant quotedAt;
+        if (match == null || !match.hasNonNull("time")) return Optional.empty();
+        BigDecimal price = quotation(match.get("price"));
+        if (price == null || price.signum() <= 0) return Optional.empty();
         try {
-            quotedAt = Instant.parse(lastPrice.get("time").asText());
+            var quotedAt = Instant.parse(match.path("time").asText());
+            BondPrice bondPrice = null;
+            if (identity.isBond()) {
+                // Карточка даёт только текущие nominal/aciValue, не значения на дату старой сделки.
+                LocalDate observedDay = selected.readAt().atZone(MARKET_ZONE).toLocalDate();
+                if (!quotedAt.atZone(MARKET_ZONE).toLocalDate().equals(observedDay)) return Optional.empty();
+                var card = selected.card();
+                BigDecimal nominal = money(card.get("nominal"), info.currency());
+                BigDecimal accrued = money(card.get("aciValue"), info.currency());
+                bondPrice = new BondPrice(price, nominal, accrued, observedDay);
+                if (!bondPrice.isValid()) return Optional.empty();
+                price = bondPrice.dirtyPrice();
+            }
+            return Optional.of(new Quote(ticker, price, info.currency(), quotedAt, SOURCE_NAME, identity, bondPrice));
         } catch (DateTimeParseException invalidTime) {
             return Optional.empty();
         }
-        return Optional.of(new Quote(
-                ticker,
-                price,
-                instrument.get().currency(),
-                quotedAt,
-                SOURCE_NAME));
     }
 
     @Override
     public Optional<InstrumentInfo> findInstrument(String ticker) {
-        Optional<InstrumentInfo> cached = instrumentCache.get(ticker);
-        if (cached != null && cached.isPresent()) {
-            return cached;
-        }
-        // отрицательный результат не кэшируем: стартовый прогон планировщика
-        // мог упасть на неподготовленной заглушке/сети, кэш не должен это запомнить
-        Optional<InstrumentInfo> loaded = loadInstrument(ticker);
-        if (loaded.isPresent()) {
-            instrumentCache.put(ticker, loaded);
-        }
-        return loaded;
+        return resolve(ticker, null, false).map(Resolved::info);
     }
 
-    /** UID инструмента для методов, принимающих instrumentId (GetDividends и т.п.). */
     public Optional<String> findInstrumentUid(String ticker) {
-        if (findInstrument(ticker).isEmpty()) {
-            return Optional.empty();
-        }
-        return Optional.of(instrumentUids.getOrDefault(ticker.toUpperCase(Locale.ROOT), ticker));
+        return findInstrument(ticker).map(InstrumentInfo::identity).filter(id -> !id.isBond())
+                .map(InstrumentIdentity::instrumentUid);
     }
 
     @Override
     public List<QuoteCandle> findDailyCandles(String ticker, LocalDate from, LocalDate to) {
         Optional<InstrumentInfo> instrument = findInstrument(ticker);
-        if (instrument.isEmpty()) {
+        if (instrument.isEmpty() || instrument.get().identity().isBond()) {
             return List.of();
         }
-        String requestBody = "{\"instrumentId\":\"" + instrumentUid(ticker) + "\","
+        String requestBody = "{\"instrumentId\":\"" + instrument.get().identity().instrumentUid() + "\","
                 + "\"from\":\"" + from.atStartOfDay(ZoneOffset.UTC) + "\","
                 + "\"to\":\"" + to.plusDays(1).atStartOfDay(ZoneOffset.UTC) + "\","
                 + "\"interval\":\"" + CANDLE_INTERVAL_DAY + "\"}";
@@ -143,6 +138,8 @@ public class TInvestMarketDataProvider implements MarketDataProvider {
         if (response.isEmpty()) {
             return List.of();
         }
+        String priceCurrency = normalizedCurrency(response.get(), "priceCurrency");
+        if (priceCurrency != null && !priceCurrency.equals(instrument.get().currency())) return List.of();
         JsonNode candles = response.get().get("candles");
         if (candles == null || !candles.isArray()) {
             return List.of();
@@ -163,45 +160,64 @@ public class TInvestMarketDataProvider implements MarketDataProvider {
         return result;
     }
 
-    private Optional<InstrumentInfo> loadInstrument(String ticker) {
-        Optional<JsonNode> response = post("InstrumentsService/FindInstrument",
-                "{\"query\":\"" + ticker + "\",\"apiTradeAvailableFlag\":true}");
-        if (response.isEmpty()) {
-            return Optional.empty();
-        }
-        JsonNode instruments = response.get().get("instruments");
-        if (instruments == null || !instruments.isArray() || instruments.isEmpty()) {
-            log.debug("T-Invest: инструмент {} не найден", ticker);
-            return Optional.empty();
-        }
-        JsonNode match = null;
-        for (JsonNode candidate : instruments) {
-            if (ticker.equalsIgnoreCase(candidate.path("ticker").asText())) {
-                match = candidate;
-                break;
+    private record Resolved(InstrumentInfo info, JsonNode card, Instant readAt) {}
+
+    private Optional<Resolved> resolve(String ticker, String expectedIsin, boolean detectAmbiguity) {
+        JsonNode choices = post("InstrumentsService/FindInstrument",
+                "{\"query\":\"" + ticker + "\",\"apiTradeAvailableFlag\":true}")
+                .map(response -> response.get("instruments")).orElse(null);
+        if (choices == null || !choices.isArray()) return Optional.empty();
+        JsonNode selected = null;
+        for (JsonNode candidate : choices) {
+            if (!ticker.equals(text(candidate, "ticker"))
+                    || expectedIsin != null && !expectedIsin.equals(text(candidate, "isin"))) continue;
+            if (selected != null) {
+                if (detectAmbiguity) throw new AmbiguousInstrumentException(ticker);
+                return Optional.empty();
             }
+            selected = candidate;
         }
-        JsonNode chosen = match != null ? match : instruments.get(0);
-        String uid = chosen.path("uid").asText(null);
-        if (uid == null || uid.isBlank()) {
-            return Optional.empty();
-        }
-        instrumentUids.put(ticker.toUpperCase(Locale.ROOT), uid);
-        String name = chosen.path("name").asText(null);
-        String isin = chosen.path("isin").asText(null);
-        int lot = chosen.has("lot") ? chosen.get("lot").asInt(1) : 1;
-        return Optional.of(new InstrumentInfo(
-                chosen.path("ticker").asText(ticker),
-                name,
-                isin,
-                "RUB",
-                Math.max(lot, 1),
-                SOURCE_NAME));
+        if (selected == null) return Optional.empty();
+        String uid = text(selected, "uid");
+        String tradingClass = text(selected, "classCode");
+        String kind = text(selected, "instrumentType");
+        if (uid == null || !uid.matches("[A-Za-z0-9._-]{1,80}") || tradingClass == null
+                || !("share".equals(kind) || "etf".equals(kind) || "bond".equals(kind))) return Optional.empty();
+        boolean bond = "bond".equals(kind);
+        JsonNode card = post("InstrumentsService/" + (bond ? "BondBy" : "GetInstrumentBy"),
+                "{\"idType\":\"INSTRUMENT_ID_TYPE_UID\",\"id\":\"" + uid + "\"}")
+                .map(response -> response.get("instrument")).orElse(null);
+        Instant readAt = Instant.now();
+        if (card == null || !uid.equals(text(card, "uid")) || !ticker.equals(text(card, "ticker"))
+                || !tradingClass.equals(text(card, "classCode"))
+                || (!bond && !kind.equals(text(card, "instrumentType")))) return Optional.empty();
+        String isin = text(card, "isin");
+        String expectedFigi = text(selected, "figi");
+        String figi = text(card, "figi");
+        String candidateIsin = text(selected, "isin");
+        String currency = normalizedCurrency(card, "currency");
+        int lot = card.path("lot").asInt(0);
+        var identity = new InstrumentIdentity(uid, uid, figi, isin, tradingClass, kind);
+        if (!identity.isValid() || currency == null || lot < 1 || (bond && isin == null)
+                || expectedIsin != null && !expectedIsin.equals(isin)
+                || candidateIsin != null && !candidateIsin.equals(isin)
+                || expectedFigi != null && !expectedFigi.equals(figi)) return Optional.empty();
+        return Optional.of(new Resolved(new InstrumentInfo(ticker, text(card, "name"), isin, currency,
+                lot, SOURCE_NAME, identity), card, readAt));
     }
 
-    private String instrumentUid(String ticker) {
-        findInstrument(ticker);
-        return instrumentUids.getOrDefault(ticker.toUpperCase(Locale.ROOT), ticker);
+    private static String text(JsonNode node, String name) {
+        String value = node.path(name).asText("");
+        return value.isBlank() ? null : value;
+    }
+
+    private static String normalizedCurrency(JsonNode node, String field) {
+        String value = text(node, field);
+        return value != null && value.matches("[A-Za-z]{3}") ? value.toUpperCase(Locale.ROOT) : null;
+    }
+
+    private BigDecimal money(JsonNode node, String currency) {
+        return node != null && currency.equals(normalizedCurrency(node, "currency")) ? quotation(node) : null;
     }
 
     private Optional<JsonNode> post(String method, String requestBody) {
@@ -223,13 +239,15 @@ public class TInvestMarketDataProvider implements MarketDataProvider {
     }
 
     private BigDecimal quotation(JsonNode quotation) {
-        if (quotation == null || quotation.isNull()) {
+        if (quotation == null || !quotation.isObject()) return null;
+        try {
+            // В protobuf JSON неуказанные units/nano означают ноль, но отсутствующее сообщение — нет.
+            long units = quotation.has("units") ? Long.parseLong(quotation.path("units").asText()) : 0L;
+            int nano = quotation.has("nano") ? Integer.parseInt(quotation.path("nano").asText()) : 0;
+            if (nano < -999_999_999 || nano > 999_999_999 || units > 0 && nano < 0 || units < 0 && nano > 0) return null;
+            return BigDecimal.valueOf(units).add(BigDecimal.valueOf(nano, 9));
+        } catch (NumberFormatException malformed) {
             return null;
         }
-        long units = quotation.hasNonNull("units")
-                ? Long.parseLong(quotation.get("units").asText())
-                : 0L;
-        int nano = quotation.hasNonNull("nano") ? quotation.get("nano").asInt() : 0;
-        return BigDecimal.valueOf(units).add(BigDecimal.valueOf(nano, 9));
     }
 }

@@ -1,6 +1,7 @@
 package com.mikhail.marketdata.provider;
 
 import com.mikhail.common.marketdata.InstrumentInfo;
+import com.mikhail.common.marketdata.InstrumentIdentity;
 import com.mikhail.common.marketdata.MarketDataProvider;
 import com.mikhail.common.marketdata.Quote;
 import com.mikhail.common.marketdata.QuoteCandle;
@@ -20,13 +21,11 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.format.DateTimeParseException;
 import java.time.ZoneId;
-import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Провайдер публичного API Московской биржи (ISS): котировки, справка по бумаге
@@ -44,7 +43,6 @@ public class MoexIssMarketDataProvider implements MarketDataProvider {
 
     private final RestClient restClient;
     private final ObjectMapper objectMapper;
-    private final Map<String, Optional<InstrumentInfo>> instrumentCache = new ConcurrentHashMap<>();
 
     public MoexIssMarketDataProvider(RestClient moexRestClient, ObjectMapper objectMapper) {
         this.restClient = moexRestClient;
@@ -58,41 +56,34 @@ public class MoexIssMarketDataProvider implements MarketDataProvider {
 
     @Override
     public Optional<Quote> findQuote(String ticker) {
-        String path = "engines/stock/markets/shares/securities/" + ticker;
-        JsonNode trades = get(path + "/trades.json", Map.of("iss.only", "trades", "reversed", "1", "limit", "1"))
+        var info = findInstrument(ticker).orElse(null);
+        if (info == null) return Optional.empty();
+        var identity = info.identity();
+        JsonNode trades = get(listingPath(info) + "/trades.json",
+                Map.of("iss.only", "trades", "reversed", "1", "limit", "1"))
                 .map(response -> response.get("trades")).orElse(null);
-        if (trades == null || rows(trades).isEmpty()) return Optional.empty();
+        if (trades == null || rows(trades).size() != 1) return Optional.empty();
         var columns = columns(trades);
         var trade = rows(trades).getFirst();
-        String board = textAt(trade, columns, "BOARDID");
         var price = decimalAt(trade, columns, "PRICE");
         var quotedAt = tradeInstant(trade, columns);
-        if (!ticker.equals(textAt(trade, columns, "SECID")) || board.isBlank()
+        if (!ticker.equals(textAt(trade, columns, "SECID"))
+                || !identity.tradingClass().equals(textAt(trade, columns, "BOARDID"))
                 || price == null || quotedAt.isEmpty()) return Optional.empty();
-
-        return get(path + ".json", Map.of("iss.only", "securities"))
-                .map(response -> response.get("securities"))
-                .flatMap(securities -> boardCurrency(securities, board))
-                .map(currency -> new Quote(ticker, price, currency, quotedAt.get(), SOURCE_NAME));
+        return Optional.of(new Quote(ticker, price, info.currency(), quotedAt.get(), SOURCE_NAME, identity, null));
     }
 
     @Override
     public Optional<InstrumentInfo> findInstrument(String ticker) {
-        Optional<InstrumentInfo> cached = instrumentCache.get(ticker);
-        if (cached != null && cached.isPresent()) {
-            return cached;
-        }
-        Optional<InstrumentInfo> loaded = loadInstrument(ticker);
-        if (loaded.isPresent()) {
-            instrumentCache.put(ticker, loaded);
-        }
-        return loaded;
+        return loadInstrument(ticker);
     }
 
     @Override
     public List<QuoteCandle> findDailyCandles(String ticker, LocalDate from, LocalDate to) {
+        var info = findInstrument(ticker).orElse(null);
+        if (info == null) return List.of();
         Optional<JsonNode> response = get(
-                "engines/stock/markets/shares/securities/" + ticker + "/candles.json",
+                listingPath(info) + "/candles.json",
                 Map.of(
                         "iss.only", "candles",
                         "interval", "24",
@@ -123,32 +114,56 @@ public class MoexIssMarketDataProvider implements MarketDataProvider {
         return result;
     }
 
+    private static String listingPath(InstrumentInfo info) {
+        return "engines/stock/markets/shares/boards/" + info.identity().tradingClass()
+                + "/securities/" + info.identity().externalId();
+    }
+
     private Optional<InstrumentInfo> loadInstrument(String ticker) {
-        Optional<JsonNode> response = get("securities/" + ticker + ".json", Map.of());
-        if (response.isEmpty()) {
+        var card = get("securities/" + ticker + ".json", Map.of("iss.only", "description,boards")).orElse(null);
+        if (card == null) return Optional.empty();
+        var metadata = description(card);
+        if (!ticker.equals(metadata.get("SECID"))) return Optional.empty();
+        JsonNode boards = card.get("boards");
+        if (boards == null) return Optional.empty();
+        var boardColumns = columns(boards);
+        var main = rows(boards).stream()
+                .filter(row -> ticker.equals(textAt(row, boardColumns, "secid")))
+                .filter(row -> "1".equals(textAt(row, boardColumns, "is_primary")))
+                .filter(row -> "stock".equals(textAt(row, boardColumns, "engine")))
+                .toList();
+        if (main.size() != 1 || !"shares".equals(textAt(main.getFirst(), boardColumns, "market"))) {
+            // Не подставляем денежную цену для облигаций ISS без доказанного НКД и номинала.
             return Optional.empty();
         }
-        Map<String, String> description = description(response.get());
-        if (description.isEmpty()) {
-            log.debug("MOEX ISS: инструмент {} не найден", ticker);
-            return Optional.empty();
-        }
-        String name = description.getOrDefault("SHORTNAME", description.get("NAME"));
-        int lot = 1;
-        if (description.containsKey("LOTSIZE")) {
-            try {
-                lot = Integer.parseInt(description.get("LOTSIZE"));
-            } catch (NumberFormatException ignored) {
-                lot = 1;
-            }
-        }
-        return Optional.of(new InstrumentInfo(
-                description.getOrDefault("SECID", ticker),
-                name,
-                description.get("ISIN"),
-                description.getOrDefault("CURRENCYID", "RUB"),
-                Math.max(lot, 1),
-                SOURCE_NAME));
+        String board = textAt(main.getFirst(), boardColumns, "boardid");
+        String type = metadata.get("TYPE");
+        String kind = switch (type == null ? "" : type) {
+            case "common_share", "preferred_share" -> "share";
+            case "etf", "exchange_ppif" -> "etf";
+            default -> null;
+        };
+        var identity = new InstrumentIdentity(ticker, null, null, metadata.get("ISIN"), board, kind);
+        if (!identity.isValid()) return Optional.empty();
+        return get("engines/stock/markets/shares/boards/" + board + "/securities/" + ticker + ".json",
+                Map.of("iss.only", "securities")).map(response -> response.get("securities"))
+                .flatMap(block -> {
+                    var cells = columns(block);
+                    var candidates = rows(block).stream()
+                            .filter(row -> ticker.equals(textAt(row, cells, "SECID")))
+                            .filter(row -> board.equals(textAt(row, cells, "BOARDID"))).toList();
+                    if (candidates.size() != 1) return Optional.empty();
+                    var row = candidates.getFirst();
+                    String currency = textAt(row, cells, "CURRENCYID");
+                    if ("SUR".equals(currency)) currency = "RUB";
+                    var lot = decimalAt(row, cells, "LOTSIZE");
+                    if (!currency.matches("[A-Z]{3}") || lot == null || lot.signum() <= 0
+                            || lot.stripTrailingZeros().scale() > 0 || lot.compareTo(BigDecimal.valueOf(Integer.MAX_VALUE)) > 0) {
+                        return Optional.empty();
+                    }
+                    return Optional.of(new InstrumentInfo(ticker, metadata.getOrDefault("SHORTNAME", metadata.get("NAME")),
+                            identity.isin(), currency, lot.intValueExact(), SOURCE_NAME, identity));
+                });
     }
 
     private Optional<JsonNode> get(String path, Map<String, String> queryParams) {
@@ -226,16 +241,6 @@ public class MoexIssMarketDataProvider implements MarketDataProvider {
     private long longAt(JsonNode row, Map<String, Integer> columns, String column) {
         BigDecimal value = decimalAt(row, columns, column);
         return value == null ? 0L : value.longValue();
-    }
-
-    private Optional<String> boardCurrency(JsonNode securities, String board) {
-        var columns = columns(securities);
-        return rows(securities).stream()
-                .filter(row -> board.equals(textAt(row, columns, "BOARDID")))
-                .map(row -> textAt(row, columns, "CURRENCYID"))
-                .map(currency -> "SUR".equals(currency) ? "RUB" : currency)
-                .filter(currency -> currency.matches("[A-Z]{3}"))
-                .findFirst();
     }
 
     private Optional<Instant> tradeInstant(JsonNode row, Map<String, Integer> columns) {

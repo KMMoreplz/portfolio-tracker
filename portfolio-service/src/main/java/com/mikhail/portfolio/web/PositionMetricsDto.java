@@ -1,6 +1,8 @@
 package com.mikhail.portfolio.web;
 
 import com.mikhail.common.domain.Currency;
+import com.mikhail.common.marketdata.BondPrice;
+import com.mikhail.common.marketdata.InstrumentIdentity;
 import com.mikhail.common.marketdata.QuoteFreshness;
 
 import java.math.BigDecimal;
@@ -17,6 +19,8 @@ public record PositionMetricsDto(
         QuoteFreshness priceStatus,
         OffsetDateTime priceAsOf,
         OffsetDateTime priceCapturedAt,
+        InstrumentIdentity marketInstrument,
+        BondPrice bondPrice,
         Currency currency,
         BigDecimal value,
         BigDecimal cost,

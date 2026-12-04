@@ -1,5 +1,7 @@
 package com.mikhail.portfolio.marketdata;
 
+import com.mikhail.common.marketdata.BondPrice;
+import com.mikhail.common.marketdata.InstrumentIdentity;
 import com.mikhail.common.marketdata.Quote;
 import com.mikhail.common.marketdata.QuoteFreshness;
 import com.mikhail.common.marketdata.QuoteObservation;
@@ -13,6 +15,7 @@ import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.List;
 import java.util.Optional;
 
@@ -54,11 +57,12 @@ public class MarketDataClient {
     }
 
     /** Политика возраста принадлежит market-data; незнакомый/старый контракт не считаем рыночным. */
-    public Optional<CurrentQuote> currentQuote(String ticker) {
+    public Optional<CurrentQuote> currentQuote(String ticker, String expectedIsin) {
         if (!configured) return Optional.empty();
         try {
             QuoteResponse response = restClient.get()
-                    .uri("/api/quotes/{ticker}", ticker)
+                    .uri(uri -> uri.path("/api/quotes/{ticker}")
+                            .queryParamIfPresent("isin", Optional.ofNullable(expectedIsin)).build(ticker))
                     .retrieve()
                     .body(QuoteResponse.class);
             if (response == null || !ticker.equals(response.ticker()) || response.cached() == null
@@ -70,16 +74,33 @@ public class MarketDataClient {
                     || InMemoryMarketDataProvider.SOURCE.equals(response.source())
                     || !auditablePrice(response.price()) || !auditableTime(response.quotedAt())
                     || response.quotedAt().isAfter(response.capturedAt())
-                    || response.capturedAt().isAfter(Instant.now().plusSeconds(5))) {
+                    || response.capturedAt().isAfter(Instant.now().plusSeconds(5))
+                    || !validIdentityAndUnit(response, expectedIsin)) {
                 return Optional.empty();
             }
-            var quote = new Quote(ticker, response.price(), response.currency(), response.quotedAt(), response.source());
+            var quote = new Quote(ticker, response.price(), response.currency(), response.quotedAt(), response.source(),
+                    response.instrument(), response.bondPrice());
             return Optional.of(new CurrentQuote(new QuoteObservation(quote, response.capturedAt()), response.freshness()));
         } catch (org.springframework.web.client.HttpClientErrorException.NotFound e) {
             return Optional.empty();
         } catch (RestClientException e) {
             throw new MarketDataUnavailableException("market-data-service недоступен", e);
         }
+    }
+
+    private static boolean validIdentityAndUnit(QuoteResponse quote, String expectedIsin) {
+        var identity = quote.instrument();
+        if (identity == null || !identity.isValid() || expectedIsin != null && !expectedIsin.equals(identity.isin())) {
+            return false;
+        }
+        if (!identity.isBond()) return quote.bondPrice() == null;
+        // В legacy-позиции совпадение тикера и валюты не доказывает выпуск облигации.
+        if (expectedIsin == null || quote.bondPrice() == null || !quote.bondPrice().isValid()) return false;
+        var date = quote.bondPrice().marketDate();
+        var marketZone = ZoneId.of("Europe/Moscow");
+        return date.equals(quote.quotedAt().atZone(marketZone).toLocalDate())
+                && date.equals(quote.capturedAt().atZone(marketZone).toLocalDate())
+                && quote.price().compareTo(quote.bondPrice().dirtyPrice()) == 0;
     }
 
     private static boolean auditablePrice(BigDecimal price) {
@@ -92,7 +113,8 @@ public class MarketDataClient {
     }
 
     private record QuoteResponse(String ticker, BigDecimal price, String currency, Instant quotedAt, String source,
-                                 Boolean cached, Instant capturedAt, QuoteFreshness freshness) {}
+                                 Boolean cached, Instant capturedAt, QuoteFreshness freshness,
+                                 InstrumentIdentity instrument, BondPrice bondPrice) {}
 
     public record CurrentQuote(QuoteObservation observation, QuoteFreshness freshness) {}
 

@@ -1,5 +1,6 @@
 package com.mikhail.marketdata.tracking;
 
+import com.mikhail.common.marketdata.InstrumentIdentity;
 import com.mikhail.common.marketdata.Quote;
 import com.mikhail.common.marketdata.QuoteFreshness;
 import com.mikhail.common.marketdata.QuoteObservation;
@@ -204,7 +205,7 @@ class PortfolioTrackingCutoverIntegrationTest {
     }
 
     private static Quote quote(String ticker) {
-        return new Quote(ticker, BigDecimal.TEN, "RUB", Instant.now(), "fixture-quote");
+        return new Quote(ticker, BigDecimal.TEN, "RUB", Instant.now(), "fixture-quote", new InstrumentIdentity(ticker, null, null, null, "F1", "share"), null);
     }
 
     private static String page(long seq, Instant confirmed, String... ids) throws Exception {

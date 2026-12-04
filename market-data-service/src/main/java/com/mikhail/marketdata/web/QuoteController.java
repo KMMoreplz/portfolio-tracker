@@ -53,9 +53,12 @@ public class QuoteController {
     }
 
     @GetMapping("/quotes/{ticker}")
-    public ResponseEntity<QuoteDto> quote(@PathVariable String ticker) {
+    public ResponseEntity<QuoteDto> quote(@PathVariable String ticker, @RequestParam(required = false) String isin) {
         String normalized = TickerFormat.normalize(ticker);
-        return quoteService.getQuote(normalized)
+        if (isin != null && !isin.matches("[A-Z]{2}[A-Z0-9]{9}[0-9]")) {
+            throw new IllegalArgumentException("Некорректный ISIN");
+        }
+        return quoteService.getQuote(normalized, isin)
                 .map(ResponseEntity::ok)
                 .orElseThrow(() -> new TickerNotFoundException(normalized));
     }

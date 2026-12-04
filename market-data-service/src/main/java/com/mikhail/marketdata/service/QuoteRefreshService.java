@@ -101,7 +101,7 @@ public class QuoteRefreshService {
         var capturedAt = observation.capturedAt();
         // Чтение API сохраняет fallback, но не сдвигает базу сравнения оповещений.
         var previous = priceQuoteRepository.findLatestObservation(quote.ticker(),
-                capturedAt.minus(freshness.maxAge()), capturedAt, true).map(QuoteObservation::quote);
+                capturedAt.minus(freshness.maxAge()), capturedAt, true, null, quote).map(QuoteObservation::quote);
         if (previous.filter(last -> last.quotedAt().isAfter(quote.quotedAt())).isPresent()
                 || !priceQuoteRepository.insertObservation(observation, true)
                 || quote.quotedAt().isBefore(capturedAt.minus(freshness.freshFor()))) {

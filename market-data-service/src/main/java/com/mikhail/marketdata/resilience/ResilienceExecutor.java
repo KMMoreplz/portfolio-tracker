@@ -1,5 +1,6 @@
 package com.mikhail.marketdata.resilience;
 
+import com.mikhail.common.marketdata.AmbiguousInstrumentException;
 import com.mikhail.marketdata.config.MarketDataProperties;
 import io.github.resilience4j.circuitbreaker.CircuitBreaker;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
@@ -40,6 +41,7 @@ public class ResilienceExecutor {
                 .intervalFunction(IntervalFunction.ofExponentialBackoff(
                         resilience.retry().waitDurationMs(),
                         resilience.retry().multiplier()))
+                .ignoreExceptions(AmbiguousInstrumentException.class)
                 .retryOnException(exception -> true)
                 .failAfterMaxAttempts(true)
                 .build();
@@ -52,6 +54,7 @@ public class ResilienceExecutor {
                 .minimumNumberOfCalls(cb.minimumNumberOfCalls())
                 .waitDurationInOpenState(Duration.ofMillis(cb.waitDurationInOpenStateMs()))
                 .permittedNumberOfCallsInHalfOpenState(cb.permittedCallsInHalfOpenState())
+                .ignoreExceptions(AmbiguousInstrumentException.class)
                 .recordExceptions(Exception.class)
                 .build();
     }
@@ -67,6 +70,8 @@ public class ResilienceExecutor {
         Supplier<T> retried = Retry.decorateSupplier(retry, guarded);
         try {
             return retried.get();
+        } catch (AmbiguousInstrumentException ambiguity) {
+            throw ambiguity;
         } catch (Exception exception) {
             if (exception instanceof ExternalSourceUnavailableException unavailable) {
                 throw unavailable;
