@@ -11,6 +11,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -29,13 +30,16 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
+import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
  * Дивидендный календарь и история стоимости: portfolio-service ходит в market-data-service
@@ -55,6 +59,8 @@ class MarketDataIntegrationTest {
 
     /** true — стаб отвечает 500, имитируя упавший market-data-service. */
     private static volatile boolean down;
+    private static volatile String currentQuote;
+    private static final AtomicInteger QUOTE_REQUESTS = new AtomicInteger();
 
     static {
         try {
@@ -89,11 +95,16 @@ class MarketDataIntegrationTest {
     @Autowired
     private ObjectMapper objectMapper;
 
+    @Autowired
+    private JdbcClient jdbc;
+
     private MockMvc mockMvc;
 
     @BeforeEach
     void setUpAuthenticatedMockMvc() throws Exception {
         down = false;
+        currentQuote = null;
+        QUOTE_REQUESTS.set(0);
         mockMvc = MockMvcBuilders.webAppContextSetup(context)
                 .apply(springSecurity())
                 .defaultRequest(get("/")
@@ -104,6 +115,7 @@ class MarketDataIntegrationTest {
     @AfterEach
     void restoreStab() {
         down = false;
+        jdbc.sql("DELETE FROM price_quotes WHERE source = 'fixture-market'").update();
     }
 
     // --- дивидендный календарь ---
@@ -179,6 +191,11 @@ class MarketDataIntegrationTest {
     void valueHistory_sourceDown_fallsBackToAveragePrice() throws Exception {
         long portfolioId = createPortfolio("График без источника");
         buy(portfolioId, "SBER", "10", "300");
+        jdbc.sql("""
+                INSERT INTO price_quotes (ticker, price, currency, quoted_at, source)
+                VALUES ('SBER', 777, 'RUB', CAST(:day AS date)::timestamp AT TIME ZONE 'UTC', 'in-memory-stub')
+                ON CONFLICT DO NOTHING
+                """).param("day", TODAY).update();
         down = true;
 
         mockMvc.perform(get("/api/portfolios/" + portfolioId + "/value-history?days=7"))
@@ -211,6 +228,88 @@ class MarketDataIntegrationTest {
                 .andExpect(jsonPath("$.points.length()").value(365));
     }
 
+    @Test
+    void metricsRefreshesFromMarketEvenWhenAPreviousQuoteWasAudited() throws Exception {
+        long portfolioId = createPortfolio("Текущая оценка");
+        buy(portfolioId, "SBER", "10", "300");
+        jdbc.sql("""
+                INSERT INTO price_quotes (ticker, price, currency, quoted_at, source)
+                VALUES ('SBER', 777, 'RUB', '2026-02-01T10:00:00Z'::timestamptz, 'in-memory-stub')
+                ON CONFLICT DO NOTHING
+                """).update();
+        var metrics = "/api/portfolios/" + portfolioId + "/metrics";
+        currentQuote = quote("SBER", "321.25", "RUB", "2026-01-02T10:00:00Z", false);
+        mockMvc.perform(get(metrics)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.positions[0].quantity").value(10))
+                .andExpect(jsonPath("$.totalValue").value(3212.50))
+                .andExpect(jsonPath("$.totalCost").value(3000.00))
+                .andExpect(jsonPath("$.positions[0].priceSource").value("fixture-market"));
+
+        currentQuote = quote("SBER", "344.10", "RUB", "2026-01-02T10:05:00Z", false);
+        mockMvc.perform(get(metrics)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.positions[0].quantity").value(10))
+                .andExpect(jsonPath("$.totalValue").value(3441.00))
+                .andExpect(jsonPath("$.totalCost").value(3000.00))
+                .andExpect(jsonPath("$.positions[0].priceAsOf").value("2026-01-02T10:05:00Z"));
+
+        assertEquals(2, QUOTE_REQUESTS.get());
+        assertEquals(List.of("321.25000000", "344.10000000"), jdbc.sql("""
+                SELECT price::text FROM price_quotes WHERE ticker = 'SBER' AND source = 'fixture-market'
+                ORDER BY quoted_at
+                """).query(String.class).list());
+    }
+
+    @Test
+    void configuredMarketFailureNeverSwitchesToLocalAuditOrStub() throws Exception {
+        long portfolioId = createPortfolio("Источник недоступен");
+        buy(portfolioId, "SBER", "10", "300");
+        var metrics = "/api/portfolios/" + portfolioId + "/metrics";
+        currentQuote = quote("SBER", "351.20", "RUB", "2026-01-03T10:00:00Z", false);
+        mockMvc.perform(get(metrics)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalValue").value(3512.00));
+        down = true;
+        expectAveragePrice(metrics);
+    }
+
+    @Test
+    void unusableMarketQuotesDoNotBecomeMarketValuationsOrAuditRows() throws Exception {
+        long portfolioId = createPortfolio("Непригодная котировка");
+        buy(portfolioId, "SBER", "10", "300");
+        var metrics = "/api/portfolios/" + portfolioId + "/metrics";
+        String timestamp = "2026-01-04T10:00:00Z";
+        long before = auditRowsAt(timestamp);
+        for (String invalid : List.of(
+                quote("GAZP", "321.00", "RUB", timestamp, false),
+                quote("SBER", "321.00", "USD", timestamp, false),
+                quote("SBER", "321.00", "RUB", timestamp, true),
+                quote("SBER", "0", "RUB", timestamp, false),
+                quote("SBER", "999999999999.999999999", "RUB", timestamp, false),
+                quote("SBER", "0.000000001", "RUB", timestamp, false),
+                "{\"ticker\":\"SBER\",\"price\":321,\"currency\":\"RUB\",\"source\":\"fixture-market\"}")) {
+            currentQuote = invalid;
+            expectAveragePrice(metrics);
+        }
+        assertEquals(before, auditRowsAt(timestamp));
+    }
+
+    private long auditRowsAt(String timestamp) {
+        return jdbc.sql("SELECT count(*) FROM price_quotes WHERE quoted_at = CAST(:at AS timestamptz)")
+                .param("at", timestamp).query(Long.class).single();
+    }
+
+    private void expectAveragePrice(String metrics) throws Exception {
+        mockMvc.perform(get(metrics)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalValue").value(3000.00))
+                .andExpect(jsonPath("$.positions[0].priceSource").value("average-price"))
+                .andExpect(jsonPath("$.positions[0].priceAsOf").doesNotExist());
+    }
+
+    private static String quote(String ticker, String price, String currency, String quotedAt, boolean cached) {
+        return """
+                {"ticker":"%s","price":%s,"currency":"%s","quotedAt":"%s","source":"fixture-market","cached":%s}
+                """.formatted(ticker, price, currency, quotedAt, cached);
+    }
+
     // --- стаб market-data-service ---
 
     private static void handle(HttpExchange exchange) throws IOException {
@@ -219,6 +318,12 @@ class MarketDataIntegrationTest {
             return;
         }
         String path = exchange.getRequestURI().getPath();
+        if (path.equals("/api/quotes/SBER")) {
+            QUOTE_REQUESTS.incrementAndGet();
+            String body = currentQuote;
+            respond(exchange, body == null ? 404 : 200, body == null ? "{}" : body);
+            return;
+        }
         if (path.startsWith("/api/dividends/SBER")) {
             respond(exchange, 200, """
                     {"ticker": "SBER", "source": "stab",

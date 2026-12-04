@@ -4,8 +4,7 @@ import com.mikhail.common.marketdata.InstrumentInfo;
 import com.mikhail.common.marketdata.MarketDataProvider;
 import com.mikhail.common.marketdata.NewsItem;
 import com.mikhail.marketdata.config.MarketDataProperties;
-import com.mikhail.marketdata.repository.PortfolioPositionTickerRepository;
-import com.mikhail.marketdata.repository.TrackedTickerRepository;
+import com.mikhail.marketdata.tracking.TrackedUniverseService;
 import com.mikhail.marketdata.resilience.ExternalSourceUnavailableException;
 import com.mikhail.marketdata.resilience.ResilienceExecutor;
 import com.mikhail.marketdata.web.dto.NewsItemDto;
@@ -48,8 +47,7 @@ public class NewsService {
     private final RestClient newsRestClient;
     private final ResilienceExecutor resilience;
     private final List<MarketDataProvider> providers;
-    private final TrackedTickerRepository trackedTickerRepository;
-    private final PortfolioPositionTickerRepository positionTickerRepository;
+    private final TrackedUniverseService trackedUniverse;
     private final Map<String, CachedFeed> feedCache = new ConcurrentHashMap<>();
     private final Map<String, Set<String>> keywordCache = new ConcurrentHashMap<>();
 
@@ -58,23 +56,24 @@ public class NewsService {
             RestClient newsRestClient,
             ResilienceExecutor resilience,
             List<MarketDataProvider> providers,
-            TrackedTickerRepository trackedTickerRepository,
-            PortfolioPositionTickerRepository positionTickerRepository) {
+            TrackedUniverseService trackedUniverse) {
         this.properties = properties;
         this.newsRestClient = newsRestClient;
         this.resilience = resilience;
         this.providers = providers;
-        this.trackedTickerRepository = trackedTickerRepository;
-        this.positionTickerRepository = positionTickerRepository;
+        this.trackedUniverse = trackedUniverse;
+    }
+
+    public TrackedUniverseService.Selection trackedSelection() {
+        return trackedUniverse.select();
     }
 
     /**
-     * Новости по тикерам; если тикеры не переданы — по всем отслеживаемым.
+     * Новости по выбранным тикерам.
      *
      * @throws ExternalSourceUnavailableException если ни одна лента недоступна
      */
-    public List<NewsItemDto> getNews(List<String> requestedTickers, Integer limit) {
-        List<String> tickers = requestedTickers.isEmpty() ? trackedTickers() : requestedTickers;
+    public List<NewsItemDto> getNews(List<String> tickers, Integer limit) {
         Map<String, Set<String>> keywords = keywordsFor(tickers);
         List<String> feeds = properties.news().feeds();
         int failures = 0;
@@ -107,16 +106,6 @@ public class NewsService {
                 ? Math.min(limit, 100)
                 : properties.news().limit();
         return matched.stream().limit(effectiveLimit).toList();
-    }
-
-    private List<String> trackedTickers() {
-        Set<String> tickers = new LinkedHashSet<>();
-        if (properties.tickers() != null) {
-            properties.tickers().forEach(ticker -> tickers.add(ticker.trim().toUpperCase(Locale.ROOT)));
-        }
-        tickers.addAll(trackedTickerRepository.findAll());
-        tickers.addAll(positionTickerRepository.findTickers());
-        return tickers.stream().sorted().toList();
     }
 
     /** Ключевые слова для тикера: сам тикер и слова краткого наименования инструмента. */

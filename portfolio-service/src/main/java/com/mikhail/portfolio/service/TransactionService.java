@@ -48,20 +48,20 @@ public class TransactionService {
     private final TransactionRepository transactionRepository;
     private final SecurityRepository securityRepository;
     private final DividendEventRepository dividendEventRepository;
-    private final MarketDataProvider marketDataProvider;
+    private final Optional<MarketDataProvider> testMarketDataProvider;
 
     public TransactionService(PortfolioService portfolioService,
                               PositionRepository positionRepository,
                               TransactionRepository transactionRepository,
                               SecurityRepository securityRepository,
                               DividendEventRepository dividendEventRepository,
-                              MarketDataProvider marketDataProvider) {
+                              Optional<MarketDataProvider> testMarketDataProvider) {
         this.portfolioService = portfolioService;
         this.positionRepository = positionRepository;
         this.transactionRepository = transactionRepository;
         this.securityRepository = securityRepository;
         this.dividendEventRepository = dividendEventRepository;
-        this.marketDataProvider = marketDataProvider;
+        this.testMarketDataProvider = testMarketDataProvider;
     }
 
     @Transactional
@@ -231,7 +231,8 @@ public class TransactionService {
 
     /** Тикер попадает в справочник securities при каждой операции; имя берётся из провайдера. */
     private void upsertSecurity(Transaction transaction, String requestedName) {
-        Optional<InstrumentInfo> instrument = marketDataProvider.findInstrument(transaction.ticker());
+        Optional<InstrumentInfo> instrument = testMarketDataProvider.flatMap(
+                provider -> provider.findInstrument(transaction.ticker()));
         String name = instrument.map(InstrumentInfo::name)
                 .orElse(requestedName == null || requestedName.isBlank()
                         ? transaction.ticker()
@@ -241,7 +242,8 @@ public class TransactionService {
     }
 
     private String instrumentName(String ticker) {
-        return marketDataProvider.findInstrument(ticker).map(InstrumentInfo::name).orElse(null);
+        return testMarketDataProvider.flatMap(provider -> provider.findInstrument(ticker))
+                .map(InstrumentInfo::name).orElse(null);
     }
 
     private void requireSameCurrency(Position position, Transaction transaction) {

@@ -2,6 +2,7 @@ package com.mikhail.marketdata.web;
 
 import com.mikhail.marketdata.service.QuoteRefreshService;
 import com.mikhail.marketdata.service.QuoteService;
+import jakarta.servlet.http.HttpServletResponse;
 import com.mikhail.marketdata.web.dto.QuoteCandleDto;
 import com.mikhail.marketdata.web.dto.QuoteDto;
 import com.mikhail.marketdata.web.dto.RefreshResultDto;
@@ -43,10 +44,10 @@ public class QuoteController {
 
     @GetMapping("/quotes")
     public List<QuoteDto> quotes(
-            @RequestParam(name = "tickers", required = false) String tickersParam) {
+            @RequestParam(name = "tickers", required = false) String tickersParam, HttpServletResponse response) {
         List<String> tickers = parseTickers(tickersParam);
         if (tickers.isEmpty()) {
-            tickers = quoteRefreshService.trackedTickers();
+            tickers = tracked(response);
         }
         return quoteService.getQuotes(tickers);
     }
@@ -74,12 +75,12 @@ public class QuoteController {
     }
 
     @GetMapping("/tickers")
-    public List<String> tickers() {
-        return quoteRefreshService.trackedTickers();
+    public List<String> tickers(HttpServletResponse response) {
+        return tracked(response);
     }
 
     @PostMapping("/tickers")
-    public ResponseEntity<List<String>> track(@RequestBody TrackTickersRequest request) {
+    public ResponseEntity<List<String>> track(@RequestBody TrackTickersRequest request, HttpServletResponse response) {
         if (request.tickers() == null || request.tickers().isEmpty()) {
             throw new IllegalArgumentException("Список тикеров пуст");
         }
@@ -87,7 +88,7 @@ public class QuoteController {
         request.tickers().stream()
                 .map(TickerFormat::normalize)
                 .forEach(quoteRefreshService::track);
-        return ResponseEntity.status(HttpStatus.CREATED).body(quoteRefreshService.trackedTickers());
+        return ResponseEntity.status(HttpStatus.CREATED).body(tracked(response));
     }
 
     @DeleteMapping("/tickers/{ticker}")
@@ -98,9 +99,15 @@ public class QuoteController {
     }
 
     @PostMapping("/refresh")
-    public ResponseEntity<RefreshResultDto> refresh() {
-        RefreshResultDto result = quoteRefreshService.refreshAll();
+    public ResponseEntity<RefreshResultDto> refresh(HttpServletResponse response) {
+        RefreshResultDto result = quoteRefreshService.refreshAll(tracked(response));
         return ResponseEntity.accepted().body(result);
+    }
+
+    private List<String> tracked(HttpServletResponse response) {
+        var selection = quoteRefreshService.trackedSelection();
+        if (selection.portfolioCoverage() != null) response.setHeader("X-Portfolio-Tracking", selection.portfolioCoverage());
+        return selection.tickers();
     }
 
     private List<String> parseTickers(String tickersParam) {

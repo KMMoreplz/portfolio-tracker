@@ -3,6 +3,7 @@ package com.mikhail.portfolio.marketdata;
 import com.mikhail.common.marketdata.InstrumentInfo;
 import com.mikhail.common.marketdata.MarketDataProvider;
 import com.mikhail.common.marketdata.Quote;
+import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
@@ -11,7 +12,7 @@ import java.util.Map;
 import java.util.Optional;
 
 /**
- * Локальная заглушка рыночных данных для разработки и тестов: несколько известных
+ * Локальная заглушка рыночных данных только для тестов и демо: несколько известных
  * тикеров с фиксированной ценой и справкой по инструменту. Тикеры вне списка
  * считаются неизвестными — метрики в этом случае честно считают позицию
  * по средней цене покупки (поле {@code priceSource} показывает источник цены).
@@ -21,9 +22,10 @@ import java.util.Optional;
  * {@link MarketDataProvider}, замена заглушки не трогает остальной код.
  */
 @Component
+@Profile({"test", "ledger-demo"})
 public class InMemoryMarketDataProvider implements MarketDataProvider {
 
-    /** Имя источника — попадает в поле source котировки и в price_quotes. */
+    /** Маркер синтетических котировок, в том числе в старых записях аудита. */
     public static final String SOURCE = "in-memory-stub";
 
     /** Момент, «на который» заглушка отдаёт данные (в момент старта приложения). */

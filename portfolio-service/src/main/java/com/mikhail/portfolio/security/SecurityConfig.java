@@ -1,5 +1,6 @@
 package com.mikhail.portfolio.security;
 
+import com.mikhail.portfolio.tracking.TrackedInstrumentSnapshotController;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
@@ -54,6 +55,8 @@ public class SecurityConfig {
                         return;
                     }
                     auth.requestMatchers(HttpMethod.POST, "/api/auth/register", "/api/auth/login").permitAll()
+                        // The internal controller requires a dedicated tracked:read workload key before reading.
+                        .requestMatchers(HttpMethod.GET, TrackedInstrumentSnapshotController.PATH).permitAll()
                         // The Telegram workload interceptor requires its own key on these exact routes.
                         .requestMatchers(HttpMethod.POST, "/api/telegram/link", "/api/telegram/result",
                                 "/api/telegram/resume", "/api/telegram/unlink", "/api/telegram/cancel").permitAll()

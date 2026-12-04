@@ -4,9 +4,9 @@ import com.mikhail.common.marketdata.Quote;
 import com.mikhail.marketdata.config.MarketDataProperties;
 import com.mikhail.marketdata.event.PriceChangedEvent;
 import com.mikhail.marketdata.event.PriceEventPublisher;
-import com.mikhail.marketdata.repository.PortfolioPositionTickerRepository;
 import com.mikhail.marketdata.repository.PriceQuoteRepository;
 import com.mikhail.marketdata.repository.TrackedTickerRepository;
+import com.mikhail.marketdata.tracking.TrackedUniverseService;
 import com.mikhail.marketdata.web.dto.RefreshResultDto;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -15,10 +15,8 @@ import org.springframework.stereotype.Service;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.ArrayList;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
-import java.util.Set;
 
 /**
  * Плановое и ручное обновление котировок по всем отслеживаемым бумагам:
@@ -35,7 +33,7 @@ public class QuoteRefreshService {
     private final QuoteService quoteService;
     private final PriceQuoteRepository priceQuoteRepository;
     private final TrackedTickerRepository trackedTickerRepository;
-    private final PortfolioPositionTickerRepository positionTickerRepository;
+    private final TrackedUniverseService trackedUniverse;
     private final PriceEventPublisher priceEventPublisher;
 
     public QuoteRefreshService(
@@ -43,20 +41,24 @@ public class QuoteRefreshService {
             QuoteService quoteService,
             PriceQuoteRepository priceQuoteRepository,
             TrackedTickerRepository trackedTickerRepository,
-            PortfolioPositionTickerRepository positionTickerRepository,
+            TrackedUniverseService trackedUniverse,
             PriceEventPublisher priceEventPublisher) {
         this.properties = properties;
         this.quoteService = quoteService;
         this.priceQuoteRepository = priceQuoteRepository;
         this.trackedTickerRepository = trackedTickerRepository;
-        this.positionTickerRepository = positionTickerRepository;
+        this.trackedUniverse = trackedUniverse;
         this.priceEventPublisher = priceEventPublisher;
     }
 
     public RefreshResultDto refreshAll() {
+        return refreshAll(trackedUniverse.select().tickers());
+    }
+
+    public RefreshResultDto refreshAll(List<String> tickers) {
         List<String> refreshed = new ArrayList<>();
         List<String> failed = new ArrayList<>();
-        for (String ticker : trackedTickers()) {
+        for (String ticker : tickers) {
             try {
                 Optional<Quote> quote = quoteService.fetchLiveQuote(ticker);
                 if (quote.isEmpty()) {
@@ -75,15 +77,8 @@ public class QuoteRefreshService {
         return new RefreshResultDto(refreshed, failed);
     }
 
-    /** Объединение списка из конфигурации, таблицы отслеживаемых тикеров и позиций портфеля. */
-    public List<String> trackedTickers() {
-        Set<String> tickers = new LinkedHashSet<>();
-        if (properties.tickers() != null) {
-            properties.tickers().forEach(ticker -> tickers.add(ticker.trim().toUpperCase()));
-        }
-        tickers.addAll(trackedTickerRepository.findAll());
-        tickers.addAll(positionTickerRepository.findTickers());
-        return tickers.stream().filter(ticker -> !ticker.isBlank()).sorted().toList();
+    public TrackedUniverseService.Selection trackedSelection() {
+        return trackedUniverse.select();
     }
 
     /** Добавить тикер в отслеживаемые (идемпотентно). */

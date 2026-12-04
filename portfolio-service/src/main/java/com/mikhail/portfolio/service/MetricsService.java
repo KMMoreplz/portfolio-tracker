@@ -5,6 +5,8 @@ import com.mikhail.common.domain.Money;
 import com.mikhail.common.marketdata.MarketDataProvider;
 import com.mikhail.common.marketdata.Quote;
 import com.mikhail.portfolio.error.NoExchangeRateException;
+import com.mikhail.portfolio.marketdata.MarketDataClient;
+import com.mikhail.portfolio.marketdata.MarketDataUnavailableException;
 import com.mikhail.portfolio.model.DividendTotal;
 import com.mikhail.portfolio.model.Portfolio;
 import com.mikhail.portfolio.model.Position;
@@ -28,8 +30,8 @@ import java.util.Optional;
 /**
  * Расчёт метрик портфеля.
  *
- * Источник цены позиции: последняя сохранённая котировка (price_quotes) либо
- * {@link MarketDataProvider}; если котировки нет, позиция честно считается
+ * Источник цены позиции — market-data-service. price_quotes сохраняет аудит, но не задаёт текущую цену.
+ * Если допустимой котировки нет, позиция считается
  * по средней цене покупки, и поле priceSource сообщает об этом клиенту.
  * Валюты пересчитываются в базовую валюту портфеля, по неизвестной валюте
  * возвращается понятная ошибка, а не молчаливая подмена.
@@ -45,20 +47,23 @@ public class MetricsService {
     private final PositionRepository positionRepository;
     private final PriceQuoteRepository priceQuoteRepository;
     private final DividendEventRepository dividendEventRepository;
-    private final MarketDataProvider marketDataProvider;
+    private final MarketDataClient marketDataClient;
+    private final Optional<MarketDataProvider> testMarketDataProvider;
     private final InMemoryExchangeRateProvider exchangeRateProvider;
 
     public MetricsService(PortfolioService portfolioService,
                           PositionRepository positionRepository,
                           PriceQuoteRepository priceQuoteRepository,
                           DividendEventRepository dividendEventRepository,
-                          MarketDataProvider marketDataProvider,
+                          MarketDataClient marketDataClient,
+                          Optional<MarketDataProvider> testMarketDataProvider,
                           InMemoryExchangeRateProvider exchangeRateProvider) {
         this.portfolioService = portfolioService;
         this.positionRepository = positionRepository;
         this.priceQuoteRepository = priceQuoteRepository;
         this.dividendEventRepository = dividendEventRepository;
-        this.marketDataProvider = marketDataProvider;
+        this.marketDataClient = marketDataClient;
+        this.testMarketDataProvider = testMarketDataProvider;
         this.exchangeRateProvider = exchangeRateProvider;
     }
 
@@ -99,8 +104,7 @@ public class MetricsService {
 
     private Evaluated evaluate(Position position, Currency base) {
         Currency positionCurrency = requireCurrency(position.getCurrency());
-        Optional<Quote> quote = priceQuoteRepository.findLatestByTicker(position.getTicker())
-                .or(() -> marketDataProvider.findQuote(position.getTicker()));
+        Optional<Quote> quote = currentQuote(position.getTicker());
 
         BigDecimal currentPrice;
         String priceSource;
@@ -110,8 +114,9 @@ public class MetricsService {
             currentPrice = found.price();
             priceSource = found.source();
             priceAsOf = OffsetDateTime.ofInstant(found.quotedAt(), ZoneOffset.UTC);
-            // аудит: в price_quotes остаётся котировка, по которой выполнена оценка
-            priceQuoteRepository.insertIfAbsent(found);
+            if (marketDataClient.isConfigured()) {
+                priceQuoteRepository.insertIfAbsent(found);
+            }
         } else {
             currentPrice = position.getAveragePrice();
             priceSource = AVERAGE_PRICE_SOURCE;
@@ -128,6 +133,17 @@ public class MetricsService {
 
         return new Evaluated(position, positionCurrency, currentPrice, priceSource, priceAsOf,
                 value, cost, valueInBase, costInBase);
+    }
+
+    private Optional<Quote> currentQuote(String ticker) {
+        if (!marketDataClient.isConfigured()) {
+            return testMarketDataProvider.flatMap(provider -> provider.findQuote(ticker));
+        }
+        try {
+            return marketDataClient.currentQuote(ticker);
+        } catch (MarketDataUnavailableException unavailable) {
+            return Optional.empty();
+        }
     }
 
     private BigDecimal dividendsInBase(Long portfolioId, Currency base) {

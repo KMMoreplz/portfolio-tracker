@@ -144,7 +144,8 @@ public class ValueHistoryService {
         Map<String, NavigableMap<LocalDate, BigDecimal>> savedQuotesByTicker = new HashMap<>();
         for (String ticker : tickers) {
             NavigableMap<LocalDate, BigDecimal> byDate = new TreeMap<>();
-            for (Quote quote : priceQuoteRepository.findByTicker(ticker)) {
+            for (Quote quote : priceQuoteRepository.findMarketHistoryByTicker(ticker)) {
+                if (!quote.currency().equals(currencyByTicker.get(ticker))) continue;
                 LocalDate date = OffsetDateTime.ofInstant(quote.quotedAt(), ZoneOffset.UTC).toLocalDate();
                 byDate.put(date, quote.price());
             }
