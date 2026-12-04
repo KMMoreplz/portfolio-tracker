@@ -129,13 +129,27 @@ class ManualLedgerRepository {
 
     boolean hasPositionConflict(UUID ledger, long instrument, LocalDate end) {
         return jdbc.sql("""
-                SELECT EXISTS (SELECT 1 FROM ledger_position_fact f JOIN ledger_broker_decision d
-                    ON d.ledger_id = f.ledger_id AND d.operation_id = f.target_id AND d.conflicting_component = f.component
-                    WHERE f.ledger_id = :ledger AND f.instrument_id = :instrument AND f.effective_date <= :day)
+                SELECT EXISTS (SELECT 1 FROM ledger_instrument_movement m JOIN ledger_replay_operation o ON o.id = m.operation_id
+                    JOIN ledger_broker_decision d ON d.operation_id = o.id AND d.conflicting_component = 'INSTRUMENT'
+                    LEFT JOIN ledger_effect_time t ON t.operation_id = o.id AND t.component = 'INSTRUMENT'
+                    WHERE o.ledger_id = :ledger AND m.instrument_id = :instrument
+                        AND (m.trade_date <= :day OR (t.operation_id IS NOT NULL AND t.effect_day IS NULL)))
                 OR EXISTS (SELECT 1 FROM ledger_bond_event b JOIN ledger_operation o ON o.id = b.operation_id
                     JOIN ledger_broker_decision d ON d.operation_id = o.id AND d.conflicting_component = 'BOND_EVENT'
                     WHERE o.ledger_id = :ledger AND b.instrument_id = :instrument AND b.effective_date <= :day)
+                OR EXISTS (SELECT 1 FROM ledger_active_position_adjustment a JOIN ledger_instrument_movement m ON m.operation_id = a.target_id
+                    JOIN ledger_broker_cancellation c ON c.operation_id = a.target_id AND c.component = 'INSTRUMENT'
+                    WHERE a.ledger_id = :ledger AND a.instrument_id = :instrument AND a.target_kind = 'INSTRUMENT' AND m.trade_date <= :day)
                 """).param("ledger", ledger).param("instrument", instrument).param("day", end).query(Boolean.class).single();
+    }
+
+    boolean hasUndatedTrade(UUID ledger, long instrument) {
+        return jdbc.sql("""
+                SELECT EXISTS (SELECT 1 FROM ledger_instrument_movement m JOIN ledger_replay_operation o ON o.id = m.operation_id
+                    JOIN ledger_effect_time t ON t.operation_id = o.id AND t.component = 'INSTRUMENT'
+                    WHERE o.ledger_id = :ledger AND m.instrument_id = :instrument AND t.effect_day IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM ledger_broker_cancellation c WHERE c.operation_id = o.id AND c.component = 'INSTRUMENT'))
+                """).param("ledger", ledger).param("instrument", instrument).query(Boolean.class).single();
     }
 
     boolean hasActivePositionAdjustment(UUID ledger, long instrument, LocalDate end) {
@@ -320,7 +334,7 @@ class ManualLedgerRepository {
     boolean hasSaleOnOrAfter(UUID ledgerId, long instrumentId, LocalDate day) {
         return jdbc.sql("""
                 SELECT EXISTS (
-                    SELECT 1 FROM ledger_operation op
+                    SELECT 1 FROM ledger_replay_operation op
                     JOIN ledger_instrument_movement movement ON movement.operation_id = op.id
                     WHERE op.ledger_id = :ledger AND movement.instrument_id = :instrument
                         AND op.kind = 'SELL' AND movement.trade_date >= :day
@@ -337,15 +351,21 @@ class ManualLedgerRepository {
                         AND d.conflicting_component = 'CASH') AS cash_disputed,
                     op.kind = 'BUY' AND EXISTS (SELECT 1 FROM ledger_broker_decision d WHERE d.operation_id = op.id
                         AND d.conflicting_component = 'FEE') AS fee_disputed,
-                    cash.amount, fee.currency AS fee_currency, fee.amount AS fee_amount, fee.treatment
-                FROM ledger_operation op
+                    EXISTS (SELECT 1 FROM ledger_broker_cancellation r WHERE r.operation_id = op.id AND r.component = 'CASH') AS cash_canceled,
+                    EXISTS (SELECT 1 FROM ledger_broker_cancellation r WHERE r.operation_id = op.id AND r.component = 'FEE') AS fee_canceled,
+                    cash.amount, fee.currency AS fee_currency, fee.amount AS fee_amount, fee.treatment,
+                    t.time_role, t.granularity, t.original_text, t.comparison_clock, t.basis
+                FROM ledger_replay_operation op
                 JOIN ledger_instrument_movement movement ON movement.operation_id = op.id
                 JOIN ledger_cash_movement cash ON cash.operation_id = op.id
                 LEFT JOIN ledger_fee fee ON fee.operation_id = op.id
+                LEFT JOIN ledger_effect_time t ON t.operation_id = op.id AND t.component = 'INSTRUMENT'
                 LEFT JOIN ledger_active_position_adjustment a ON a.ledger_id = op.ledger_id
                     AND a.instrument_id = movement.instrument_id AND a.target_id = op.id AND a.target_kind = 'INSTRUMENT'
                 WHERE op.ledger_id = :ledger AND movement.instrument_id = :instrument
                     AND op.kind IN ('BUY', 'SELL')
+                    AND (t.operation_id IS NULL OR t.effect_day IS NOT NULL)
+                    AND NOT EXISTS (SELECT 1 FROM ledger_broker_cancellation r WHERE r.operation_id = op.id AND r.component = 'INSTRUMENT')
                 ORDER BY movement.trade_date
                 """).param("ledger", ledgerId).param("instrument", instrumentId)
                 .query((rs, row) -> new TradeFact("BUY".equals(rs.getString("kind")),
@@ -353,13 +373,18 @@ class ManualLedgerRepository {
                         rs.getString("price_currency"), rs.getString("currency"),
                         rs.getBigDecimal("amount"), rs.getString("fee_currency"), rs.getBigDecimal("fee_amount"),
                         FeeTreatment.INCLUDED_IN_CASH.name().equals(rs.getString("treatment")), rs.getBoolean("adjusted"),
-                        rs.getBoolean("cash_disputed"), rs.getBoolean("fee_disputed")))
+                        rs.getBoolean("cash_disputed"), rs.getBoolean("fee_disputed"), rs.getBoolean("cash_canceled"), rs.getBoolean("fee_canceled"),
+                        rs.getString("time_role") == null ? null : new LedgerEffectTime(
+                                LedgerEffectTime.Role.valueOf(rs.getString("time_role")),
+                                LedgerEffectTime.Granularity.valueOf(rs.getString("granularity")), rs.getString("original_text"),
+                                rs.getString("comparison_clock"), rs.getString("basis"), true)))
                 .list();
     }
 
     record TradeFact(boolean isPurchase, LocalDate tradeDate, BigDecimal quantity, String priceCurrency,
                      String cashCurrency, BigDecimal cashAmount, String feeCurrency, BigDecimal feeAmount,
-                     boolean feeIncluded, boolean adjusted, boolean cashDisputed, boolean feeDisputed) {
+                     boolean feeIncluded, boolean adjusted, boolean cashDisputed, boolean feeDisputed,
+                     boolean cashCanceled, boolean feeCanceled, LedgerEffectTime executionTime) {
         TradeFact {
             if (quantity.signum() != (isPurchase ? 1 : -1) || cashAmount.signum() != (isPurchase ? -1 : 1)) {
                 throw new IllegalStateException("Manual trade kind conflicts with its recorded movement");
@@ -370,8 +395,8 @@ class ManualLedgerRepository {
     Map<String, BigDecimal> cashTotals(UUID ledgerId, LocalDate asOf) {
         return jdbc.sql("""
                 SELECT m.currency, sum(m.amount) AS total
-                FROM ledger_monetary_component m JOIN ledger_operation o ON o.id = m.operation_id
-                WHERE o.ledger_id = :ledger AND m.cash_effect AND m.cash_date <= :asOf
+                FROM ledger_replay_monetary_component m JOIN ledger_operation o ON o.id = m.operation_id
+                WHERE o.ledger_id = :ledger AND m.cash_effect AND NOT m.disputed AND NOT m.undated AND m.cash_date <= :asOf
                 GROUP BY m.currency
                 """).param("ledger", ledgerId).param("asOf", asOf).query((rs, row) ->
                         Map.entry(rs.getString("currency"), rs.getBigDecimal("total"))).list().stream()
