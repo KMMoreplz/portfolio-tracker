@@ -1,5 +1,7 @@
 package com.mikhail.portfolio.ledger;
 
+import com.mikhail.portfolio.ledger.BrokerLedgerService.HistoryGap;
+import com.mikhail.portfolio.ledger.ManualLedgerPosition.InsufficientHoldings;
 import com.mikhail.portfolio.ledger.ManualLedgerPosition.InconsistentHistory;
 import com.mikhail.portfolio.ledger.ManualLedgerRepository.BondFact;
 import org.springframework.transaction.annotation.Isolation;
@@ -26,8 +28,11 @@ public class ManualLedgerService {
     private static final LocalDate MAX_DATE = LocalDate.of(5874897, 12, 31);
     private final ManualLedgerRepository repository;
 
-    public ManualLedgerService(ManualLedgerRepository repository) {
+    private final LedgerHistoryGaps historyGaps;
+
+    public ManualLedgerService(ManualLedgerRepository repository, LedgerHistoryGaps historyGaps) {
         this.repository = repository;
+        this.historyGaps = historyGaps;
     }
 
     public record Account(UUID accountId, UUID ledgerId) {}
@@ -560,7 +565,8 @@ public class ManualLedgerService {
         }
     }
 
-    @Transactional(readOnly = true)
+    // Opening and movements are read separately and can be committed together.
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public BondPosition bondPosition(long ownerId, UUID accountId, long instrumentId, LocalDate asOf) {
         validateDate(asOf, "Bond position needs an as-of date");
         UUID ledgerId = ownedLedger(ownerId, accountId);
@@ -743,7 +749,7 @@ public class ManualLedgerService {
     public enum QuantityStatus { ESTABLISHED, PARTIAL_HISTORY, BEFORE_OPENING, CONFLICT }
 
     public record PositionSnapshot(LocalDate asOf, String status, QuantityStatus quantityStatus,
-                                   ManualLedgerPosition position) {}
+                                   ManualLedgerPosition position, String incompletenessReason, List<HistoryGap> incompleteness) {}
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public PositionSnapshot positionSnapshot(long owner, UUID account, long instrument, LocalDate asOf) {
@@ -753,10 +759,13 @@ public class ManualLedgerService {
         requirePositionInstrument(instrument);
         var opening = repository.opening(ledger, instrument);
         if (opening.filter(o -> asOf.isBefore(o.asOf())).isPresent()) {
-            return new PositionSnapshot(asOf, "BEFORE_OPENING", QuantityStatus.BEFORE_OPENING, null);
+            return new PositionSnapshot(asOf, "BEFORE_OPENING", QuantityStatus.BEFORE_OPENING, null, null, List.of());
         }
+        // The independently established opening on its own day does not depend on unresolved movements.
+        var gaps = scope.broker() && opening.filter(o -> asOf.equals(o.asOf())).isEmpty()
+                ? historyGaps.position(ledger, instrument, asOf) : List.<HistoryGap>of();
         if (repository.hasPositionConflict(ledger, instrument, asOf)) {
-            return new PositionSnapshot(asOf, "CONFLICT", QuantityStatus.CONFLICT, null);
+            return new PositionSnapshot(asOf, "CONFLICT", QuantityStatus.CONFLICT, null, null, gaps);
         }
         boolean undated = repository.hasUndatedTrade(ledger, instrument);
         // A binding proves ownership, not coverage. An opening establishes this instrument only on its own day.
@@ -764,7 +773,7 @@ public class ManualLedgerService {
                 ? QuantityStatus.PARTIAL_HISTORY : QuantityStatus.ESTABLISHED;
         if (completeness == QuantityStatus.PARTIAL_HISTORY && opening.isEmpty()
                 && !repository.hasPositionFacts(ledger, instrument, asOf)) {
-            return new PositionSnapshot(asOf, undated ? "DATE_PARTIAL" : "PARTIAL_HISTORY", completeness, null);
+            return new PositionSnapshot(asOf, undated ? "DATE_PARTIAL" : "PARTIAL_HISTORY", completeness, null, null, gaps);
         }
         try {
             var replay = replayPosition(ledger, instrument, asOf);
@@ -772,20 +781,25 @@ public class ManualLedgerService {
             if (undated) {
                 // Known movements still give a subtotal; an unplaced trade may change all retained cost.
                 return new PositionSnapshot(asOf, "DATE_PARTIAL", completeness,
-                        new ManualLedgerPosition(projection.quantity(), Optional.empty(), projection.basisDisputed()));
+                        new ManualLedgerPosition(projection.quantity(), Optional.empty(), projection.basisDisputed()), null, gaps);
             }
             if (replay.orderPartial()) {
-                return new PositionSnapshot(asOf, "ORDER_PARTIAL", QuantityStatus.PARTIAL_HISTORY, projection);
+                return new PositionSnapshot(asOf, "ORDER_PARTIAL", QuantityStatus.PARTIAL_HISTORY, projection, null, gaps);
             }
             var status = projection.basisDisputed() ? "BASIS_CONFLICT"
                     : repository.hasActivePositionAdjustment(ledger, instrument, asOf) ? "MANUAL_ADJUSTMENT"
                     : completeness == QuantityStatus.PARTIAL_HISTORY ? "PARTIAL_HISTORY" : "CONFIRMED_FACTS_ONLY";
-            return new PositionSnapshot(asOf, status, completeness, projection);
+            return new PositionSnapshot(asOf, status, completeness, projection, null, gaps);
         } catch (InconsistentHistory inconsistentHistory) {
             // A dated sale unsupported by the dated subset may be covered by an execution with an unresolved day.
-            if (undated) return new PositionSnapshot(asOf, "DATE_PARTIAL", completeness, null);
+            if (undated) return new PositionSnapshot(asOf, "DATE_PARTIAL", completeness, null, null, gaps);
+            if (inconsistentHistory instanceof InsufficientHoldings && scope.broker()
+                    && completeness == QuantityStatus.PARTIAL_HISTORY) {
+                // A failed prefix of the known facts does not prove a negative broker holding.
+                return new PositionSnapshot(asOf, "PARTIAL_HISTORY", completeness, null, "INSUFFICIENT_HOLDING_HISTORY", gaps);
+            }
             // Withdrawal of a manual assertion must not manufacture a quantity for now-inconsistent history.
-            return new PositionSnapshot(asOf, "CONFLICT", QuantityStatus.CONFLICT, null);
+            return new PositionSnapshot(asOf, "CONFLICT", QuantityStatus.CONFLICT, null, null, gaps);
         }
     }
 

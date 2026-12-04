@@ -36,19 +36,32 @@ public class SecurityConfig {
     }
 
     @Bean
-    SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+    SecurityFilterChain securityFilterChain(HttpSecurity http, org.springframework.core.env.Environment env) throws Exception {
+        boolean demo = env.matchesProfiles("ledger-demo") || (env.matchesProfiles("test")
+                && env.getProperty("app.ledger-demo.enabled", Boolean.class, false));
         http
                 .csrf(csrf -> csrf.disable())
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
-                .authorizeHttpRequests(auth -> auth
-                        .requestMatchers(HttpMethod.POST, "/api/auth/register", "/api/auth/login").permitAll()
+                .authorizeHttpRequests(auth -> {
+                    if (demo) {
+                        auth.dispatcherTypeMatchers(jakarta.servlet.DispatcherType.ERROR).permitAll()
+                                .requestMatchers(HttpMethod.POST, "/api/auth/login").permitAll()
+                                .requestMatchers(HttpMethod.GET, "/api/ledger-demo", "/api/ledger-demo/accounts/*/cash",
+                                        "/api/ledger-accounts/*/positions/*", "/api/ledger-accounts/*/cash",
+                                        "/api/ledger-accounts/*/operations/*/revisions").authenticated()
+                                .requestMatchers(HttpMethod.POST, "/api/ledger-accounts/*/operations/*/revisions").authenticated()
+                                .anyRequest().denyAll();
+                        return;
+                    }
+                    auth.requestMatchers(HttpMethod.POST, "/api/auth/register", "/api/auth/login").permitAll()
                         // The Telegram workload interceptor requires its own key on these exact routes.
                         .requestMatchers(HttpMethod.POST, "/api/telegram/link", "/api/telegram/result",
                                 "/api/telegram/resume", "/api/telegram/unlink", "/api/telegram/cancel").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/telegram/portfolios", "/api/telegram/settings",
                                 "/api/telegram/portfolios/*/metrics", "/api/telegram/portfolios/*/dividend-calendar").permitAll()
                         .requestMatchers("/", "/app.js", "/styles.css", "/favicon.ico", "/error").permitAll()
-                        .anyRequest().authenticated())
+                        .anyRequest().authenticated();
+                })
                 .exceptionHandling(ex -> ex
                         .authenticationEntryPoint(authenticationEntryPoint)
                         .accessDeniedHandler(accessDeniedHandler))

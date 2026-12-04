@@ -1,0 +1,18 @@
+spring:
+  datasource:
+    url: jdbc:postgresql://db:5432/portfolio_ledger_demo
+    username: portfolio_runtime
+    password: ${DEMO_RUNTIME_PASSWORD:}
+  flyway:
+    url: jdbc:postgresql://db:5432/portfolio_ledger_demo
+    user: portfolio_migrator
+    password: ${DEMO_MIGRATOR_PASSWORD:}
+    schemas: public
+    default-schema: public
+    create-schemas: false
+    locations: classpath:db/migration,classpath:db/roles
+app:
+  market-data:
+    base-url: ""
+notifications:
+  webhook-url: ""

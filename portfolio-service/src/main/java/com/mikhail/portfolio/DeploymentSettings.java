@@ -19,8 +19,8 @@ class DeploymentSettings {
 
     private static void validate(Environment env) {
         String[] profiles = env.getActiveProfiles();
-        if (profiles.length != 1 || !Set.of("dev", "test", "prod").contains(profiles[0])) {
-            throw invalid("spring.profiles.active", "select exactly one of dev, test, prod");
+        if (profiles.length != 1 || !Set.of("dev", "test", "prod", "ledger-demo").contains(profiles[0])) {
+            throw invalid("spring.profiles.active", "select exactly one of dev, test, prod, ledger-demo");
         }
         String profile = profiles[0];
         if (profile.equals("prod")) {
@@ -34,6 +34,14 @@ class DeploymentSettings {
         if (!Boolean.TRUE.equals(env.getProperty("spring.flyway.enabled", Boolean.class))) {
             throw invalid("spring.flyway.enabled", "migrations are required");
         }
+        if (profile.equals("ledger-demo")) {
+            if (!url.equals("jdbc:postgresql://db:5432/portfolio_ledger_demo")) {
+                throw invalid("spring.datasource.url", "ledger-demo requires its private Compose database");
+            }
+            for (String endpoint : Set.of("notifications.webhook-url", "app.market-data.base-url")) {
+                if (!value(env, endpoint).isBlank()) throw invalid(endpoint, "must be empty in ledger-demo");
+            }
+        }
         if (profile.equals("test")) {
             if (!url.matches("jdbc:postgresql://(?:localhost|127\\.0\\.0\\.1|\\[::1\\]):\\d+/test(?:\\?loggerLevel=OFF)?")) {
                 throw invalid("spring.datasource.url", "test requires an isolated PostgreSQL test database on loopback");
@@ -45,7 +53,8 @@ class DeploymentSettings {
                 throw invalid("spring.flyway", "test Flyway must use the isolated test datasource");
             }
         } else {
-            if (!url.matches("jdbc:postgresql://(?:[A-Za-z0-9_.-]+|\\[[0-9A-Fa-f:]+\\])(?::[0-9]+)?/portfolio_" + profile)) {
+            String expectedDatabase = profile.equals("ledger-demo") ? "ledger_demo" : profile;
+            if (!url.matches("jdbc:postgresql://(?:[A-Za-z0-9_.-]+|\\[[0-9A-Fa-f:]+\\])(?::[0-9]+)?/portfolio_" + expectedDatabase)) {
                 throw invalid("PORTFOLIO_DB_URL (spring.datasource.url)", "must name the database for the active profile");
             }
             if (!url.equals(value(env, "spring.flyway.url"))) {

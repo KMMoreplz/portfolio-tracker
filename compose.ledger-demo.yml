@@ -1,0 +1,75 @@
+# Standalone: never merge with docker-compose*.yml.
+name: portfolio-e26-demo
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: portfolio_ledger_demo
+      POSTGRES_PASSWORD: ledger-demo-admin-only
+      PORTFOLIO_RUNTIME_PASSWORD: ledger-demo-runtime-only
+      PORTFOLIO_MIGRATOR_PASSWORD: ledger-demo-migrator-only
+      MARKET_RUNTIME_PASSWORD: ledger-demo-unused-market-runtime
+      MARKET_MIGRATOR_PASSWORD: ledger-demo-unused-market-migrator
+    volumes:
+      - database:/var/lib/postgresql/data
+      - type: bind
+        source: ./infra/postgres/10-bootstrap.sh
+        target: /docker-entrypoint-initdb.d/10-bootstrap.sh
+        read_only: true
+        bind: {create_host_path: false}
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres, -d, portfolio_ledger_demo]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    networks: [isolated]
+  portfolio-service:
+    image: eclipse-temurin:25-jre
+    environment:
+      SPRING_PROFILES_ACTIVE: ledger-demo
+      DEMO_RUNTIME_PASSWORD: ledger-demo-runtime-only
+      DEMO_MIGRATOR_PASSWORD: ledger-demo-migrator-only
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - |
+        JWT_SECRET=$$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+        test "$${#JWT_SECRET}" -eq 64
+        export JWT_SECRET
+        exec java -jar /demo/app.jar
+    volumes:
+      - type: bind
+        source: ./portfolio-service/target/portfolio-service-0.1.0.jar
+        target: /demo/app.jar
+        read_only: true
+        bind: {create_host_path: false}
+    depends_on:
+      db: {condition: service_healthy}
+    networks: [isolated]
+  proxy:
+    image: nginx:1.27-alpine
+    entrypoint: [nginx, -g, 'daemon off;']
+    ports:
+      - target: 8080
+        host_ip: 127.0.0.1
+    volumes:
+      - type: bind
+        source: ./infra/ledger-demo/nginx.conf
+        target: /etc/nginx/conf.d/default.conf
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./frontend/dist/ledger-demo
+        target: /usr/share/nginx/html
+        read_only: true
+        bind: {create_host_path: false}
+    networks: [isolated, ingress]
+networks:
+  isolated:
+    internal: true
+  # Only the proxy joins this bridge. Docker Desktop does not publish ports on internal-only containers.
+  ingress:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+volumes:
+  database:

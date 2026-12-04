@@ -1,5 +1,6 @@
 package com.mikhail.portfolio.ledger;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.mikhail.portfolio.ledger.BrokerLedgerObservationStore.ExternalRef;
 import com.mikhail.portfolio.ledger.ManualLedgerService.BondTrade;
 import com.mikhail.portfolio.ledger.ManualLedgerService.Cash;
@@ -12,6 +13,7 @@ import com.mikhail.portfolio.ledger.ManualLedgerService.StandaloneCashKind;
 import com.mikhail.portfolio.ledger.ManualLedgerService.Target;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.ObjectMapper;
 
@@ -37,14 +39,16 @@ public class BrokerLedgerService {
     private final ManualLedgerRepository repository;
     private final ManualLedgerService postings;
     private final LedgerReplayRepository replay;
+    private final LedgerHistoryGaps historyGaps;
     private final ObjectMapper json;
 
     public BrokerLedgerService(JdbcClient jdbc, ManualLedgerRepository repository, ManualLedgerService postings,
-                               LedgerReplayRepository replay, ObjectMapper json) {
+                               LedgerReplayRepository replay, LedgerHistoryGaps historyGaps, ObjectMapper json) {
         this.jdbc = jdbc;
         this.repository = repository;
         this.postings = postings;
         this.replay = replay;
+        this.historyGaps = historyGaps;
         this.json = json;
     }
 
@@ -90,7 +94,24 @@ public class BrokerLedgerService {
         }
     }
 
-    public record Review(Evidence evidence, Status status, UUID operationId, OffsetDateTime decidedAt, Component conflictingComponent) {}
+    public enum GapReason { UNSUPPORTED_ACTION, AMBIGUOUS_LINK, INCOMPLETE_EVIDENCE }
+    public record HistoryGap(UUID decisionId, GapReason reason) {}
+
+    /** At most one affected projection per assessment. A lower bound is not a posted date. */
+    public record ReviewScope(String currency, Long instrumentId, LocalDate affectedFrom, List<UUID> candidateOperationIds) {
+        public ReviewScope {
+            if ((currency == null) == (instrumentId == null) || (currency != null && !currency.matches("[A-Z]{3}"))
+                    || (instrumentId != null && instrumentId <= 0)) {
+                throw new IllegalArgumentException("Specify one proved affected currency or instrument");
+            }
+            if (affectedFrom != null) ManualLedgerService.validateDate(affectedFrom, "Invalid assessment date bound");
+            candidateOperationIds = candidateOperationIds.stream().distinct().sorted().toList();
+        }
+    }
+
+    public record Review(Evidence evidence, Status status, UUID operationId, OffsetDateTime decidedAt, Component conflictingComponent,
+                         @JsonInclude(JsonInclude.Include.NON_NULL) ReviewScope affectedScope,
+                         @JsonInclude(JsonInclude.Include.NON_NULL) UUID resolvesDecisionId) {}
     public record DatedEvidence(LedgerEffectTime time, LocalDate effectDay, String reportZone, String zoneRulesVersion) {}
     public enum CancellationScope { ORDER_REMAINDER, CONFIRMED_COMPONENT }
     public record BrokerCancellation(UUID decisionId, UUID observationId, CancellationScope scope, Component component,
@@ -99,7 +120,8 @@ public class BrokerLedgerService {
                                     List<Origin> origins, List<Review> decisions, Map<Component, DatedEvidence> timing,
                                     List<BrokerCancellation> cancellations) {}
     public enum CashStatus { CONFIRMED_FACTS_ONLY, PARTIAL, CONFLICT }
-    public record CurrencyCash(CashStatus status, String confirmedSubtotal, String confirmedTotal) {}
+    public record CurrencyCash(CashStatus status, String confirmedSubtotal, String confirmedTotal,
+                               @JsonInclude(JsonInclude.Include.NON_EMPTY) List<HistoryGap> incompleteness) {}
     public record CashSnapshot(LocalDate asOf, CashStatus status, Map<String, CurrencyCash> currencies) {}
     private record Prior(UUID operationId, String hash) {}
     private record Application(String factType, Fact fact, List<Origin> origins) {}
@@ -108,6 +130,7 @@ public class BrokerLedgerService {
     private record TimeEntry(Component component, LedgerEffectTime time) {}
     private record TimedFingerprint(Fingerprint base, List<TimeEntry> timing) {}
     private record CancellationFingerprint(Evidence evidence, UUID operation, CancellationScope scope, Component component, UUID origin) {}
+    private record AssessmentFingerprint(Evidence evidence, Status status, ReviewScope scope, UUID operation, UUID resolvesDecision) {}
 
     @Transactional
     public UUID confirm(long ownerId, UUID accountId, Evidence evidence, Fact fact, List<Origin> origins) {
@@ -206,6 +229,41 @@ public class BrokerLedgerService {
         return recordReview(ledgerId, evidence, status, existingOperation, target);
     }
 
+    /** A trusted assessment can locate a gap without establishing a fact, a date, or a disputed accepted component. */
+    @Transactional
+    public UUID reviewUnresolved(long ownerId, UUID accountId, Evidence evidence, Status status, String currency,
+                                 Long instrumentId, LocalDate affectedFrom, List<UUID> candidates) {
+        Objects.requireNonNull(status, "Review status is required");
+        if (status == Status.CONFIRMED || (!candidates.isEmpty() && status != Status.CONFLICT)) {
+            throw new IllegalArgumentException("Only unresolved identity assessments may name possible matches");
+        }
+        var scope = new ReviewScope(currency, instrumentId, affectedFrom, candidates);
+        var ledger = requireBrokerJournal(ownerId, accountId);
+        repository.lockTrades(ledger);
+        var hash = fingerprint(new AssessmentFingerprint(evidence, status, scope, null, null));
+        if (prior(ledger, evidence.decisionId(), hash).isEmpty()) {
+            requireObservation(ledger, evidence.observationId());
+            insertDecision(ledger, evidence, status, null, hash, null, null, scope, null);
+        }
+        return evidence.decisionId();
+    }
+
+    /** A new proven identity can close one assessment while its original evidence and candidates remain in history. */
+    @Transactional
+    public UUID resolveUncertainty(long ownerId, UUID accountId, Evidence evidence, UUID operation, UUID assessment) {
+        Objects.requireNonNull(operation, "A confirmed resolution requires a local operation");
+        Objects.requireNonNull(assessment, "A resolution requires an unresolved assessment");
+        var ledger = requireBrokerJournal(ownerId, accountId);
+        repository.lockTrades(ledger);
+        var hash = fingerprint(new AssessmentFingerprint(evidence, Status.CONFIRMED, null, operation, assessment));
+        if (prior(ledger, evidence.decisionId(), hash).isEmpty()) {
+            requireObservation(ledger, evidence.observationId());
+            historyGaps.requireResolutionInScope(ledger, assessment, operation);
+            insertDecision(ledger, evidence, Status.CONFIRMED, operation, hash, null, null, null, assessment);
+        }
+        return evidence.decisionId();
+    }
+
     /** Use when evidence proves an accepted component is in dispute, not merely when an unverified claim disagrees. */
     @Transactional
     public UUID reviewComponentConflict(long ownerId, UUID accountId, Evidence evidence, UUID operation, Component component) {
@@ -257,7 +315,8 @@ public class BrokerLedgerService {
     @Transactional(readOnly = true)
     public Optional<Review> reviewDetails(long ownerId, UUID accountId, UUID decisionId) {
         return jdbc.sql("""
-                SELECT d.id, d.observation_id, d.status, d.basis, d.operation_id, d.decided_at, d.conflicting_component
+                SELECT d.id, d.observation_id, d.status, d.basis, d.operation_id, d.decided_at, d.conflicting_component,
+                    d.gap_currency, d.gap_instrument_id, d.gap_from, d.candidate_operations, d.resolves_gap_id
                 FROM ledger_broker_decision d JOIN account_ledger l ON l.id = d.ledger_id
                 JOIN ledger_account a ON a.id = l.account_id
                 WHERE a.owner_id = :owner AND a.id = :account AND d.id = :id
@@ -265,11 +324,13 @@ public class BrokerLedgerService {
                 .query((rs, row) -> new Review(new Evidence(rs.getObject("id", UUID.class),
                         rs.getObject("observation_id", UUID.class), rs.getString("basis"), List.of()),
                         Status.valueOf(rs.getString("status")), rs.getObject("operation_id", UUID.class),
-                        rs.getObject("decided_at", OffsetDateTime.class), component(rs.getString("conflicting_component"))))
+                        rs.getObject("decided_at", OffsetDateTime.class), component(rs.getString("conflicting_component")),
+                        LedgerHistoryGaps.scopeOf(rs), rs.getObject("resolves_gap_id", UUID.class)))
                 .optional().map(this::withLinks);
     }
 
-    @Transactional(readOnly = true)
+    // A cancellation and its decision must come from the same committed snapshot.
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public Optional<OperationEvidence> operationEvidence(long ownerId, UUID accountId, UUID operationId) {
         var header = jdbc.sql("""
                 SELECT o.source, o.status, o.kind FROM ledger_operation o JOIN account_ledger l ON l.id = o.ledger_id
@@ -285,12 +346,13 @@ public class BrokerLedgerService {
                     rs.getObject("observation_id", UUID.class), OriginMode.valueOf(rs.getString("mode")),
                     rs.getString("source_field"), rs.getString("rule_version"), rs.getString("inputs"))).list();
             var decisions = jdbc.sql("""
-                    SELECT id, observation_id, status, basis, decided_at, conflicting_component FROM ledger_broker_decision
+                    SELECT id, observation_id, status, basis, decided_at, conflicting_component, resolves_gap_id FROM ledger_broker_decision
                     WHERE operation_id = :id ORDER BY decided_at, id
                     """).param("id", operationId).query((rs, row) -> new Review(new Evidence(rs.getObject("id", UUID.class),
                     rs.getObject("observation_id", UUID.class), rs.getString("basis"), List.of()),
                     Status.valueOf(rs.getString("status")), operationId,
-                    rs.getObject("decided_at", OffsetDateTime.class), component(rs.getString("conflicting_component"))))
+                    rs.getObject("decided_at", OffsetDateTime.class), component(rs.getString("conflicting_component")),
+                    null, rs.getObject("resolves_gap_id", UUID.class)))
                     .list().stream().map(this::withLinks).toList();
             var status = decisions.stream().anyMatch(decision -> decision.conflictingComponent() != null)
                     ? Status.CONFLICT.name() : operation.recordedStatus();
@@ -300,24 +362,25 @@ public class BrokerLedgerService {
     }
 
     /** Strict internal reader: consumers that can represent incomplete values should use cashSnapshot. */
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public Map<String, BigDecimal> confirmedCash(long ownerId, UUID accountId, LocalDate asOf) {
         var snapshot = cashSnapshot(ownerId, accountId, asOf);
         if (snapshot.status() == CashStatus.CONFLICT) {
             throw new IllegalStateException("Confirmed cash is unavailable for the slice because of a component conflict");
         }
         if (snapshot.status() == CashStatus.PARTIAL) {
-            throw new IllegalStateException("Confirmed cash is unavailable for the slice because a booking day is not established");
+            throw new IllegalStateException("Confirmed cash is unavailable for the slice because booking evidence is incomplete");
         }
         return snapshot.currencies().entrySet().stream().collect(Collectors.toUnmodifiableMap(Map.Entry::getKey,
                 row -> new BigDecimal(row.getValue().confirmedTotal())));
     }
 
     /** Reports proven money only. A currency affected by a conflict has no confirmed total. */
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public CashSnapshot cashSnapshot(long ownerId, UUID accountId, LocalDate asOf) {
         ManualLedgerService.validateDate(asOf, "Cash snapshot requires a cutoff date");
         var ledgerId = requireBrokerJournal(ownerId, accountId);
+        var gaps = historyGaps.cash(ledgerId, asOf);
         var currencies = jdbc.sql("""
                 SELECT m.currency, bool_or(m.disputed) AS disputed, bool_or(m.undated) AS undated,
                     sum(m.amount) FILTER (WHERE NOT m.disputed AND NOT m.undated) AS subtotal
@@ -327,15 +390,17 @@ public class BrokerLedgerService {
                 """).param("ledger", ledgerId).param("asOf", asOf).query((rs, row) -> {
                     var subtotal = rs.getBigDecimal("subtotal");
                     var known = subtotal == null ? null : subtotal.stripTrailingZeros().toPlainString();
+                    var currency = rs.getString("currency");
+                    var reasons = gaps.getOrDefault(currency, List.of());
                     var state = rs.getBoolean("disputed") ? CashStatus.CONFLICT
-                            : rs.getBoolean("undated") ? CashStatus.PARTIAL : CashStatus.CONFIRMED_FACTS_ONLY;
-                    var cash = new CurrencyCash(state, known, state == CashStatus.CONFIRMED_FACTS_ONLY ? known : null);
-                    return Map.entry(rs.getString("currency"), cash);
-                }).list().stream().collect(Collectors.toUnmodifiableMap(Map.Entry::getKey, Map.Entry::getValue));
+                            : (rs.getBoolean("undated") || !reasons.isEmpty()) ? CashStatus.PARTIAL : CashStatus.CONFIRMED_FACTS_ONLY;
+                    return Map.entry(currency, new CurrencyCash(state, known, state == CashStatus.CONFIRMED_FACTS_ONLY ? known : null, reasons));
+                }).list().stream().collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
+        gaps.forEach((currency, reasons) -> currencies.putIfAbsent(currency, new CurrencyCash(CashStatus.PARTIAL, null, null, reasons)));
         var status = currencies.values().stream().anyMatch(cash -> cash.status() == CashStatus.CONFLICT)
                 ? CashStatus.CONFLICT : currencies.values().stream().anyMatch(cash -> cash.status() == CashStatus.PARTIAL)
                 ? CashStatus.PARTIAL : CashStatus.CONFIRMED_FACTS_ONLY;
-        return new CashSnapshot(asOf, status, currencies);
+        return new CashSnapshot(asOf, status, Map.copyOf(currencies));
     }
 
     private static Component component(String value) {
@@ -347,7 +412,8 @@ public class BrokerLedgerService {
         var links = jdbc.sql("SELECT id_role, external_id FROM ledger_external_link WHERE decision_id = :id")
                 .param("id", evidence.decisionId()).query((rs, row) -> new ExternalRef(rs.getString(1), rs.getString(2))).list();
         return new Review(new Evidence(evidence.decisionId(), evidence.observationId(), evidence.basis(), links),
-                review.status(), review.operationId(), review.decidedAt(), review.conflictingComponent());
+                review.status(), review.operationId(), review.decidedAt(), review.conflictingComponent(),
+                review.affectedScope(), review.resolvesDecisionId());
     }
 
     private UUID requireBrokerJournal(long owner, UUID account) {
@@ -377,13 +443,23 @@ public class BrokerLedgerService {
 
     private void insertDecision(UUID ledger, Evidence evidence, Status status, UUID operation, String hash,
                                 String applicationHash, Component target) {
+        insertDecision(ledger, evidence, status, operation, hash, applicationHash, target, null, null);
+    }
+
+    private void insertDecision(UUID ledger, Evidence evidence, Status status, UUID operation, String hash,
+                                String applicationHash, Component target, ReviewScope scope, UUID resolvesDecisionId) {
+        var candidates = scope == null ? "{}" : scope.candidateOperationIds().stream().map(UUID::toString)
+                .collect(Collectors.joining(",", "{", "}"));
         jdbc.sql("""
                 INSERT INTO ledger_broker_decision (id, ledger_id, observation_id, operation_id, status, basis, request_sha256,
-                    application_sha256, conflicting_component)
-                VALUES (:id, :ledger, :observation, :op, :status, :basis, :sha256, :application, :target)
+                    application_sha256, conflicting_component, gap_currency, gap_instrument_id, gap_from, candidate_operations, resolves_gap_id)
+                VALUES (:id, :ledger, :observation, :op, :status, :basis, :sha256, :application, :target, :currency, :instrument,
+                    :gapFrom, CAST(:candidates AS uuid[]), :resolves)
                 """).param("id", evidence.decisionId()).param("ledger", ledger).param("observation", evidence.observationId())
                 .param("op", operation).param("status", status.name()).param("basis", evidence.basis()).param("sha256", hash)
-                .param("application", applicationHash).param("target", target == null ? null : target.name()).update();
+                .param("application", applicationHash).param("target", target == null ? null : target.name())
+                .param("currency", scope == null ? null : scope.currency()).param("instrument", scope == null ? null : scope.instrumentId())
+                .param("gapFrom", scope == null ? null : scope.affectedFrom()).param("candidates", candidates).param("resolves", resolvesDecisionId).update();
         for (var link : evidence.links()) {
             jdbc.sql("""
                     INSERT INTO ledger_external_link (decision_id, observation_id, id_role, external_id)
