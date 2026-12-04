@@ -1,6 +1,8 @@
 package com.mikhail.portfolio.web;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.mikhail.portfolio.error.InvalidCredentialsException;
+import com.mikhail.portfolio.ledger.BrokerLedgerService.HistoryGap;
 import com.mikhail.portfolio.ledger.ManualLedgerPosition;
 import com.mikhail.portfolio.ledger.ManualLedgerService;
 import com.mikhail.portfolio.ledger.ManualLedgerService.OpeningPosition;
@@ -56,7 +58,8 @@ public class LedgerPositionController {
             boolean established = snapshot.quantityStatus() == ManualLedgerService.QuantityStatus.ESTABLISHED;
             return new PositionView(snapshot.asOf(), snapshot.status(), snapshot.quantityStatus(),
                     established ? quantity : null, established ? basis : null,
-                    established ? null : quantity, established ? null : basis);
+                    established ? null : quantity, established ? null : basis,
+                    snapshot.incompletenessReason(), snapshot.incompleteness());
         });
     }
 
@@ -90,7 +93,9 @@ public class LedgerPositionController {
 
     public record PositionEvent(UUID eventId) {}
     public record PositionView(LocalDate asOf, String status, ManualLedgerService.QuantityStatus quantityStatus,
-                               String quantity, PositionBasis basis, String confirmedQuantity, PositionBasis confirmedBasis) {}
+                               String quantity, PositionBasis basis, String confirmedQuantity, PositionBasis confirmedBasis,
+                               @JsonInclude(JsonInclude.Include.NON_NULL) String incompletenessReason,
+                               @JsonInclude(JsonInclude.Include.NON_EMPTY) List<HistoryGap> incompleteness) {}
     public record PositionEvents(OpeningView opening, List<AdjustmentView> adjustments) {}
     public record OpeningView(UUID id, LocalDate asOf, String quantity, String provenance, Money cost, boolean bond, Money bondNominal) {}
     public record Money(String currency, String amount) {}

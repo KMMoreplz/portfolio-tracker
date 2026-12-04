@@ -13,9 +13,15 @@ public record ManualLedgerPosition(BigDecimal quantity, Optional<Basis> basis, b
         this(quantity, basis, false);
     }
 
-    static final class InconsistentHistory extends IllegalStateException {
+    static class InconsistentHistory extends IllegalStateException {
         InconsistentHistory(String message) {
             super(message);
+        }
+    }
+
+    static final class InsufficientHoldings extends InconsistentHistory {
+        InsufficientHoldings() {
+            super("Trade history has negative holdings");
         }
     }
 
@@ -120,7 +126,7 @@ public record ManualLedgerPosition(BigDecimal quantity, Optional<Basis> basis, b
 
     ManualLedgerPosition apply(ManualLedgerRepository.TradeFact trade) {
         var next = quantity.add(trade.quantity()).stripTrailingZeros();
-        if (next.signum() < 0) throw new InconsistentHistory("Trade history has negative holdings");
+        if (next.signum() < 0) throw new InsufficientHoldings();
         var value = basis.orElse(null);
         if (trade.adjusted() || next.signum() == 0) {
             // A manual quantity decision cannot establish cost or cash for the changed part.
