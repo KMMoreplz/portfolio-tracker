@@ -36,12 +36,15 @@ public class BrokerLedgerService {
     private final JdbcClient jdbc;
     private final ManualLedgerRepository repository;
     private final ManualLedgerService postings;
+    private final LedgerReplayRepository replay;
     private final ObjectMapper json;
 
-    public BrokerLedgerService(JdbcClient jdbc, ManualLedgerRepository repository, ManualLedgerService postings, ObjectMapper json) {
+    public BrokerLedgerService(JdbcClient jdbc, ManualLedgerRepository repository, ManualLedgerService postings,
+                               LedgerReplayRepository replay, ObjectMapper json) {
         this.jdbc = jdbc;
         this.repository = repository;
         this.postings = postings;
+        this.replay = replay;
         this.json = json;
     }
 
@@ -88,22 +91,40 @@ public class BrokerLedgerService {
     }
 
     public record Review(Evidence evidence, Status status, UUID operationId, OffsetDateTime decidedAt, Component conflictingComponent) {}
+    public record DatedEvidence(LedgerEffectTime time, LocalDate effectDay, String reportZone, String zoneRulesVersion) {}
+    public enum CancellationScope { ORDER_REMAINDER, CONFIRMED_COMPONENT }
+    public record BrokerCancellation(UUID decisionId, UUID observationId, CancellationScope scope, Component component,
+                                     UUID targetObservationId, String basis, OffsetDateTime decidedAt) {}
     public record OperationEvidence(UUID operationId, String source, String status, String recordedStatus, String kind,
-                                    List<Origin> origins, List<Review> decisions) {}
-    public enum CashStatus { CONFIRMED_FACTS_ONLY, CONFLICT }
+                                    List<Origin> origins, List<Review> decisions, Map<Component, DatedEvidence> timing,
+                                    List<BrokerCancellation> cancellations) {}
+    public enum CashStatus { CONFIRMED_FACTS_ONLY, PARTIAL, CONFLICT }
     public record CurrencyCash(CashStatus status, String confirmedSubtotal, String confirmedTotal) {}
     public record CashSnapshot(LocalDate asOf, CashStatus status, Map<String, CurrencyCash> currencies) {}
     private record Prior(UUID operationId, String hash) {}
     private record Application(String factType, Fact fact, List<Origin> origins) {}
     private record Fingerprint(Evidence evidence, Status status, UUID operation, String relation, Component conflictingComponent,
                                Application application) {}
+    private record TimeEntry(Component component, LedgerEffectTime time) {}
+    private record TimedFingerprint(Fingerprint base, List<TimeEntry> timing) {}
+    private record CancellationFingerprint(Evidence evidence, UUID operation, CancellationScope scope, Component component, UUID origin) {}
 
     @Transactional
     public UUID confirm(long ownerId, UUID accountId, Evidence evidence, Fact fact, List<Origin> origins) {
+        return confirm(ownerId, accountId, evidence, fact, origins, Map.of());
+    }
+
+    @Transactional
+    public UUID confirm(long ownerId, UUID accountId, Evidence evidence, Fact fact, List<Origin> origins,
+                        Map<Component, LedgerEffectTime> proof) {
         UUID ledgerId = requireBrokerJournal(ownerId, accountId);
         var ordered = origins.stream().sorted(Comparator.comparing(Origin::component)).toList();
+        var times = Map.copyOf(proof);
+        var dated = withProvedDates(fact, ordered, times);
         var application = new Application(fact.getClass().getSimpleName(), fact, ordered);
-        var hash = fingerprint(new Fingerprint(evidence, Status.CONFIRMED, null, null, null, application));
+        var request = new Fingerprint(evidence, Status.CONFIRMED, null, null, null, application);
+        var hash = times.isEmpty() ? fingerprint(request) : fingerprint(new TimedFingerprint(request, times.entrySet().stream()
+                .sorted(Map.Entry.comparingByKey()).map(e -> new TimeEntry(e.getKey(), e.getValue())).toList()));
         var applicationHash = fingerprint(application);
         repository.lockTrades(ledgerId);
         var prior = prior(ledgerId, evidence.decisionId(), hash);
@@ -115,10 +136,16 @@ public class BrokerLedgerService {
                 SELECT operation_id FROM ledger_broker_decision WHERE ledger_id = :ledger AND application_sha256 = :application
                 """).param("ledger", ledgerId).param("application", applicationHash).query(UUID.class).optional();
         if (applied.isPresent()) {
+            var stored = replay.times(applied.get());
+            if (stored.size() != times.size() || stored.entrySet().stream().anyMatch(e -> !e.getValue().time().equals(times.get(e.getKey())))) {
+                throw new IllegalArgumentException("Established effect time cannot be changed by confirmation replay");
+            }
             insertDecision(ledgerId, evidence, Status.CONFIRMED, applied.get(), hash, null, null);
             return applied.get();
         }
-        UUID operation = apply(new Target(ownerId, ledgerId, ManualLedgerService.Source.BROKER), fact);
+        var execution = times.get(Component.INSTRUMENT);
+        UUID operation = apply(new Target(ownerId, ledgerId, ManualLedgerService.Source.BROKER), dated,
+                execution == null || execution.reportDayProved());
         insertDecision(ledgerId, evidence, Status.CONFIRMED, operation, hash, applicationHash, null);
         for (var origin : ordered) {
             jdbc.sql("""
@@ -128,7 +155,42 @@ public class BrokerLedgerService {
                     .param("observation", origin.observationId()).param("mode", origin.mode().name()).param("field", origin.field())
                     .param("rule", origin.ruleVersion()).param("inputs", origin.inputs()).update();
         }
+        times.forEach((component, time) -> replay.insertTime(operation, component, time));
         return operation;
+    }
+
+    /** A cancellation of the unexecuted remainder never changes the confirmed fills. */
+    @Transactional
+    public UUID recordOrderRemainderCancellation(long owner, UUID account, Evidence proof, UUID associatedExecution) {
+        return recordCancellation(owner, account, proof, associatedExecution, CancellationScope.ORDER_REMAINDER, null, null);
+    }
+
+    /** The trusted caller has independently proved the effect, its original evidence, and the meaning of the new status. */
+    @Transactional
+    public UUID cancelConfirmedEffect(long owner, UUID account, Evidence proof, UUID operation, Component component, UUID expectedOrigin) {
+        if (expectedOrigin == null || (component != Component.INSTRUMENT && component != Component.CASH && component != Component.FEE)) {
+            throw new IllegalArgumentException("Cancellation requires a proven origin for a supported component");
+        }
+        return recordCancellation(owner, account, proof, operation, CancellationScope.CONFIRMED_COMPONENT, component, expectedOrigin);
+    }
+
+    private UUID recordCancellation(long owner, UUID account, Evidence proof, UUID operation, CancellationScope scope,
+                                    Component component, UUID expectedOrigin) {
+        var journal = requireBrokerJournal(owner, account);
+        repository.lockTrades(journal);
+        var hash = fingerprint(new CancellationFingerprint(proof, operation, scope, component, expectedOrigin));
+        var existing = prior(journal, proof.decisionId(), hash);
+        if (existing.isPresent()) return proof.decisionId();
+        if (operation == null || !replay.canCancel(journal, operation, proof.observationId(), component, expectedOrigin)) {
+            throw new IllegalArgumentException("A cancellation needs a new status observation with a proven local target");
+        }
+        if (scope == CancellationScope.ORDER_REMAINDER && (proof.links().stream().noneMatch(r -> r.role().equals("ORDER"))
+                || !replay.matchingOrder(operation, proof.observationId()))) {
+            throw new IllegalArgumentException("The cancellation does not prove a link to the order of the associated fill");
+        }
+        insertDecision(journal, proof, Status.CONFIRMED, operation, hash, null, null);
+        replay.insertCancellation(proof.decisionId(), operation, component, expectedOrigin);
+        return proof.decisionId();
     }
 
     /** Adds a scoped link, repeat evidence or an unresolved assessment without posting another monetary effect. */
@@ -214,7 +276,7 @@ public class BrokerLedgerService {
                 JOIN ledger_account a ON a.id = l.account_id WHERE a.owner_id = :owner AND a.id = :account AND o.id = :id
                 """).param("owner", ownerId).param("account", accountId).param("id", operationId)
                 .query((rs, row) -> new OperationEvidence(operationId, rs.getString("source"), rs.getString("status"),
-                        rs.getString("status"), rs.getString("kind"), List.of(), List.of())).optional();
+                        rs.getString("status"), rs.getString("kind"), List.of(), List.of(), Map.of(), List.of())).optional();
         return header.map(operation -> {
             var origins = jdbc.sql("""
                     SELECT component, observation_id, mode, source_field, rule_version, inputs FROM ledger_component_origin
@@ -232,7 +294,8 @@ public class BrokerLedgerService {
                     .list().stream().map(this::withLinks).toList();
             var status = decisions.stream().anyMatch(decision -> decision.conflictingComponent() != null)
                     ? Status.CONFLICT.name() : operation.recordedStatus();
-            return new OperationEvidence(operationId, operation.source(), status, operation.recordedStatus(), operation.kind(), origins, decisions);
+            return new OperationEvidence(operationId, operation.source(), status, operation.recordedStatus(), operation.kind(), origins, decisions,
+                    replay.times(operationId), replay.cancellations(operationId));
         });
     }
 
@@ -242,6 +305,9 @@ public class BrokerLedgerService {
         var snapshot = cashSnapshot(ownerId, accountId, asOf);
         if (snapshot.status() == CashStatus.CONFLICT) {
             throw new IllegalStateException("Confirmed cash is unavailable for the slice because of a component conflict");
+        }
+        if (snapshot.status() == CashStatus.PARTIAL) {
+            throw new IllegalStateException("Confirmed cash is unavailable for the slice because a booking day is not established");
         }
         return snapshot.currencies().entrySet().stream().collect(Collectors.toUnmodifiableMap(Map.Entry::getKey,
                 row -> new BigDecimal(row.getValue().confirmedTotal())));
@@ -253,24 +319,22 @@ public class BrokerLedgerService {
         ManualLedgerService.validateDate(asOf, "Cash snapshot requires a cutoff date");
         var ledgerId = requireBrokerJournal(ownerId, accountId);
         var currencies = jdbc.sql("""
-                SELECT currency, bool_or(disputed) AS disputed, sum(amount) FILTER (WHERE NOT disputed) AS subtotal
-                FROM (
-                    SELECT m.currency, m.amount, EXISTS (
-                        SELECT 1 FROM ledger_broker_decision d
-                        WHERE d.operation_id = m.operation_id AND d.conflicting_component = m.component
-                    ) AS disputed
-                    FROM ledger_monetary_component m JOIN ledger_operation o ON o.id = m.operation_id
-                    WHERE o.ledger_id = :ledger AND m.cash_effect AND m.cash_date <= :asOf
-                ) AS booked GROUP BY currency
+                SELECT m.currency, bool_or(m.disputed) AS disputed, bool_or(m.undated) AS undated,
+                    sum(m.amount) FILTER (WHERE NOT m.disputed AND NOT m.undated) AS subtotal
+                FROM ledger_replay_monetary_component m JOIN ledger_operation o ON o.id = m.operation_id
+                WHERE o.ledger_id = :ledger AND m.cash_effect AND (m.undated OR m.cash_date <= :asOf)
+                GROUP BY m.currency
                 """).param("ledger", ledgerId).param("asOf", asOf).query((rs, row) -> {
                     var subtotal = rs.getBigDecimal("subtotal");
                     var known = subtotal == null ? null : subtotal.stripTrailingZeros().toPlainString();
-                    var cash = rs.getBoolean("disputed") ? new CurrencyCash(CashStatus.CONFLICT, known, null)
-                            : new CurrencyCash(CashStatus.CONFIRMED_FACTS_ONLY, known, known);
+                    var state = rs.getBoolean("disputed") ? CashStatus.CONFLICT
+                            : rs.getBoolean("undated") ? CashStatus.PARTIAL : CashStatus.CONFIRMED_FACTS_ONLY;
+                    var cash = new CurrencyCash(state, known, state == CashStatus.CONFIRMED_FACTS_ONLY ? known : null);
                     return Map.entry(rs.getString("currency"), cash);
                 }).list().stream().collect(Collectors.toUnmodifiableMap(Map.Entry::getKey, Map.Entry::getValue));
         var status = currencies.values().stream().anyMatch(cash -> cash.status() == CashStatus.CONFLICT)
-                ? CashStatus.CONFLICT : CashStatus.CONFIRMED_FACTS_ONLY;
+                ? CashStatus.CONFLICT : currencies.values().stream().anyMatch(cash -> cash.status() == CashStatus.PARTIAL)
+                ? CashStatus.PARTIAL : CashStatus.CONFIRMED_FACTS_ONLY;
         return new CashSnapshot(asOf, status, currencies);
     }
 
@@ -329,7 +393,43 @@ public class BrokerLedgerService {
         }
     }
 
-    private UUID apply(Target target, Fact fact) {
+    private static Fact withProvedDates(Fact fact, List<Origin> origins, Map<Component, LedgerEffectTime> dates) {
+        if (dates.isEmpty()) return fact;
+        boolean ordinaryTrade = fact instanceof Buy || fact instanceof Sell;
+        for (var entry : dates.entrySet()) {
+            var role = switch (entry.getKey()) {
+                case CASH -> LedgerEffectTime.Role.CASH_BOOKING;
+                case INSTRUMENT -> ordinaryTrade ? LedgerEffectTime.Role.EXECUTION : null;
+                case FEE -> ordinaryTrade ? LedgerEffectTime.Role.FEE_BOOKING : null;
+                default -> null;
+            };
+            if (entry.getValue().role() != role || origins.stream().noneMatch(o -> o.component() == entry.getKey())) {
+                throw new IllegalArgumentException("Time proof does not match the recorded effect component");
+            }
+        }
+        return switch (fact) {
+            case Buy(var trade) -> new Buy(new Purchase(trade.instrumentId(), trade.quantity(), trade.unitPrice(), trade.priceCurrency(),
+                    day(dates, Component.INSTRUMENT, trade.tradeDate()), datedCash(trade.cash(), dates, Component.CASH),
+                    trade.fee().map(f -> new ManualLedgerService.Fee(datedCash(f.cash(), dates, Component.FEE), f.treatment()))));
+            case Sell(var trade) -> new Sell(new Sale(trade.instrumentId(), trade.quantity(), trade.unitPrice(), trade.priceCurrency(),
+                    day(dates, Component.INSTRUMENT, trade.tradeDate()), datedCash(trade.cash(), dates, Component.CASH),
+                    trade.fee().map(f -> new ManualLedgerService.Fee(datedCash(f.cash(), dates, Component.FEE), f.treatment()))));
+            case CashFact(var kind, var cash) -> new CashFact(kind, datedCash(cash, dates, Component.CASH));
+            case Dividend(var cash, var tax) -> new Dividend(datedCash(cash, dates, Component.CASH), tax);
+            default -> throw new IllegalArgumentException("Typed time is not supported for this effect");
+        };
+    }
+
+    private static LocalDate day(Map<Component, LedgerEffectTime> dates, Component component, LocalDate priorDay) {
+        var time = dates.get(component);
+        return time == null ? priorDay : time.recordedDate();
+    }
+
+    private static Cash datedCash(Cash cash, Map<Component, LedgerEffectTime> dates, Component component) {
+        return new Cash(cash.currency(), cash.amount(), day(dates, component, cash.date()));
+    }
+
+    private UUID apply(Target target, Fact fact, boolean executionDayProved) {
         return switch (fact) {
             case CashFact(var kind, var cash) -> switch (kind) {
                 case DEPOSIT -> postings.recordDeposit(target, cash);
@@ -337,8 +437,8 @@ public class BrokerLedgerService {
                 default -> postings.recordStandaloneCash(target, StandaloneCashKind.valueOf(kind.name()), cash);
             };
             case Dividend(var cash, var tax) -> postings.recordDividend(target, cash, tax);
-            case Buy(var trade) -> postings.recordPurchase(target, trade);
-            case Sell(var trade) -> postings.recordSale(target, trade);
+            case Buy(var trade) -> postings.recordPurchase(target, trade, executionDayProved);
+            case Sell(var trade) -> postings.recordSale(target, trade, executionDayProved);
             case Bond(var trade) -> postings.recordBondTrade(target, trade);
             case Amortization(var instrument, var date, var before, var after) ->
                     postings.recordBondAmortization(target, instrument, date, before, after);

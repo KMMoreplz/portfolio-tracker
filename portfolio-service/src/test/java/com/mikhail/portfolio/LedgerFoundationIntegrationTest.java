@@ -434,6 +434,50 @@ class LedgerFoundationIntegrationTest {
         assertThat(database.sql("SELECT count(*) FROM ledger_position_adjustment").query(Long.class).single()).isZero();
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"MATCH", "FOREIGN_AUTHOR", "UPDATE", "DELETE"})
+    void runtimeCanApplyManualRevisionButCannotRewriteItsAudit(String scenario) {
+        var revision = UUID.randomUUID();
+        Runnable attempt = () -> transaction.executeWithoutResult(status -> {
+            status.setRollbackOnly();
+            long owner = newFixtureOwner();
+            long foreign = newFixtureOwner();
+            long instrument = newFixtureInstrument(owner);
+            var journal = newBondFixtureLedger(owner);
+            becomePortfolioRuntime();
+            var trade = insertBondFixtureOperation(owner, journal, "BUY");
+            insertTradeCashFixture(trade, "-100");
+            database.sql("""
+                    INSERT INTO ledger_instrument_movement (operation_id, instrument_id, quantity, unit_price, price_currency, trade_date)
+                    VALUES (:op, :instrument, 1, 100, 'RUB', DATE '2026-03-01')
+                    """).param("op", trade).param("instrument", instrument).update();
+            database.sql("""
+                    INSERT INTO ledger_manual_operation_revision (id, ledger_id, root_id, previous_id, reason, recorded_by)
+                    VALUES (:id, :journal, :trade, :trade, 'owner cancels the journal fact', :owner)
+                    """).param("id", revision).param("journal", journal).param("trade", trade)
+                    .param("owner", scenario.equals("FOREIGN_AUTHOR") ? foreign : owner).update();
+            database.sql("SET CONSTRAINTS ALL IMMEDIATE").update();
+            assertThat(database.sql("SELECT count(*) FROM ledger_replay_monetary_component WHERE operation_id = :op")
+                    .param("op", trade).query(Long.class).single()).isZero();
+            assertThat(database.sql("SELECT amount FROM ledger_cash_movement WHERE operation_id = :op")
+                    .param("op", trade).query(BigDecimal.class).single()).isEqualByComparingTo("-100");
+            assertThat(database.sql("SELECT previous_id FROM ledger_manual_operation_revision WHERE id = :id")
+                    .param("id", revision).query(UUID.class).single()).isEqualTo(trade);
+            if (scenario.equals("UPDATE")) database.sql("UPDATE ledger_manual_operation_revision SET reason = 'rewrite' WHERE id = :id")
+                    .param("id", revision).update();
+            if (scenario.equals("DELETE")) database.sql("DELETE FROM ledger_manual_operation_revision WHERE id = :id")
+                    .param("id", revision).update();
+        });
+        switch (scenario) {
+            case "MATCH" -> attempt.run();
+            case "FOREIGN_AUTHOR" -> assertTradeConstraint(attempt, "ledger_manual_revision_matches_trade");
+            default -> assertThatThrownBy(attempt::run).hasRootCauseInstanceOf(PSQLException.class)
+                    .satisfies(e -> assertThat(((PSQLException) e.getCause()).getSQLState()).isEqualTo("42501"));
+        }
+        assertThat(database.sql("SELECT count(*) FROM ledger_manual_operation_revision WHERE id = :id")
+                .param("id", revision).query(Long.class).single()).isZero();
+    }
+
     private void insertOpeningAdjustment(UUID id, UUID journal, long instrument, UUID opening, long owner, int basis) {
         database.sql("""
                 INSERT INTO ledger_position_adjustment (id, ledger_id, instrument_id, target_id, target_kind, basis_quantity,
@@ -757,6 +801,74 @@ class LedgerFoundationIntegrationTest {
             default -> assertTradeConstraint(attempt, "ledger_operation_requires_evidence");
         }
         assertThat(database.sql("SELECT count(*) FROM ledger_broker_decision").query(Long.class).single()).isZero();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"MATCH", "UNPROVED_TIME", "WRONG_ORIGIN"})
+    void runtimeCanReadBackTimedAndCancelledBrokerCashOnlyWithMatchingEvidence(String scenario) {
+        var decision = UUID.randomUUID();
+        Runnable attempt = () -> transaction.executeWithoutResult(status -> {
+            status.setRollbackOnly();
+            long owner = newFixtureOwner();
+            becomePortfolioRuntime();
+            var journal = newBrokerFixtureJournal(owner);
+            var original = insertReplayObservation(journal, "BOOKED", "2026-03-03", "100");
+            var cancel = insertReplayObservation(journal, "CANCELED", "2026-03-04", null);
+            var operation = UUID.randomUUID();
+            database.sql("""
+                    INSERT INTO ledger_operation (id, ledger_id, kind, source, status, recorded_by)
+                    VALUES (:op, :journal, 'DEPOSIT', 'BROKER', 'CONFIRMED', :owner)
+                    """).param("op", operation).param("journal", journal).param("owner", owner).update();
+            insertTradeCashFixture(operation, "100");
+            insertReplayDecision(UUID.randomUUID(), journal, operation, original);
+            database.sql("""
+                    INSERT INTO ledger_component_origin (ledger_id, operation_id, component, observation_id, mode, source_field)
+                    VALUES (:journal, :op, 'CASH', :observation, 'OBSERVED', 'payment')
+                    """).param("journal", journal).param("op", operation).param("observation", original).update();
+            database.sql("""
+                    INSERT INTO ledger_effect_time (operation_id, component, time_role, granularity, original_text, basis, effect_day, zone_rules_version)
+                    VALUES (:op, 'CASH', 'CASH_BOOKING', 'DATE_ONLY', :original, 'fixture booking day', DATE '2026-03-03', 'fixture')
+                    """).param("op", operation).param("original", scenario.equals("UNPROVED_TIME") ? "2026-03-04" : "2026-03-03").update();
+            assertThat(database.sql("SELECT amount FROM ledger_replay_monetary_component WHERE operation_id = :op")
+                    .param("op", operation).query(BigDecimal.class).single()).isEqualByComparingTo("100");
+            insertReplayDecision(decision, journal, operation, cancel);
+            database.sql("""
+                    INSERT INTO ledger_broker_cancellation (decision_id, operation_id, component, target_observation_id)
+                    VALUES (:id, :op, 'CASH', :origin)
+                    """).param("id", decision).param("op", operation).param("origin", scenario.equals("WRONG_ORIGIN") ? cancel : original).update();
+            database.sql("SET CONSTRAINTS ALL IMMEDIATE").update();
+            assertThat(database.sql("SELECT original_text FROM ledger_effect_time WHERE operation_id = :op")
+                    .param("op", operation).query(String.class).single()).isEqualTo("2026-03-03");
+            assertThat(database.sql("SELECT count(*) FROM ledger_replay_monetary_component WHERE operation_id = :op")
+                    .param("op", operation).query(Long.class).single()).isZero();
+        });
+        switch (scenario) {
+            case "MATCH" -> attempt.run();
+            case "UNPROVED_TIME" -> assertTradeConstraint(attempt, "ledger_effect_time_matches_observation");
+            case "WRONG_ORIGIN" -> assertTradeConstraint(attempt, "ledger_broker_cancellation_matches_evidence");
+            default -> throw new AssertionError(scenario);
+        }
+        assertThat(database.sql("SELECT count(*) FROM ledger_broker_cancellation WHERE decision_id = :id")
+                .param("id", decision).query(Long.class).single()).isZero();
+    }
+
+    private UUID insertReplayObservation(UUID journal, String status, String day, String payment) {
+        var id = UUID.randomUUID();
+        database.sql("""
+                INSERT INTO ledger_broker_observation (id, ledger_id, external_account_ref, source_method, request_context,
+                    source_status, source_time_text, payload_format, payload, original_payment_currency, original_payment_text)
+                VALUES (:id, :ledger, 'fixture-account', 'fixture-method', 'fixture-range', :status, :day,
+                    'fixture-binary', decode('0100','hex'), :currency, :payment)
+                """).param("id", id).param("ledger", journal).param("status", status).param("day", day)
+                .param("currency", payment == null ? null : "RUB").param("payment", payment).update();
+        return id;
+    }
+
+    private void insertReplayDecision(UUID id, UUID journal, UUID operation, UUID observation) {
+        database.sql("""
+                INSERT INTO ledger_broker_decision (id, ledger_id, observation_id, operation_id, status, basis, request_sha256)
+                VALUES (:id, :ledger, :observation, :op, 'CONFIRMED', 'fixture proof', repeat('a',64))
+                """).param("id", id).param("ledger", journal).param("observation", observation).param("op", operation).update();
     }
 
     private UUID newBrokerFixtureJournal(long owner) {

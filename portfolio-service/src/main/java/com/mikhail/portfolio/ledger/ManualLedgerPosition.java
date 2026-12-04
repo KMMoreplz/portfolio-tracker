@@ -82,7 +82,7 @@ public record ManualLedgerPosition(BigDecimal quantity, Optional<Basis> basis, b
                     denominator.multiply(other.denominator));
         }
 
-        private ExactAmount retain(BigDecimal remaining, BigDecimal before) {
+        ExactAmount retain(BigDecimal remaining, BigDecimal before) {
             var ratioNumerator = of(remaining);
             var ratioDenominator = of(before);
             return new ExactAmount(numerator.multiply(ratioNumerator.numerator).multiply(ratioDenominator.denominator),
@@ -100,35 +100,38 @@ public record ManualLedgerPosition(BigDecimal quantity, Optional<Basis> basis, b
     }
 
     static ManualLedgerPosition fromFacts(ManualLedgerRepository.Opening opening, List<ManualLedgerRepository.TradeFact> trades) {
-        var quantity = opening == null ? BigDecimal.ZERO : opening.quantity();
-        Basis basis = openingBasis(opening);
-        boolean basisDisputed = false;
+        var position = startingAt(opening);
         LocalDate previousDay = null;
         boolean previousWasPurchase = false;
         for (var trade : trades) {
             if (trade.tradeDate().equals(previousDay) && previousWasPurchase != trade.isPurchase()) {
                 throw new InconsistentHistory("Mixed trade sides lack execution order on the same day");
             }
-            var nextQuantity = quantity.add(trade.quantity());
-            if (nextQuantity.signum() < 0) {
-                throw new InconsistentHistory("Manual trade history has negative holdings");
-            }
-            basisDisputed = nextQuantity.signum() != 0 && (basisDisputed || trade.cashDisputed() || trade.feeDisputed());
-            if (trade.adjusted()) {
-                // A manual quantity decision cannot establish cost or cash for the changed part.
-                basis = null;
-            } else if (trade.isPurchase()) {
-                basis = addPurchase(basis, quantity, trade);
-            } else if (nextQuantity.signum() == 0) {
-                basis = null;
-            } else if (basis != null) {
-                basis = basis.retain(nextQuantity, quantity);
-            }
-            quantity = nextQuantity;
+            position = position.apply(trade);
             previousDay = trade.tradeDate();
             previousWasPurchase = trade.isPurchase();
         }
-        return new ManualLedgerPosition(quantity, Optional.ofNullable(basis), basisDisputed);
+        return position;
+    }
+
+    static ManualLedgerPosition startingAt(ManualLedgerRepository.Opening opening) {
+        return new ManualLedgerPosition(opening == null ? BigDecimal.ZERO : opening.quantity(), Optional.ofNullable(openingBasis(opening)));
+    }
+
+    ManualLedgerPosition apply(ManualLedgerRepository.TradeFact trade) {
+        var next = quantity.add(trade.quantity()).stripTrailingZeros();
+        if (next.signum() < 0) throw new InconsistentHistory("Trade history has negative holdings");
+        var value = basis.orElse(null);
+        if (trade.adjusted() || next.signum() == 0) {
+            // A manual quantity decision cannot establish cost or cash for the changed part.
+            value = null;
+        } else if (trade.isPurchase()) {
+            value = addPurchase(value, quantity, trade);
+        } else if (value != null) {
+            value = value.retain(next, quantity);
+        }
+        return new ManualLedgerPosition(next, Optional.ofNullable(value),
+                next.signum() != 0 && (basisDisputed || trade.cashDisputed() || trade.feeDisputed()));
     }
 
     private static Basis addPurchase(Basis basis, BigDecimal alreadyHeld, ManualLedgerRepository.TradeFact trade) {
@@ -139,9 +142,12 @@ public record ManualLedgerPosition(BigDecimal quantity, Optional<Basis> basis, b
             return null;
         }
         // If only the fee is disputed, separate cash remains the acquisition cost; inclusive cash remains the total.
-        var cash = trade.cashDisputed() ? null : trade.cashAmount().negate();
-        boolean feeComplete = !trade.feeDisputed() && feeComparable && (trade.feeAmount() != null || cash != null);
-        var fee = !feeComplete ? null : trade.feeAmount() == null ? BigDecimal.ZERO : trade.feeAmount().negate();
+        var cash = trade.cashDisputed() || trade.cashCanceled() ? null : trade.cashAmount().negate();
+        // A canceled separately booked fee has no effect; the split of an independently booked inclusive payment is unknown.
+        boolean feeComplete = !trade.feeDisputed() && !(trade.cashCanceled() && trade.feeIncluded())
+                && (trade.feeCanceled() ? !trade.feeIncluded()
+                : feeComparable && (trade.feeAmount() != null || cash != null));
+        var fee = !feeComplete ? null : trade.feeAmount() == null || trade.feeCanceled() ? BigDecimal.ZERO : trade.feeAmount().negate();
         var acquisition = cash == null ? null : !trade.feeIncluded() ? cash : fee == null ? null : cash.subtract(fee);
         var total = cash == null ? null : trade.feeIncluded() ? cash : fee == null ? null : cash.add(fee);
         if (acquisition != null && acquisition.signum() < 0) {

@@ -1,0 +1,2 @@
+GRANT SELECT, INSERT ON ledger_manual_operation_revision, ledger_effect_time, ledger_broker_cancellation TO portfolio_runtime;
+GRANT SELECT ON ledger_replay_operation, ledger_replay_monetary_component TO portfolio_runtime;
