@@ -24,6 +24,8 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
+import java.util.TreeMap;
+import java.util.HashSet;
 
 /** Рыночная свежесть по времени рынка, а не по времени вызова поставщика. */
 @Service
@@ -141,7 +143,7 @@ public class QuoteService {
         return result;
     }
 
-    public List<QuoteCandleDto> getHistory(String ticker, LocalDate from, LocalDate to) {
+    public List<QuoteCandleDto> getHistory(String ticker, String isin, LocalDate from, LocalDate to) {
         ExternalSourceUnavailableException lastFailure = null;
         for (MarketDataProvider provider : providers) {
             if (!provider.isEnabled()) {
@@ -149,19 +151,29 @@ public class QuoteService {
             }
             try {
                 List<QuoteCandle> candles = resilience.execute(
-                        provider.sourceName(), () -> provider.findDailyCandles(ticker, from, to));
-                if (!candles.isEmpty()) {
-                    return candles.stream().map(QuoteCandleDto::from).toList();
+                        provider.sourceName(), () -> provider.findDailyCandles(ticker, isin, from, to));
+                var byDay = new TreeMap<LocalDate, QuoteCandle>();
+                var ambiguousDays = new HashSet<LocalDate>();
+                for (var point : candles) {
+                    if (point.date() == null || point.date().isBefore(from) || point.date().isAfter(to)
+                            || point.valuationPrice() == null || point.valuationPrice().signum() <= 0
+                            || point.instrument() == null || !point.instrument().isValid()
+                            || isin != null && !isin.equals(point.instrument().isin())) continue;
+                    if (byDay.putIfAbsent(point.date(), point) != null) ambiguousDays.add(point.date());
                 }
+                ambiguousDays.forEach(byDay::remove);
+                if (!byDay.isEmpty()) return byDay.values().stream().map(QuoteCandleDto::from).toList();
+            } catch (AmbiguousInstrumentException ambiguity) {
+                return List.of();
             } catch (ExternalSourceUnavailableException exception) {
                 lastFailure = exception;
                 log.warn("Источник '{}' недоступен для истории {}: {}",
                         provider.sourceName(), ticker, exception.getMessage());
             }
         }
-        if (lastFailure != null) {
-            throw lastFailure;
-        }
+        var bonds = priceQuoteRepository.findBondHistory(ticker, isin, from, to);
+        if (!bonds.isEmpty()) return bonds.stream().map(QuoteCandleDto::from).toList();
+        if (lastFailure != null) throw lastFailure;
         return List.of();
     }
 }

@@ -11,7 +11,7 @@ import java.time.LocalDate;
  * @param high   максимум
  * @param low    минимум
  * @param close  цена закрытия
- * @param volume объём сделок в штуках
+ * @param volume исходный объём поставщика; источник определяет единицу
  */
 public record QuoteCandle(
         LocalDate date,
@@ -19,6 +19,15 @@ public record QuoteCandle(
         BigDecimal high,
         BigDecimal low,
         BigDecimal close,
-        long volume
+        Long volume,
+        String currency,
+        String source,
+        InstrumentIdentity instrument,
+        BondPrice bondPrice,
+        java.time.Instant observedAt
 ) {
+    /** Для облигации это наблюдение внутри дня, а не цена закрытия. */
+    public BigDecimal valuationPrice() {
+        return bondPrice == null ? close : bondPrice.dirtyPrice();
+    }
 }

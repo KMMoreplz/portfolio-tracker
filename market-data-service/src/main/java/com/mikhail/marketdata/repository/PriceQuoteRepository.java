@@ -3,6 +3,8 @@ package com.mikhail.marketdata.repository;
 import com.mikhail.common.marketdata.BondPrice;
 import com.mikhail.common.marketdata.InstrumentIdentity;
 import com.mikhail.common.marketdata.Quote;
+import com.mikhail.common.marketdata.QuoteCandle;
+import com.mikhail.common.marketdata.MarketCalendar;
 import com.mikhail.common.marketdata.QuoteObservation;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
@@ -14,6 +16,7 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.Optional;
+import java.util.List;
 
 @Repository
 public class PriceQuoteRepository {
@@ -96,6 +99,45 @@ public class PriceQuoteRepository {
                             rs.getObject("quoted_at", OffsetDateTime.class).toInstant(), rs.getString("source"), found, bond);
                     return new QuoteObservation(quote, rs.getObject("captured_at", OffsetDateTime.class).toInstant());
                 }).optional();
+    }
+
+    /** Датированные облигационные наблюдения, не исторические свечи и не лечение пропущенных дней. */
+    public List<QuoteCandle> findBondHistory(String ticker, String isin, LocalDate from, LocalDate to) {
+        return jdbcClient.sql("""
+                WITH eligible AS MATERIALIZED (
+                    SELECT * FROM market_data.price_quotes
+                    WHERE ticker = :ticker AND market_time_verified AND instrument_kind = 'bond'
+                        AND instrument_isin IS NOT NULL AND source = 't-invest'
+                        AND (:isin IS NULL OR instrument_isin = :isin)
+                        AND bond_market_date BETWEEN :from AND :to
+                        AND quoted_at <= captured_at AND captured_at <= :now
+                        AND (quoted_at AT TIME ZONE 'Europe/Moscow')::date = bond_market_date
+                        AND (captured_at AT TIME ZONE 'Europe/Moscow')::date = bond_market_date
+                        AND price = round(bond_nominal * bond_clean_percent / 100 + bond_accrued, 8)
+                )
+                SELECT DISTINCT ON (bond_market_date) q.* FROM eligible q
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM eligible other WHERE
+                        (q.instrument_id, q.instrument_isin, q.trading_class, q.currency) IS DISTINCT FROM
+                        (other.instrument_id, other.instrument_isin, other.trading_class, other.currency)
+                )
+                ORDER BY bond_market_date, quoted_at DESC, captured_at DESC, id DESC
+                """)
+                .param("ticker", ticker).param("isin", isin, Types.VARCHAR).param("from", from).param("to", to)
+                .param("now", timestamp(Instant.now()))
+                .query((rs, row) -> {
+                    var found = new InstrumentIdentity(rs.getString("instrument_id"), rs.getString("instrument_uid"),
+                            rs.getString("instrument_figi"), rs.getString("instrument_isin"),
+                            rs.getString("trading_class"), rs.getString("instrument_kind"));
+                    var date = rs.getObject("bond_market_date", LocalDate.class);
+                    var bond = new BondPrice(rs.getBigDecimal("bond_clean_percent"), rs.getBigDecimal("bond_nominal"),
+                            rs.getBigDecimal("bond_accrued"), date);
+                    return new QuoteCandle(date, null, null, null, null, null, rs.getString("currency"),
+                            rs.getString("source"), found, bond,
+                            rs.getObject("quoted_at", OffsetDateTime.class).toInstant());
+                }).list().stream().filter(point -> point.instrument().isValid() && point.bondPrice().isValid()
+                        && point.valuationPrice().signum() > 0
+                        && point.observedAt().atZone(MarketCalendar.MOSCOW).toLocalDate().equals(point.date())).toList();
     }
 
     private static OffsetDateTime timestamp(Instant instant) {

@@ -66,15 +66,18 @@ public class QuoteController {
     @GetMapping("/quotes/{ticker}/history")
     public List<QuoteCandleDto> history(
             @PathVariable String ticker,
+            @RequestParam(required = false) String isin,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate from,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate to) {
         String normalized = TickerFormat.normalize(ticker);
-        LocalDate effectiveTo = to != null ? to : LocalDate.now();
-        LocalDate effectiveFrom = from != null ? from : effectiveTo.minusDays(DEFAULT_HISTORY_DAYS);
-        if (effectiveFrom.isAfter(effectiveTo)) {
-            throw new IllegalArgumentException("Дата from не может быть позже to");
+        LocalDate today = LocalDate.now(com.mikhail.common.marketdata.MarketCalendar.MOSCOW);
+        LocalDate effectiveTo = to != null ? to : today;
+        LocalDate effectiveFrom = from != null ? from : effectiveTo.minusDays(DEFAULT_HISTORY_DAYS - 1L);
+        if (effectiveTo.isAfter(today) || effectiveFrom.isBefore(effectiveTo.minusDays(364))
+                || effectiveFrom.isAfter(effectiveTo) || isin != null && !isin.matches("[A-Z]{2}[A-Z0-9]{9}[0-9]")) {
+            throw new IllegalArgumentException("Некорректный диапазон дат или ISIN");
         }
-        return quoteService.getHistory(normalized, effectiveFrom, effectiveTo);
+        return quoteService.getHistory(normalized, isin, effectiveFrom, effectiveTo);
     }
 
     @GetMapping("/tickers")

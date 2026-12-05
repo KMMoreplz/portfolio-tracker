@@ -14,6 +14,8 @@ management:
         include: health,info
 
 market-data:
+  cbr:
+    base-url: ${CBR_BASE_URL:https://www.cbr.ru/scripts/}
   tickers:
     - SBER
     - GAZP

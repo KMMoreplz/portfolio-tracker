@@ -1,7 +1,9 @@
 package com.mikhail.portfolio.service;
 
 import com.mikhail.common.domain.Currency;
-import com.mikhail.common.domain.Money;
+import com.mikhail.common.domain.Transaction;
+import com.mikhail.common.domain.TransactionType;
+import com.mikhail.common.marketdata.MarketCalendar;
 import com.mikhail.common.domain.Security;
 import com.mikhail.common.marketdata.BondPrice;
 import com.mikhail.common.marketdata.InstrumentIdentity;
@@ -12,10 +14,9 @@ import com.mikhail.portfolio.error.NoExchangeRateException;
 import com.mikhail.portfolio.marketdata.MarketDataClient;
 import com.mikhail.portfolio.marketdata.MarketDataClient.CurrentQuote;
 import com.mikhail.portfolio.marketdata.MarketDataUnavailableException;
-import com.mikhail.portfolio.model.DividendTotal;
 import com.mikhail.portfolio.model.Portfolio;
 import com.mikhail.portfolio.model.Position;
-import com.mikhail.portfolio.repository.DividendEventRepository;
+import com.mikhail.portfolio.repository.TransactionRepository;
 import com.mikhail.portfolio.repository.PositionRepository;
 import com.mikhail.portfolio.repository.PriceQuoteRepository;
 import com.mikhail.portfolio.repository.SecurityRepository;
@@ -28,6 +29,8 @@ import org.springframework.transaction.annotation.Transactional;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.util.HashSet;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.Comparator;
@@ -52,24 +55,24 @@ public class MetricsService {
     private final PositionRepository positionRepository;
     private final SecurityRepository securityRepository;
     private final PriceQuoteRepository priceQuoteRepository;
-    private final DividendEventRepository dividendEventRepository;
+    private final TransactionRepository transactionRepository;
     private final MarketDataClient marketDataClient;
     private final Optional<MarketDataProvider> testMarketDataProvider;
-    private final InMemoryExchangeRateProvider exchangeRateProvider;
+    private final ExchangeRateProvider exchangeRateProvider;
 
     public MetricsService(PortfolioService portfolioService,
                           PositionRepository positionRepository,
                           SecurityRepository securityRepository,
                           PriceQuoteRepository priceQuoteRepository,
-                          DividendEventRepository dividendEventRepository,
+                          TransactionRepository transactionRepository,
                           MarketDataClient marketDataClient,
                           Optional<MarketDataProvider> testMarketDataProvider,
-                          InMemoryExchangeRateProvider exchangeRateProvider) {
+                          ExchangeRateProvider exchangeRateProvider) {
         this.portfolioService = portfolioService;
         this.positionRepository = positionRepository;
         this.securityRepository = securityRepository;
         this.priceQuoteRepository = priceQuoteRepository;
-        this.dividendEventRepository = dividendEventRepository;
+        this.transactionRepository = transactionRepository;
         this.marketDataClient = marketDataClient;
         this.testMarketDataProvider = testMarketDataProvider;
         this.exchangeRateProvider = exchangeRateProvider;
@@ -81,21 +84,36 @@ public class MetricsService {
         Portfolio portfolio = portfolioService.getById(owner, portfolioId);
         Currency base = requireCurrency(portfolio.getBaseCurrency());
 
-        List<Evaluated> evaluated = positionRepository.findByPortfolioId(portfolioId).stream()
-                .map(position -> evaluate(position, base))
+        LocalDate today = LocalDate.now(MarketCalendar.MOSCOW);
+        var transactions = LegacyPositionBasis.sorted(transactionRepository.findByPortfolioId(portfolioId, null), today);
+        var holdings = positionRepository.findByPortfolioId(portfolioId);
+        var dates = new HashSet<LocalDate>();
+        var currencies = new HashSet<Currency>();
+        dates.add(today);
+        holdings.forEach(position -> currencies.add(requireCurrency(position.getCurrency())));
+        for (var tx : transactions) {
+            if (tx.currency() != base && tx.type() != TransactionType.SELL) {
+                dates.add(LegacyPositionBasis.day(tx));
+                currencies.add(tx.currency());
+            }
+        }
+        var rates = exchangeRateProvider.load(dates, currencies, base);
+        var historicalBasis = LegacyPositionBasis.replay(transactions, base, rates);
+        List<Evaluated> evaluated = holdings.stream()
+                .map(position -> evaluate(position, base, today, rates, historicalBasis.get(position.getTicker())))
                 .sorted(Comparator.comparing(Evaluated::valueInBase, Comparator.nullsLast(Comparator.reverseOrder()))
                         .thenComparing(Evaluated::ticker))
                 .toList();
 
-        QuoteFreshness valuationStatus = evaluated.stream().anyMatch(item -> item.priceStatus() == QuoteFreshness.UNAVAILABLE)
+        QuoteFreshness valuationStatus = evaluated.stream().anyMatch(item -> item.valueInBase() == null)
                 ? QuoteFreshness.UNAVAILABLE
                 : evaluated.stream().anyMatch(item -> item.priceStatus() == QuoteFreshness.STALE)
                         ? QuoteFreshness.STALE : QuoteFreshness.FRESH;
         BigDecimal totalValue = valuationStatus == QuoteFreshness.UNAVAILABLE ? null : sum(evaluated, Evaluated::valueInBase);
         BigDecimal totalCost = sum(evaluated, Evaluated::costInBase);
-        BigDecimal profit = totalValue == null ? null : totalValue.subtract(totalCost);
+        BigDecimal profit = totalValue == null || totalCost == null ? null : totalValue.subtract(totalCost);
         BigDecimal profitPercent = profit == null ? null : percent(profit, totalCost);
-        BigDecimal dividends = dividendsInBase(portfolioId, base);
+        BigDecimal dividends = dividendsInBase(transactions, base, rates);
 
         List<PositionMetricsDto> positions = evaluated.stream()
                 .map(item -> item.toDto(totalValue))
@@ -107,15 +125,16 @@ public class MetricsService {
                 base,
                 valuationStatus,
                 rounded(totalValue),
-                totalCost.setScale(MONEY_SCALE, RoundingMode.HALF_UP),
+                rounded(totalCost),
                 rounded(profit),
                 profitPercent,
-                dividends.setScale(MONEY_SCALE, RoundingMode.HALF_UP),
+                rounded(dividends),
                 positions,
                 OffsetDateTime.now());
     }
 
-    private Evaluated evaluate(Position position, Currency base) {
+    private Evaluated evaluate(Position position, Currency base, LocalDate today, ExchangeRateProvider.Book rates,
+                               LegacyPositionBasis.State historicalBasis) {
         Currency positionCurrency = requireCurrency(position.getCurrency());
         CurrentQuote current = currentQuote(position.getTicker())
                 .filter(item -> positionCurrency.getCode().equals(item.observation().quote().currency()))
@@ -137,7 +156,7 @@ public class MetricsService {
             priceStatus = current.freshness();
             marketInstrument = found.instrument();
             bondPrice = found.bondPrice();
-            // Legacy-аудит используется ещё и историческим графиком, который не знает базы облигационной цены.
+            // Legacy-аудит не хранит компоненты облигационной цены.
             if (marketDataClient.isConfigured() && bondPrice == null) {
                 priceQuoteRepository.insertIfAbsent(found);
             }
@@ -147,13 +166,13 @@ public class MetricsService {
                 .setScale(PRICE_SCALE, RoundingMode.HALF_UP);
         BigDecimal cost = position.getQuantity().multiply(position.getAveragePrice())
                 .setScale(PRICE_SCALE, RoundingMode.HALF_UP);
-        BigDecimal valueInBase = value == null ? null : exchangeRateProvider
-                .convert(Money.of(value, positionCurrency), base).amount();
-        BigDecimal costInBase = exchangeRateProvider
-                .convert(Money.of(cost, positionCurrency), base).amount();
+        BigDecimal valueInBase = value == null ? null : rates.convert(value, positionCurrency, base, today);
+        BigDecimal costInBase = positionCurrency == base || cost.signum() == 0 ? cost
+                : historicalBasis != null && historicalBasis.matchesBasis(position) ? historicalBasis.baseCost : null;
+        var valuationFx = valueInBase == null || positionCurrency == base ? null : rates.provenance(positionCurrency, base, today);
 
         return new Evaluated(position, positionCurrency, currentPrice, priceSource, priceStatus, priceAsOf, priceCapturedAt,
-                marketInstrument, bondPrice, value, cost, valueInBase, costInBase);
+                marketInstrument, bondPrice, value, cost, valueInBase, costInBase, valuationFx);
     }
 
     private Optional<CurrentQuote> currentQuote(String ticker) {
@@ -169,12 +188,12 @@ public class MetricsService {
         }
     }
 
-    private BigDecimal dividendsInBase(Long portfolioId, Currency base) {
+    private BigDecimal dividendsInBase(List<Transaction> transactions, Currency base, ExchangeRateProvider.Book rates) {
         BigDecimal total = BigDecimal.ZERO;
-        for (DividendTotal dividend : dividendEventRepository.totalsByPortfolioId(portfolioId)) {
-            Currency currency = requireCurrency(dividend.currency());
-            BigDecimal converted = exchangeRateProvider
-                    .convert(Money.of(dividend.amount(), currency), base).amount();
+        for (var dividend : transactions) {
+            if (dividend.type() != TransactionType.DIVIDEND) continue;
+            var converted = rates.convert(dividend.grossAmount(), dividend.currency(), base, LegacyPositionBasis.day(dividend));
+            if (converted == null) return null;
             total = total.add(converted);
         }
         return total;
@@ -201,7 +220,13 @@ public class MetricsService {
     }
 
     private BigDecimal sum(List<Evaluated> items, java.util.function.Function<Evaluated, BigDecimal> field) {
-        return items.stream().map(field).reduce(BigDecimal.ZERO, BigDecimal::add);
+        BigDecimal total = BigDecimal.ZERO;
+        for (var item : items) {
+            var amount = field.apply(item);
+            if (amount == null) return null;
+            total = total.add(amount);
+        }
+        return total;
     }
 
     /** Позиция с оценкой в валюте позиции и в базовой валюте портфеля. */
@@ -217,14 +242,15 @@ public class MetricsService {
                              BigDecimal value,
                              BigDecimal cost,
                              BigDecimal valueInBase,
-                             BigDecimal costInBase) {
+                             BigDecimal costInBase,
+                             ExchangeRateProvider.FxLegs valuationFx) {
 
         String ticker() {
             return position.getTicker();
         }
 
         PositionMetricsDto toDto(BigDecimal totalValue) {
-            BigDecimal profit = valueInBase == null ? null : valueInBase.subtract(costInBase);
+            BigDecimal profit = valueInBase == null || costInBase == null ? null : valueInBase.subtract(costInBase);
             BigDecimal profitPercent = profit == null ? null : percent(profit, costInBase);
             BigDecimal weightPercent = totalValue == null || valueInBase == null
                     ? null : totalValue.signum() == 0 ? BigDecimal.ZERO : percent(valueInBase, totalValue);
@@ -246,7 +272,7 @@ public class MetricsService {
                     rounded(profit),
                     profitPercent,
                     weightPercent,
-                    rounded(valueInBase));
+                    rounded(valueInBase), rounded(costInBase), valuationFx);
         }
 
     }

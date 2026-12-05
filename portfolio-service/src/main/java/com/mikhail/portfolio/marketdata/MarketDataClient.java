@@ -1,5 +1,7 @@
 package com.mikhail.portfolio.marketdata;
 
+import com.mikhail.common.domain.Currency;
+import com.mikhail.common.marketdata.FxRate;
 import com.mikhail.common.marketdata.BondPrice;
 import com.mikhail.common.marketdata.InstrumentIdentity;
 import com.mikhail.common.marketdata.Quote;
@@ -18,6 +20,7 @@ import java.time.LocalDate;
 import java.time.ZoneId;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Клиент market-data-service: текущие котировки, дивиденды и история по тикеру.
@@ -51,6 +54,20 @@ public class MarketDataClient {
                 .requestFactory(requestFactory)
                 .build();
     }
+
+    public List<FxRate> exchangeRates(Set<LocalDate> dates, Set<Currency> currencies) {
+        if (!configured || dates.isEmpty() || currencies.isEmpty()) return List.of();
+        try {
+            var rates = restClient.post().uri("/internal/fx")
+                    .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                    .body(new FxRequest(dates, currencies)).retrieve().body(FxRate[].class);
+            return rates == null ? List.of() : java.util.Arrays.stream(rates).filter(java.util.Objects::nonNull).toList();
+        } catch (RestClientException unavailable) {
+            return List.of();
+        }
+    }
+
+    private record FxRequest(Set<LocalDate> dates, Set<Currency> currencies) {}
 
     public boolean isConfigured() {
         return configured;
@@ -143,16 +160,17 @@ public class MarketDataClient {
      * Дневные свечи по тикеру за период.
      * Пустой Optional — у тикера нет истории (404), это не ошибка доступа.
      */
-    public Optional<List<MarketDataCandle>> history(String ticker, LocalDate from, LocalDate to) {
+    public Optional<List<MarketDataCandle>> history(String ticker, String isin, LocalDate from, LocalDate to) {
         if (!configured) {
             throw new MarketDataUnavailableException("app.market-data.base-url не задан");
         }
         try {
             MarketDataCandle[] body = restClient.get()
-                    .uri("/api/quotes/{ticker}/history?from={from}&to={to}", ticker, from, to)
+                    .uri(uri -> uri.path("/api/quotes/{ticker}/history").queryParam("from", from).queryParam("to", to)
+                            .queryParamIfPresent("isin", Optional.ofNullable(isin)).build(ticker))
                     .retrieve()
                     .body(MarketDataCandle[].class);
-            return body == null ? Optional.empty() : Optional.of(List.of(body));
+            return body == null ? Optional.empty() : Optional.of(java.util.Arrays.stream(body).filter(java.util.Objects::nonNull).toList());
         } catch (org.springframework.web.client.HttpClientErrorException.NotFound e) {
             return Optional.empty();
         } catch (RestClientException e) {

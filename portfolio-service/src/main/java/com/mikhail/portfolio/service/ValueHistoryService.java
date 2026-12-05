@@ -1,257 +1,183 @@
 package com.mikhail.portfolio.service;
 
 import com.mikhail.common.domain.Currency;
-import com.mikhail.common.domain.Money;
+import com.mikhail.common.domain.Security;
 import com.mikhail.common.domain.Transaction;
 import com.mikhail.common.domain.TransactionType;
-import com.mikhail.common.marketdata.Quote;
+import com.mikhail.common.marketdata.MarketCalendar;
 import com.mikhail.portfolio.error.NoExchangeRateException;
 import com.mikhail.portfolio.marketdata.MarketDataCandle;
 import com.mikhail.portfolio.marketdata.MarketDataClient;
 import com.mikhail.portfolio.marketdata.MarketDataUnavailableException;
-import com.mikhail.portfolio.model.Portfolio;
-import com.mikhail.portfolio.model.Position;
 import com.mikhail.portfolio.repository.PositionRepository;
-import com.mikhail.portfolio.repository.PriceQuoteRepository;
+import com.mikhail.portfolio.repository.SecurityRepository;
 import com.mikhail.portfolio.repository.TransactionRepository;
+import com.mikhail.portfolio.service.PortfolioService.OwnerIdentity;
 import com.mikhail.portfolio.web.ValueHistoryDto;
 import com.mikhail.portfolio.web.ValueHistoryPointDto;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import com.mikhail.portfolio.service.PortfolioService.OwnerIdentity;
+import com.mikhail.portfolio.web.ValueHistoryPointDto.Gap;
+import com.mikhail.portfolio.web.ValueHistoryPointDto.Reason;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Instant;
 import java.time.LocalDate;
-import java.time.OffsetDateTime;
-import java.time.ZoneOffset;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashMap;
-import java.util.LinkedHashSet;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.NavigableMap;
-import java.util.Optional;
 import java.util.Set;
-import java.util.TreeMap;
+import java.util.TreeSet;
 
-/**
- * История стоимости портфеля по дням — данные для графика на дашборде.
- *
- * Для каждого дня: количество бумаг воспроизводится из журнала операций
- * (покупки прибавляют, продажи вычитают), цена бумаги берётся в порядке
- * приоритета — дневное закрытие из market-data-service, затем последняя
- * сохранённая котировка (price_quotes), затем средняя цена покупки.
- * Вложенные деньги считаются как чистый денежный поток операций.
- * История курсов валют не хранится, поэтому пересчёт в базовую валюту
- * выполняется по текущим курсам заглушки — для графика это честная оговорка,
- * зафиксированная в README.
- */
+/** Дневная оценка legacy-позиций; неполные точки не сводятся в рыночный итог. */
 @Service
 public class ValueHistoryService {
-
-    private static final Logger log = LoggerFactory.getLogger(ValueHistoryService.class);
     private static final int DEFAULT_DAYS = 30;
     private static final int MAX_DAYS = 365;
-    private static final int MONEY_SCALE = 2;
-    private static final int PRICE_SCALE = 8;
+    private final PortfolioService portfolios;
+    private final TransactionRepository transactions;
+    private final PositionRepository positions;
+    private final SecurityRepository securities;
+    private final MarketDataClient market;
+    private final ExchangeRateProvider exchangeRates;
 
-    /** Цены из истории котировок снаружи. */
-    static final String SOURCE_MARKET_DATA = "market-data";
-    /** Цены из локальных котировок и средних цен покупки. */
-    static final String SOURCE_LOCAL_FALLBACK = "local-fallback";
-    /** Операций нет — точек нет. */
-    static final String SOURCE_NO_DATA = "no-data";
-
-    private final PortfolioService portfolioService;
-    private final TransactionRepository transactionRepository;
-    private final PositionRepository positionRepository;
-    private final PriceQuoteRepository priceQuoteRepository;
-    private final MarketDataClient marketDataClient;
-    private final InMemoryExchangeRateProvider exchangeRateProvider;
-
-    public ValueHistoryService(PortfolioService portfolioService,
-                               TransactionRepository transactionRepository,
-                               PositionRepository positionRepository,
-                               PriceQuoteRepository priceQuoteRepository,
-                               MarketDataClient marketDataClient,
-                               InMemoryExchangeRateProvider exchangeRateProvider) {
-        this.portfolioService = portfolioService;
-        this.transactionRepository = transactionRepository;
-        this.positionRepository = positionRepository;
-        this.priceQuoteRepository = priceQuoteRepository;
-        this.marketDataClient = marketDataClient;
-        this.exchangeRateProvider = exchangeRateProvider;
+    public ValueHistoryService(PortfolioService portfolios, TransactionRepository transactions,
+                               PositionRepository positions, SecurityRepository securities,
+                               MarketDataClient market, ExchangeRateProvider exchangeRates) {
+        this.portfolios = portfolios;
+        this.transactions = transactions;
+        this.positions = positions;
+        this.securities = securities;
+        this.market = market;
+        this.exchangeRates = exchangeRates;
     }
 
     @Transactional(readOnly = true)
     public ValueHistoryDto history(OwnerIdentity owner, Long portfolioId, Integer daysRequested) {
-        Portfolio portfolio = portfolioService.getById(owner, portfolioId);
-        Currency base = requireCurrency(portfolio.getBaseCurrency());
-
-        int days = daysRequested == null ? DEFAULT_DAYS
-                : Math.max(1, Math.min(MAX_DAYS, daysRequested));
-
-        List<Transaction> transactions = new ArrayList<>(
-                transactionRepository.findByPortfolioId(portfolioId, null));
-        if (transactions.isEmpty()) {
-            return new ValueHistoryDto(portfolioId, base, SOURCE_NO_DATA, List.of());
-        }
-        transactions.sort(Comparator.comparing(Transaction::executedAt));
-
-        LocalDate today = LocalDate.now();
+        var portfolio = portfolios.getById(owner, portfolioId);
+        Currency base = Currency.fromCode(portfolio.getBaseCurrency());
+        if (base == null) throw new NoExchangeRateException(portfolio.getBaseCurrency());
+        LocalDate today = LocalDate.now(MarketCalendar.MOSCOW);
+        int days = daysRequested == null ? DEFAULT_DAYS : Math.max(1, Math.min(MAX_DAYS, daysRequested));
         LocalDate start = today.minusDays(days - 1L);
-        Set<String> tickers = new LinkedHashSet<>();
-        transactions.forEach(transaction -> tickers.add(transaction.ticker()));
+        var operations = LegacyPositionBasis.sorted(transactions.findByPortfolioId(portfolioId, null), today);
+        var holdings = positions.findByPortfolioId(portfolioId);
+        if (operations.isEmpty() && holdings.isEmpty()) return new ValueHistoryDto(portfolioId, base, "no-data", List.of());
 
-        boolean marketDataReachable = true;
-        Map<String, NavigableMap<LocalDate, BigDecimal>> closesByTicker = new HashMap<>();
+        var unknown = LegacyPositionBasis.unreconciled(holdings, LegacyPositionBasis.replay(operations, base, null));
+        var tickers = new TreeSet<String>();
+        var fxDates = new HashSet<LocalDate>();
+        var currencies = new HashSet<Currency>();
+        for (var tx : operations) {
+            if (tx.type() != TransactionType.DIVIDEND) tickers.add(tx.ticker());
+            if (tx.currency() != base) {
+                fxDates.add(LegacyPositionBasis.day(tx));
+                currencies.add(tx.currency());
+            }
+        }
+        var closes = new HashMap<String, Map<LocalDate, MarketDataCandle>>();
         for (String ticker : tickers) {
-            try {
-                Optional<List<MarketDataCandle>> history = marketDataClient.history(ticker, start, today);
-                history.ifPresent(candles -> {
-                    NavigableMap<LocalDate, BigDecimal> closes = new TreeMap<>();
-                    for (MarketDataCandle candle : candles) {
-                        if (candle.close() != null) {
-                            closes.put(candle.date(), candle.close());
-                        }
-                    }
-                    if (!closes.isEmpty()) {
-                        closesByTicker.put(ticker, closes);
-                    }
-                });
-            } catch (MarketDataUnavailableException e) {
-                log.warn("График стоимости: market-data недоступен, берём сохранённые котировки: {}",
-                        e.getMessage());
-                marketDataReachable = false;
-                break;
+            if (unknown.contains(ticker)) continue;
+            String isin = securities.findByTicker(ticker).map(Security::isin).orElse(null);
+            var history = prices(ticker, isin, start, today);
+            if (!history.isEmpty()) {
+                closes.put(ticker, history);
+                fxDates.addAll(history.keySet());
             }
         }
 
-        Map<String, Position> positionsByTicker = new HashMap<>();
-        positionRepository.findByPortfolioId(portfolioId)
-                .forEach(position -> positionsByTicker.put(position.getTicker(), position));
-
-        Map<String, String> currencyByTicker = new HashMap<>();
-        transactions.forEach(transaction ->
-                currencyByTicker.putIfAbsent(transaction.ticker(), transaction.currency().getCode()));
-        positionsByTicker.forEach((ticker, position) ->
-                currencyByTicker.put(ticker, position.getCurrency()));
-
-        Map<String, NavigableMap<LocalDate, BigDecimal>> savedQuotesByTicker = new HashMap<>();
-        for (String ticker : tickers) {
-            NavigableMap<LocalDate, BigDecimal> byDate = new TreeMap<>();
-            for (Quote quote : priceQuoteRepository.findMarketHistoryByTicker(ticker)) {
-                if (!quote.currency().equals(currencyByTicker.get(ticker))) continue;
-                LocalDate date = OffsetDateTime.ofInstant(quote.quotedAt(), ZoneOffset.UTC).toLocalDate();
-                byDate.put(date, quote.price());
-            }
-            if (!byDate.isEmpty()) {
-                savedQuotesByTicker.put(ticker, byDate);
-            }
-        }
-
-        List<ValueHistoryPointDto> points = buildPoints(start, today, transactions,
-                positionsByTicker, currencyByTicker, closesByTicker, savedQuotesByTicker, base);
-
-        String priceSource = marketDataReachable && !closesByTicker.isEmpty()
-                ? SOURCE_MARKET_DATA
-                : SOURCE_LOCAL_FALLBACK;
-        return new ValueHistoryDto(portfolioId, base, priceSource, points);
+        var rates = exchangeRates.load(fxDates, currencies, base);
+        var points = points(start, today, operations, unknown, closes, rates, base);
+        return new ValueHistoryDto(portfolioId, base, closes.isEmpty() ? "no-market-data" : "market-data", points);
     }
 
-    private List<ValueHistoryPointDto> buildPoints(LocalDate start, LocalDate today,
-                                                   List<Transaction> transactions,
-                                                   Map<String, Position> positionsByTicker,
-                                                   Map<String, String> currencyByTicker,
-                                                   Map<String, NavigableMap<LocalDate, BigDecimal>> closesByTicker,
-                                                   Map<String, NavigableMap<LocalDate, BigDecimal>> savedQuotesByTicker,
-                                                   Currency base) {
-        List<ValueHistoryPointDto> points = new ArrayList<>();
-        Map<String, BigDecimal> quantities = new HashMap<>();
-        BigDecimal cashFlow = BigDecimal.ZERO;
-        int transactionIndex = 0;
-
-        for (LocalDate date = start; !date.isAfter(today); date = date.plusDays(1)) {
-            while (transactionIndex < transactions.size()
-                    && transactions.get(transactionIndex).executedAt().toLocalDate().isBefore(date.plusDays(1))) {
-                Transaction transaction = transactions.get(transactionIndex++);
-                BigDecimal gross = transaction.grossAmount();
-                BigDecimal commission = transaction.commission();
-                switch (transaction.type()) {
-                    case BUY -> {
-                        cashFlow = cashFlow.subtract(gross).subtract(commission);
-                        quantities.merge(transaction.ticker(), transaction.quantity(), BigDecimal::add);
-                    }
-                    case SELL -> {
-                        cashFlow = cashFlow.add(gross).subtract(commission);
-                        quantities.merge(transaction.ticker(), transaction.quantity().negate(), BigDecimal::add);
-                    }
-                    case DIVIDEND -> cashFlow = cashFlow.add(gross);
-                }
+    private Map<LocalDate, MarketDataCandle> prices(String ticker, String isin, LocalDate from, LocalDate through) {
+        var prices = new HashMap<LocalDate, MarketDataCandle>();
+        var duplicates = new HashSet<LocalDate>();
+        try {
+            for (var point : market.history(ticker, isin, from, through).orElse(List.of())) {
+                if (!valid(point, isin, from, through)) continue;
+                if (prices.putIfAbsent(point.date(), point) != null) duplicates.add(point.date());
             }
-
-            BigDecimal totalValue = BigDecimal.ZERO;
-            for (Map.Entry<String, BigDecimal> entry : quantities.entrySet()) {
-                BigDecimal quantity = entry.getValue();
-                if (quantity.signum() == 0) {
-                    continue;
-                }
-                String ticker = entry.getKey();
-                BigDecimal price = resolvePrice(ticker, date, positionsByTicker,
-                        closesByTicker, savedQuotesByTicker);
-                if (price == null) {
-                    continue;
-                }
-                String currencyCode = currencyByTicker.get(ticker);
-                Currency currency = currencyCode == null ? null : Currency.fromCode(currencyCode);
-                if (currency == null) {
-                    continue;
-                }
-                BigDecimal value = quantity.multiply(price).setScale(PRICE_SCALE, RoundingMode.HALF_UP);
-                totalValue = totalValue.add(
-                        exchangeRateProvider.convert(Money.of(value, currency), base).amount());
-            }
-
-            points.add(new ValueHistoryPointDto(
-                    date,
-                    totalValue.setScale(MONEY_SCALE, RoundingMode.HALF_UP),
-                    cashFlow.negate().setScale(MONEY_SCALE, RoundingMode.HALF_UP)));
+        } catch (MarketDataUnavailableException unavailable) {
+            return Map.of();
         }
-        return points;
+        duplicates.forEach(prices::remove);
+        if (!prices.isEmpty()) {
+            var first = prices.values().iterator().next();
+            if (prices.values().stream().anyMatch(point -> !first.instrument().sameListing(point.instrument())
+                    || !first.currency().equals(point.currency()) || !first.source().equals(point.source()))) return Map.of();
+        }
+        return prices;
     }
 
-    /** Цена бумаги на дату: закрытие market-data → сохранённая котировка → средняя цена покупки. */
-    private BigDecimal resolvePrice(String ticker, LocalDate date,
-                                    Map<String, Position> positionsByTicker,
-                                    Map<String, NavigableMap<LocalDate, BigDecimal>> closesByTicker,
-                                    Map<String, NavigableMap<LocalDate, BigDecimal>> savedQuotesByTicker) {
-        NavigableMap<LocalDate, BigDecimal> closes = closesByTicker.get(ticker);
-        if (closes != null) {
-            Map.Entry<LocalDate, BigDecimal> close = closes.floorEntry(date);
-            if (close != null) {
-                return close.getValue();
-            }
+    private static boolean valid(MarketDataCandle point, String isin, LocalDate from, LocalDate through) {
+        if (point == null || point.date() == null || point.date().isBefore(from) || point.date().isAfter(through)
+                || point.instrument() == null || !point.instrument().isValid()
+                || isin != null && !isin.equals(point.instrument().isin())
+                || Currency.fromCode(point.currency()) == null
+                || !("t-invest".equals(point.source()) || "moex-iss".equals(point.source()))
+                || point.valuationPrice() == null || point.valuationPrice().signum() <= 0) return false;
+        if (!point.instrument().isBond()) {
+            return point.bondPrice() == null && point.close() != null && point.close().compareTo(point.valuationPrice()) == 0;
         }
-        NavigableMap<LocalDate, BigDecimal> saved = savedQuotesByTicker.get(ticker);
-        if (saved != null) {
-            Map.Entry<LocalDate, BigDecimal> quote = saved.floorEntry(date);
-            if (quote != null) {
-                return quote.getValue();
-            }
-        }
-        Position position = positionsByTicker.get(ticker);
-        return position == null ? null : position.getAveragePrice();
+        return isin != null && point.close() == null && point.bondPrice() != null && point.bondPrice().isValid()
+                && point.date().equals(point.bondPrice().marketDate()) && point.observedAt() != null
+                && !point.observedAt().isAfter(Instant.now())
+                && point.date().equals(point.observedAt().atZone(MarketCalendar.MOSCOW).toLocalDate())
+                && point.bondPrice().dirtyPrice().compareTo(point.valuationPrice()) == 0;
     }
 
-    private Currency requireCurrency(String code) {
-        Currency currency = Currency.fromCode(code);
-        if (currency == null) {
-            throw new NoExchangeRateException(code);
+    private List<ValueHistoryPointDto> points(LocalDate start, LocalDate today, List<Transaction> ops,
+            Set<String> unknown, Map<String, Map<LocalDate, MarketDataCandle>> prices,
+            ExchangeRateProvider.Book rates, Currency base) {
+        var result = new ArrayList<ValueHistoryPointDto>();
+        var state = new java.util.TreeMap<String, LegacyPositionBasis.State>();
+        var flowGaps = new TreeSet<String>();
+        BigDecimal invested = BigDecimal.ZERO;
+        int i = 0;
+        for (LocalDate day = start; !day.isAfter(today); day = day.plusDays(1)) {
+            while (i < ops.size() && !LegacyPositionBasis.day(ops.get(i)).isAfter(day)) {
+                var tx = ops.get(i++);
+                LegacyPositionBasis.apply(state, tx, base, null);
+                var cash = switch (tx.type()) {
+                    case BUY -> tx.netAmount();
+                    case SELL -> tx.commission().subtract(tx.grossAmount());
+                    case DIVIDEND -> tx.grossAmount().negate();
+                };
+                var converted = rates.convert(cash, tx.currency(), base, LegacyPositionBasis.day(tx));
+                if (converted == null) flowGaps.add(tx.ticker());
+                else invested = invested.add(converted);
+            }
+            var gaps = new ArrayList<Gap>();
+            new TreeSet<>(unknown).forEach(ticker -> gaps.add(new Gap(ticker, Reason.HOLDING_UNVERIFIED)));
+            var bondObservations = new ArrayList<String>();
+            BigDecimal total = BigDecimal.ZERO;
+            for (var entry : state.entrySet()) {
+                var ticker = entry.getKey();
+                if (unknown.contains(ticker) || entry.getValue().quantity.signum() == 0) continue;
+                var point = prices.getOrDefault(ticker, Map.of()).get(day);
+                var holding = entry.getValue();
+                if (point == null || !holding.currency.getCode().equals(point.currency())) {
+                    gaps.add(new Gap(ticker, Reason.PRICE_UNAVAILABLE));
+                    continue;
+                }
+                var converted = rates.convert(holding.quantity.multiply(point.valuationPrice()), holding.currency, base, day);
+                if (converted == null) gaps.add(new Gap(ticker, Reason.VALUATION_FX_UNAVAILABLE));
+                else {
+                    total = total.add(converted);
+                    if (point.bondPrice() != null) bondObservations.add(ticker);
+                }
+            }
+            BigDecimal completeValue = gaps.isEmpty() ? total.setScale(2, RoundingMode.HALF_UP) : null;
+            for (var missing : flowGaps) gaps.add(new Gap(missing, Reason.CASH_FLOW_FX_UNAVAILABLE));
+            result.add(new ValueHistoryPointDto(day, completeValue,
+                    flowGaps.isEmpty() ? invested.setScale(2, RoundingMode.HALF_UP) : null,
+                    List.copyOf(gaps), List.copyOf(bondObservations)));
         }
-        return currency;
+        return result;
     }
 }

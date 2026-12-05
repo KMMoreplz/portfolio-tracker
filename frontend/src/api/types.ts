@@ -39,6 +39,7 @@ export interface PositionMetrics {
   profitPercent: number | null
   weightPercent: number | null
   valueInBase: number | null
+  costInBase: number | null
 }
 
 export interface Metrics {
@@ -47,18 +48,22 @@ export interface Metrics {
   baseCurrency: string
   valuationStatus: QuoteFreshness
   totalValue: number | null
-  totalCost: number
+  totalCost: number | null
   profit: number | null
   profitPercent: number | null
-  dividendsReceived: number
+  dividendsReceived: number | null
   positions: PositionMetrics[]
   calculatedAt: string
 }
 
+export type HistoryGapReason = 'HOLDING_UNVERIFIED' | 'PRICE_UNAVAILABLE' | 'VALUATION_FX_UNAVAILABLE' | 'CASH_FLOW_FX_UNAVAILABLE'
+
 export interface ValueHistoryPoint {
   date: string
-  totalValue: number
-  invested: number
+  totalValue: number | null
+  invested: number | null
+  gaps: { ticker: string; reason: HistoryGapReason }[]
+  bondObservations: string[]
 }
 
 export interface ValueHistory {
@@ -141,11 +146,14 @@ export interface Quote {
 
 export interface QuoteCandle {
   date: string
-  open: number
-  high: number
-  low: number
-  close: number
-  volume: number
+  open: number | null
+  high: number | null
+  low: number | null
+  close: number | null
+  volume: number | null
+  valuationPrice: number
+  currency: string
+  observedAt: string | null
 }
 
 export interface Dividend {

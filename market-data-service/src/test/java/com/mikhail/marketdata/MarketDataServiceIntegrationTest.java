@@ -88,6 +88,7 @@ class MarketDataServiceIntegrationTest {
         registry.add("t-invest.base-url", () -> baseUrl);
         registry.add("t-invest.token", () -> "test-token");
         registry.add("moex.base-url", () -> baseUrl);
+        registry.add("market-data.cbr.base-url", () -> baseUrl);
         registry.add("market-data.smart-lab.base-url", () -> baseUrl);
         registry.add("market-data.news.feeds", () -> baseUrl + "rss.xml");
         registry.add("market-data.news.cache-ttl-seconds", () -> "0");
@@ -177,12 +178,14 @@ class MarketDataServiceIntegrationTest {
                 .withStatus(200)
                 .withHeader("Content-Type", "application/json")
                 .withBody("""
-                        {"candles":[{"open":{"units":"296","nano":300000000},
+                        {"priceCurrency":"rub","candles":[{"isComplete":true,"open":{"units":"296","nano":300000000},
                         "high":{"units":"297","nano":0},
                         "low":{"units":"295","nano":700000000},
                         "close":{"units":"296","nano":700000000},
                         "volume":1001739,
-                        "time":"2026-11-01T00:00:00.000Z"}]}
+                        "time":"2026-11-01T00:00:00.000Z"},
+                        {"isComplete":false,"time":"2026-11-02T00:00:00Z","open":{"units":"999"},
+                         "high":{"units":"999"},"low":{"units":"999"},"close":{"units":"999"}}]}
                         """)));
 
         mockMvc.perform(get("/api/quotes/SBER/history")
@@ -190,8 +193,69 @@ class MarketDataServiceIntegrationTest {
                         .param("to", "2026-11-10"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[0].date").value("2026-11-01"))
+                .andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].currency").value("RUB"))
+                .andExpect(jsonPath("$[0].valuationPrice").value(296.70))
                 .andExpect(jsonPath("$[0].open").value(296.30))
                 .andExpect(jsonPath("$[0].volume").value(1001739));
+    }
+
+    @Test
+    void cbrUsesDatedNominalAndDoesNotUseFutureOrDuplicateRates() throws Exception {
+        wireMock.stubFor(WireMock.get(WireMock.urlPathEqualTo("/XML_daily.asp"))
+                .withQueryParam("date_req", WireMock.equalTo("08/11/2026"))
+                .willReturn(WireMock.okXml("""
+                        <ValCurs Date="07.11.2026">
+                          <Valute><CharCode>JPY</CharCode><Nominal>100</Nominal><Value>62,50</Value></Valute>
+                          <Valute><CharCode>USD</CharCode><Nominal>1</Nominal><Value>80</Value></Valute>
+                          <Valute><CharCode>USD</CharCode><Nominal>1</Nominal><Value>81</Value></Valute>
+                        </ValCurs>""")));
+        wireMock.stubFor(WireMock.get(WireMock.urlPathEqualTo("/XML_daily.asp"))
+                .withQueryParam("date_req", WireMock.equalTo("06/11/2026"))
+                .willReturn(WireMock.okXml("""
+                        <ValCurs Date="07.11.2026"><Valute><CharCode>JPY</CharCode>
+                          <Nominal>100</Nominal><Value>62,50</Value></Valute></ValCurs>""")));
+        mockMvc.perform(post("/internal/fx").contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"dates":["2026-11-08","2026-11-06"],"currencies":["JPY","USD"]}
+                                """))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].currency").value("JPY"))
+                .andExpect(jsonPath("$[0].requestedDate").value("2026-11-08"))
+                .andExpect(jsonPath("$[0].sourceDate").value("2026-11-07"))
+                .andExpect(jsonPath("$[0].nominal").value(100))
+                .andExpect(jsonPath("$[0].rubles").value(62.50));
+        mockMvc.perform(post("/internal/fx").contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"dates":["2026-11-08"],"currencies":["JPY"]}
+                                """))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(1));
+        wireMock.verify(1, WireMock.getRequestedFor(WireMock.urlPathEqualTo("/XML_daily.asp"))
+                .withQueryParam("date_req", WireMock.equalTo("08/11/2026")));
+    }
+
+    @Test
+    void bondHistoryUsesEachDaysNominalAndAccruedInterestWithoutInventingClose() throws Exception {
+        var identity = new InstrumentIdentity("uid-bond", "uid-bond", null, "RU0009029540", "TQCB", "bond");
+        var day = java.time.LocalDate.of(2026, 11, 6);
+        for (int i = 0; i < 2; i++) {
+            var date = day.plusDays(i * 2L);
+            var time = date.atTime(12, 0).atZone(java.time.ZoneId.of("Europe/Moscow")).toInstant();
+            var parts = new com.mikhail.common.marketdata.BondPrice(new BigDecimal("95"),
+                    new BigDecimal(i == 0 ? "1000" : "800"), new BigDecimal(i == 0 ? "10" : "1"), date);
+            var quote = new Quote("SBER", parts.dirtyPrice(), "RUB", time, "t-invest", identity, parts);
+            priceQuoteRepository.insertObservation(new QuoteObservation(quote, time.plusSeconds(5)), false);
+        }
+        stubCandidate("SBER", "uid-bond", "bond");
+        stubCard("BondBy", "uid-bond", "bond", "rub", ",\"nominal\":{\"currency\":\"rub\",\"units\":\"777\"}");
+        mockMvc.perform(get("/api/quotes/SBER/history").param("isin", "RU0009029540")
+                        .param("from", "2026-11-06").param("to", "2026-11-08"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(2))
+                .andExpect(jsonPath("$[0].valuationPrice").value(960))
+                .andExpect(jsonPath("$[0].close").doesNotExist())
+                .andExpect(jsonPath("$[1].date").value("2026-11-08"))
+                .andExpect(jsonPath("$[1].bondPrice.nominal").value(800))
+                .andExpect(jsonPath("$[1].valuationPrice").value(761));
     }
 
     @Test

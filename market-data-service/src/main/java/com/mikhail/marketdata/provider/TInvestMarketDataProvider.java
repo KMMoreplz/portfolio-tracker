@@ -125,8 +125,8 @@ public class TInvestMarketDataProvider implements MarketDataProvider {
     }
 
     @Override
-    public List<QuoteCandle> findDailyCandles(String ticker, LocalDate from, LocalDate to) {
-        Optional<InstrumentInfo> instrument = findInstrument(ticker);
+    public List<QuoteCandle> findDailyCandles(String ticker, String expectedIsin, LocalDate from, LocalDate to) {
+        Optional<InstrumentInfo> instrument = resolve(ticker, expectedIsin, true).map(Resolved::info);
         if (instrument.isEmpty() || instrument.get().identity().isBond()) {
             return List.of();
         }
@@ -139,13 +139,14 @@ public class TInvestMarketDataProvider implements MarketDataProvider {
             return List.of();
         }
         String priceCurrency = normalizedCurrency(response.get(), "priceCurrency");
-        if (priceCurrency != null && !priceCurrency.equals(instrument.get().currency())) return List.of();
+        if (!instrument.get().currency().equals(priceCurrency)) return List.of();
         JsonNode candles = response.get().get("candles");
         if (candles == null || !candles.isArray()) {
             return List.of();
         }
         List<QuoteCandle> result = new ArrayList<>();
         for (JsonNode candle : candles) {
+            if (!candle.path("isComplete").asBoolean(false)) continue;
             BigDecimal open = quotation(candle.get("open"));
             BigDecimal high = quotation(candle.get("high"));
             BigDecimal low = quotation(candle.get("low"));
@@ -153,9 +154,18 @@ public class TInvestMarketDataProvider implements MarketDataProvider {
             if (open == null || high == null || low == null || close == null) {
                 continue;
             }
-            LocalDate date = Instant.parse(candle.get("time").asText()).atZone(ZoneOffset.UTC).toLocalDate();
-            long volume = candle.hasNonNull("volume") ? candle.get("volume").asLong() : 0L;
-            result.add(new QuoteCandle(date, open, high, low, close, volume));
+            Instant timestamp;
+            try {
+                timestamp = Instant.parse(candle.path("time").asText());
+            } catch (java.time.format.DateTimeParseException invalidTime) {
+                continue;
+            }
+            if (timestamp.isAfter(Instant.now())) continue;
+            LocalDate date = timestamp.atZone(ZoneOffset.UTC).toLocalDate();
+            if (date.isBefore(from) || date.isAfter(to)) continue;
+            Long volume = candle.hasNonNull("volume") ? candle.get("volume").asLong() : null;
+            result.add(new QuoteCandle(date, open, high, low, close, volume,
+                    priceCurrency, SOURCE_NAME, instrument.get().identity(), null, null));
         }
         return result;
     }

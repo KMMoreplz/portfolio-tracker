@@ -5,6 +5,7 @@ import com.mikhail.common.marketdata.BondPrice;
 import com.mikhail.common.marketdata.InstrumentIdentity;
 import com.mikhail.common.marketdata.QuoteFreshness;
 
+import com.mikhail.portfolio.service.ExchangeRateProvider;
 import java.math.BigDecimal;
 import java.time.OffsetDateTime;
 
@@ -27,6 +28,8 @@ public record PositionMetricsDto(
         BigDecimal profit,
         BigDecimal profitPercent,
         BigDecimal weightPercent,
-        BigDecimal valueInBase
+        BigDecimal valueInBase,
+        BigDecimal costInBase,
+        ExchangeRateProvider.FxLegs valuationFx
 ) {
 }

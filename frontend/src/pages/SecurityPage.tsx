@@ -14,6 +14,20 @@ import { formatDate, formatDateTime, formatMoney } from '../api/format'
 import type { Dividends, NewsItem, Quote, QuoteCandle } from '../api/types'
 import ErrorBanner from '../components/ErrorBanner'
 
+function historyWithGaps(candles: QuoteCandle[]) {
+  const byDay = new Map(candles.map(point => [point.date, point]))
+  const parts = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Europe/Moscow',
+    year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date())
+  const part = (type: string) => parts.find(item => item.type === type)?.value
+  const end = new Date(`${part('year')}-${part('month')}-${part('day')}T00:00:00Z`)
+  return Array.from({ length: 30 }, (_, index) => {
+    const day = new Date(end)
+    day.setUTCDate(end.getUTCDate() - (29 - index))
+    const date = day.toISOString().slice(0, 10)
+    return byDay.get(date) ?? { date, valuationPrice: null }
+  })
+}
+
 /** Страница бумаги: котировка, история, дивиденды и новости по тикеру. */
 export default function SecurityPage() {
   const { ticker = '' } = useParams()
@@ -81,6 +95,8 @@ export default function SecurityPage() {
     }
   }, [ticker])
 
+  const chartPoints = candles.length > 0 ? historyWithGaps(candles) : []
+
   return (
     <section className="page">
       <div className="page-header">
@@ -113,15 +129,21 @@ export default function SecurityPage() {
 
           <div className="card">
             <h2 className="card-title">История котировки (30 дней)</h2>
+            {candles.length > 0 && chartPoints.some(point => point.valuationPrice === null) && (
+              <p className="muted small">На часть дат нет данных; пропуски не заполнены соседними ценами.</p>
+            )}
             {candlesError && <ErrorBanner message={candlesError} />}
+            {candles.some(candle => candle.observedAt != null) && (
+              <p className="muted small">Облигация: наблюдения внутри дня с НКД, не цены закрытия.</p>
+            )}
             {candles.length > 0 ? (
               <ResponsiveContainer width="100%" height={260}>
-                <LineChart data={candles} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+                <LineChart data={chartPoints} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
                   <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
                   <XAxis dataKey="date" tickFormatter={formatDate} tick={{ fontSize: 12 }} />
                   <YAxis tick={{ fontSize: 12 }} width={70} domain={['auto', 'auto']} />
                   <Tooltip formatter={(value) => formatMoney(Number(value))} />
-                  <Line type="monotone" dataKey="close" name="Цена закрытия" stroke="#2563eb" dot={false} strokeWidth={2} />
+                  <Line type="monotone" dataKey="valuationPrice" connectNulls={false} name="Цена" stroke="#2563eb" dot={{ r: 2 }} strokeWidth={2} />
                 </LineChart>
               </ResponsiveContainer>
             ) : (

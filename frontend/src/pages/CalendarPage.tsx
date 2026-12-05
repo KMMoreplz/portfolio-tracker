@@ -159,7 +159,7 @@ function PortfolioCalendar({ portfolioId }: { portfolioId: number }) {
                     <td className="num">
                       {item.payoutInBase === null
                         ? '—'
-                        : `${formatMoney(item.payoutInBase)} ${calendar.baseCurrency}`}
+                        : `${formatMoney(item.payoutInBase)} ${calendar.baseCurrency}${item.currency !== calendar.baseCurrency ? ' по курсу на сегодня' : ''}`}
                     </td>
                   </tr>
                 ))}

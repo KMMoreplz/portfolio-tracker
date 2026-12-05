@@ -79,8 +79,8 @@ public class MoexIssMarketDataProvider implements MarketDataProvider {
     }
 
     @Override
-    public List<QuoteCandle> findDailyCandles(String ticker, LocalDate from, LocalDate to) {
-        var info = findInstrument(ticker).orElse(null);
+    public List<QuoteCandle> findDailyCandles(String ticker, String expectedIsin, LocalDate from, LocalDate to) {
+        var info = findInstrument(ticker).filter(found -> expectedIsin == null || expectedIsin.equals(found.isin())).orElse(null);
         if (info == null) return List.of();
         Optional<JsonNode> response = get(
                 listingPath(info) + "/candles.json",
@@ -100,16 +100,16 @@ public class MoexIssMarketDataProvider implements MarketDataProvider {
         List<QuoteCandle> result = new ArrayList<>();
         for (JsonNode row : rows(candles)) {
             LocalDate date = dateOf(row, columns, "begin");
-            if (date == null) {
-                continue;
-            }
+            // Дневную свечу текущей сессии ISS не считаем закрытием.
+            if (date == null || date.isBefore(from) || date.isAfter(to)
+                    || !date.isBefore(LocalDate.now(com.mikhail.common.marketdata.MarketCalendar.MOSCOW))) continue;
             result.add(new QuoteCandle(
                     date,
                     decimalAt(row, columns, "open"),
                     decimalAt(row, columns, "high"),
                     decimalAt(row, columns, "low"),
                     decimalAt(row, columns, "close"),
-                    longAt(row, columns, "volume")));
+                    longAt(row, columns, "volume"), info.currency(), SOURCE_NAME, info.identity(), null, null));
         }
         return result;
     }

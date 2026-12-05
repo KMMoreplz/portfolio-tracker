@@ -32,7 +32,7 @@ public interface MarketDataProvider {
     }
 
     /** Исторические дневные свечи за период [from, to] включительно. */
-    default List<QuoteCandle> findDailyCandles(String ticker, LocalDate from, LocalDate to) {
+    default List<QuoteCandle> findDailyCandles(String ticker, String expectedIsin, LocalDate from, LocalDate to) {
         return List.of();
     }
 

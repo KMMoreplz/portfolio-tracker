@@ -52,7 +52,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 @Testcontainers
 class MarketDataIntegrationTest {
 
-    private static final LocalDate TODAY = LocalDate.now();
+    private static final LocalDate TODAY = LocalDate.now(java.time.ZoneId.of("Europe/Moscow"));
 
     /** Стаб market-data-service: дивиденды и свечи по SBER, для остального — 404. */
     private static final HttpServer STAB;
@@ -60,6 +60,8 @@ class MarketDataIntegrationTest {
     /** true — стаб отвечает 500, имитируя упавший market-data-service. */
     private static volatile boolean down;
     private static volatile String currentQuote;
+    private static volatile String fx;
+    private static volatile boolean skipYesterday;
     private static final AtomicInteger QUOTE_REQUESTS = new AtomicInteger();
 
     static {
@@ -104,6 +106,8 @@ class MarketDataIntegrationTest {
     void setUpAuthenticatedMockMvc() throws Exception {
         down = false;
         currentQuote = null;
+        fx = null;
+        skipYesterday = false;
         QUOTE_REQUESTS.set(0);
         mockMvc = MockMvcBuilders.webAppContextSetup(context)
                 .apply(springSecurity())
@@ -189,7 +193,7 @@ class MarketDataIntegrationTest {
     }
 
     @Test
-    void valueHistory_sourceDown_fallsBackToAveragePrice() throws Exception {
+    void valueHistory_sourceDownDoesNotUseAveragePrice() throws Exception {
         long portfolioId = createPortfolio("График без источника");
         buy(portfolioId, "SBER", "10", "300");
         jdbc.sql("""
@@ -201,11 +205,81 @@ class MarketDataIntegrationTest {
 
         mockMvc.perform(get("/api/portfolios/" + portfolioId + "/value-history?days=7"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.priceSource").value("local-fallback"))
+                .andExpect(jsonPath("$.priceSource").value("no-market-data"))
                 .andExpect(jsonPath("$.points.length()").value(7))
-                // котировок нет — цена по средней цене покупки: 10 × 300
-                .andExpect(jsonPath("$.points[6].totalValue").value(3000.00))
+                .andExpect(jsonPath("$.points[6].totalValue").doesNotExist())
+                .andExpect(jsonPath("$.points[6].gaps[0].reason").value("PRICE_UNAVAILABLE"))
                 .andExpect(jsonPath("$.points[6].invested").value(3000.00));
+    }
+
+    @Test
+    void distinctFxForPurchaseAndCurrentValuationAndNoCarryAcrossPriceGap() throws Exception {
+        long portfolioId = createPortfolio("Даты валютной оценки", "JPY");
+        var firstDay = TODAY.minusDays(2);
+        transaction(portfolioId, "BUY", "10", "300", "RUB", firstDay);
+        currentQuote = quote("SBER", "345", "RUB", latestFixtureTime(60), false);
+        skipYesterday = true;
+        fx = "[" + jpy(firstDay, 50) + "," + jpy(TODAY, 75) + "]";
+        String path = "/api/portfolios/" + portfolioId;
+        mockMvc.perform(get(path + "/metrics")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalValue").value(4600.00))
+                .andExpect(jsonPath("$.totalCost").value(6000.00))
+                .andExpect(jsonPath("$.profit").value(-1400.00))
+                .andExpect(jsonPath("$.positions[0].valuationFx.to.nominal").value(100));
+        mockMvc.perform(get(path + "/value-history?days=3")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.points[0].totalValue").value(6010.00))
+                .andExpect(jsonPath("$.points[1].totalValue").doesNotExist())
+                .andExpect(jsonPath("$.points[1].gaps[0].reason").value("PRICE_UNAVAILABLE"))
+                .andExpect(jsonPath("$.points[2].totalValue").value(4006.67))
+                .andExpect(jsonPath("$.points[2].invested").value(6000.00));
+
+        fx = "[" + jpy(TODAY, 75) + "]";
+        mockMvc.perform(get(path + "/metrics")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalValue").value(4600.00))
+                .andExpect(jsonPath("$.totalCost").doesNotExist())
+                .andExpect(jsonPath("$.profit").doesNotExist());
+        mockMvc.perform(get(path + "/value-history?days=3")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.points[0].gaps[0].reason").value("VALUATION_FX_UNAVAILABLE"))
+                .andExpect(jsonPath("$.points[2].invested").doesNotExist())
+                .andExpect(jsonPath("$.points[2].gaps[0].reason").value("CASH_FLOW_FX_UNAVAILABLE"));
+
+        fx = null;
+        mockMvc.perform(get(path + "/metrics")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalValue").doesNotExist())
+                .andExpect(jsonPath("$.positions[0].value").value(3450.00))
+                .andExpect(jsonPath("$.valuationStatus").value("UNAVAILABLE"));
+    }
+
+    @Test
+    void costBasisKeepsEachPurchaseRateAfterPartialSale() throws Exception {
+        var first = TODAY.minusDays(4);
+        var second = TODAY.minusDays(3);
+        var sale = TODAY.minusDays(2);
+        long portfolioId = createPortfolio("Средневзвешенная историческая база", "JPY");
+        transaction(portfolioId, "BUY", "10", "300", "RUB", first);
+        transaction(portfolioId, "BUY", "10", "300", "RUB", second);
+        transaction(portfolioId, "SELL", "10", "345", "RUB", sale);
+        currentQuote = quote("SBER", "345", "RUB", latestFixtureTime(60), false);
+        fx = "[" + jpy(first, 50) + "," + jpy(second, 75) + "," + jpy(TODAY, 75) + "]";
+        mockMvc.perform(get("/api/portfolios/" + portfolioId + "/metrics")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalCost").value(5000.00))
+                .andExpect(jsonPath("$.totalValue").value(4600.00))
+                .andExpect(jsonPath("$.profit").value(-400.00));
+    }
+
+    private static String jpy(LocalDate day, int rubles) {
+        return """
+                {"currency":"JPY","requestedDate":"%s","sourceDate":"%s","source":"cbr","nominal":100,"rubles":%s}
+                """.formatted(day, day, rubles);
+    }
+
+    private void transaction(long portfolioId, String type, String quantity, String price, String currency, LocalDate day) throws Exception {
+        mockMvc.perform(post("/api/portfolios/" + portfolioId + "/transactions").contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"type":"%s","ticker":"SBER","quantity":"%s","price":"%s","currency":"%s",
+                                 "executedAt":"%sT12:00:00+03:00"}
+                                """.formatted(type, quantity, price, currency, day)))
+                .andExpect(status().isCreated());
     }
 
     @Test
@@ -412,6 +486,10 @@ class MarketDataIntegrationTest {
             return;
         }
         String path = exchange.getRequestURI().getPath();
+        if (path.equals("/internal/fx")) {
+            respond(exchange, fx == null ? 503 : 200, fx == null ? "[]" : fx);
+            return;
+        }
         if (path.equals("/api/quotes/SBER")) {
             QUOTE_REQUESTS.incrementAndGet();
             String body = currentQuote;
@@ -431,12 +509,13 @@ class MarketDataIntegrationTest {
         if (path.startsWith("/api/quotes/SBER/history")) {
             StringBuilder candles = new StringBuilder("[");
             for (int i = 6; i >= 0; i--) {
+                if (skipYesterday && i == 1) continue;
                 if (i < 6) {
                     candles.append(',');
                 }
                 candles.append("""
-                        {"date": "%s", "open": 300.00, "high": 301.00,
-                         "low": 299.00, "close": 300.50, "volume": 1000}
+                        {"date":"%s","close":300.50,"valuationPrice":300.50,"currency":"RUB","source":"t-invest",
+                         "instrument":{"externalId":"uid-SBER","isin":"RU0009029540","tradingClass":"TQBR","kind":"share"}}
                         """.formatted(TODAY.minusDays(i)));
             }
             candles.append(']');
@@ -457,12 +536,14 @@ class MarketDataIntegrationTest {
 
     // --- помощники ---
 
-    private long createPortfolio(String name) throws Exception {
+    private long createPortfolio(String name) throws Exception { return createPortfolio(name, "RUB"); }
+
+    private long createPortfolio(String name, String base) throws Exception {
         MvcResult result = mockMvc.perform(post("/api/portfolios")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
-                                {"name": "%s", "baseCurrency": "RUB"}
-                                """.formatted(name)))
+                                {"name": "%s", "baseCurrency": "%s"}
+                                """.formatted(name, base)))
                 .andExpect(status().isCreated())
                 .andReturn();
         JsonNode body = objectMapper.readTree(result.getResponse().getContentAsString());
