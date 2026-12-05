@@ -1,6 +1,8 @@
 package com.mikhail.marketdata.dividend;
 
 import com.mikhail.common.marketdata.Dividend;
+import com.mikhail.marketdata.cache.MarketCache;
+import com.mikhail.marketdata.cache.MarketCache.Region;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
@@ -31,9 +33,11 @@ public class SmartLabDividendSource implements DividendSource {
     private static final DateTimeFormatter DATE_FORMAT = DateTimeFormatter.ofPattern("dd.MM.yyyy");
 
     private final RestClient restClient;
+    private final MarketCache cache;
 
-    public SmartLabDividendSource(RestClient smartLabRestClient) {
+    public SmartLabDividendSource(RestClient smartLabRestClient, MarketCache cache) {
         this.restClient = smartLabRestClient;
+        this.cache = cache;
     }
 
     @Override
@@ -62,10 +66,10 @@ public class SmartLabDividendSource implements DividendSource {
     }
 
     private String fetch(String path) {
-        return restClient.get()
-                .uri(path)
-                .retrieve()
-                .body(String.class);
+        // Кэшируем конкретную публичную страницу; календарь общий и не дублируется на каждый тикер.
+        String html = cache.get(Region.DIVIDEND, MarketCache.digest(SOURCE_NAME, path), cache.ttl(Region.DIVIDEND),
+                String.class, body -> !body.isBlank(), () -> restClient.get().uri(path).retrieve().body(String.class));
+        return html == null ? "" : html;
     }
 
     /** Календарь: [название, тикер, период, дивиденд, доходность, СД, купить до, реестр, выплата, цена]. */

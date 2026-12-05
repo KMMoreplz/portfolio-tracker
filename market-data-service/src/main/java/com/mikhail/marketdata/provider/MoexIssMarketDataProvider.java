@@ -5,6 +5,8 @@ import com.mikhail.common.marketdata.InstrumentIdentity;
 import com.mikhail.common.marketdata.MarketDataProvider;
 import com.mikhail.common.marketdata.Quote;
 import com.mikhail.common.marketdata.QuoteCandle;
+import com.mikhail.marketdata.cache.CachedCandles;
+import com.mikhail.marketdata.cache.CachedInstruments;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.annotation.Order;
@@ -43,10 +45,15 @@ public class MoexIssMarketDataProvider implements MarketDataProvider {
 
     private final RestClient restClient;
     private final ObjectMapper objectMapper;
+    private final CachedInstruments instruments;
+    private final CachedCandles candlesCache;
 
-    public MoexIssMarketDataProvider(RestClient moexRestClient, ObjectMapper objectMapper) {
+    public MoexIssMarketDataProvider(RestClient moexRestClient, ObjectMapper objectMapper,
+                                     CachedInstruments instruments, CachedCandles candlesCache) {
         this.restClient = moexRestClient;
         this.objectMapper = objectMapper;
+        this.instruments = instruments;
+        this.candlesCache = candlesCache;
     }
 
     @Override
@@ -75,13 +82,16 @@ public class MoexIssMarketDataProvider implements MarketDataProvider {
 
     @Override
     public Optional<InstrumentInfo> findInstrument(String ticker) {
-        return loadInstrument(ticker);
+        return instruments.find(SOURCE_NAME, ticker, null, () -> loadInstrument(ticker));
     }
 
     @Override
     public List<QuoteCandle> findDailyCandles(String ticker, String expectedIsin, LocalDate from, LocalDate to) {
         var info = findInstrument(ticker).filter(found -> expectedIsin == null || expectedIsin.equals(found.isin())).orElse(null);
-        if (info == null) return List.of();
+        return info == null ? List.of() : candlesCache.daily(info, from, to, () -> daily(info, from, to));
+    }
+
+    private List<QuoteCandle> daily(InstrumentInfo info, LocalDate from, LocalDate to) {
         Optional<JsonNode> response = get(
                 listingPath(info) + "/candles.json",
                 Map.of(

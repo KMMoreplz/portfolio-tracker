@@ -35,6 +35,9 @@ services:
       PORTFOLIO_EVENTS_KEY: ${PORTFOLIO_EVENTS_KEY:-}
     ports: ['127.0.0.1:18080:8080']
 
+  market-cache:
+    profiles: !override [dev]
+
   market-data-service:
     profiles: !override [dev]
     environment:

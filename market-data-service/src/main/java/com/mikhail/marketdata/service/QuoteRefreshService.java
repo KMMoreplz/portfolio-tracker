@@ -103,10 +103,9 @@ public class QuoteRefreshService {
         var previous = priceQuoteRepository.findLatestObservation(quote.ticker(),
                 capturedAt.minus(freshness.maxAge()), capturedAt, true, null, quote).map(QuoteObservation::quote);
         if (previous.filter(last -> last.quotedAt().isAfter(quote.quotedAt())).isPresent()
-                || !priceQuoteRepository.insertObservation(observation, true)
-                || quote.quotedAt().isBefore(capturedAt.minus(freshness.freshFor()))) {
-            return;
-        }
+                || !priceQuoteRepository.insertObservation(observation, true)) return;
+        quoteService.invalidateQuote(quote.ticker());
+        if (quote.quotedAt().isBefore(capturedAt.minus(freshness.freshFor()))) return;
         previous.filter(last -> last.currency().equals(quote.currency()))
                 .ifPresent(last -> publishIfSignificant(last, quote));
     }

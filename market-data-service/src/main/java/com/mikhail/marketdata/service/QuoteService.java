@@ -6,6 +6,8 @@ import com.mikhail.common.marketdata.Quote;
 import com.mikhail.common.marketdata.QuoteCandle;
 import com.mikhail.common.marketdata.QuoteFreshness;
 import com.mikhail.common.marketdata.QuoteObservation;
+import com.mikhail.marketdata.cache.MarketCache;
+import com.mikhail.marketdata.cache.MarketCache.Region;
 import com.mikhail.marketdata.config.QuoteFreshnessProperties;
 import com.mikhail.marketdata.repository.PriceQuoteRepository;
 import com.mikhail.marketdata.resilience.ExternalSourceUnavailableException;
@@ -39,15 +41,17 @@ public class QuoteService {
 
     private final PriceQuoteRepository priceQuoteRepository;
     private final QuoteFreshnessProperties freshness;
+    private final MarketCache cache;
 
     public QuoteService(
             List<MarketDataProvider> providers,
             ResilienceExecutor resilience,
-            PriceQuoteRepository priceQuoteRepository, QuoteFreshnessProperties freshness) {
+            PriceQuoteRepository priceQuoteRepository, QuoteFreshnessProperties freshness, MarketCache cache) {
         this.providers = providers;
         this.resilience = resilience;
         this.priceQuoteRepository = priceQuoteRepository;
         this.freshness = freshness;
+        this.cache = cache;
     }
 
     /** Наблюдение внешнего источника (без fallback); время получения фиксируется после ответа. */
@@ -103,16 +107,47 @@ public class QuoteService {
     }
 
     public Optional<QuoteDto> getQuote(String ticker, String expectedIsin) {
+        var request = MarketCache.digest(ticker, expectedIsin == null ? "" : expectedIsin);
+        try {
+            return Optional.ofNullable(cache.get(Region.QUOTE, request, ticker, cache.ttl(Region.QUOTE), QuoteDto.class,
+                    dto -> eligibleCacheQuote(dto, ticker, expectedIsin),
+                    dto -> MarketCache.listing(dto.source(), dto.instrument()),
+                    () -> readQuote(ticker, expectedIsin).orElse(null)));
+        } catch (ExternalSourceUnavailableException busy) {
+            return archivedQuote(ticker, expectedIsin, Optional.empty());
+        }
+    }
+
+    public void invalidateQuote(String ticker) {
+        cache.invalidateQuote(ticker);
+    }
+
+    private boolean eligibleCacheQuote(QuoteDto dto, String ticker, String expectedIsin) {
+        if (dto.cached() || dto.freshness() != QuoteFreshness.FRESH || dto.instrument() == null
+                || !dto.instrument().isValid() || dto.capturedAt() == null || dto.quotedAt() == null
+                || dto.quotedAt().isBefore(Instant.now().minus(freshness.freshFor()))
+                || dto.capturedAt().isAfter(Instant.now())
+                || expectedIsin != null && !expectedIsin.equals(dto.instrument().isin())) return false;
+        return providers.stream().anyMatch(provider -> provider.isEnabled() && isAdmissible(provider, ticker,
+                new Quote(dto.ticker(), dto.price(), dto.currency(), dto.quotedAt(), dto.source(), dto.instrument(), dto.bondPrice()),
+                dto.capturedAt()));
+    }
+
+    private Optional<QuoteDto> readQuote(String ticker, String expectedIsin) {
         Optional<QuoteObservation> live;
         try {
             live = fetchLiveQuote(ticker, expectedIsin);
         } catch (AmbiguousInstrumentException ambiguity) {
             return Optional.empty();
         }
+        live.filter(observed -> !observed.quote().quotedAt().isBefore(Instant.now().minus(freshness.maxAge())))
+                .ifPresent(observed -> priceQuoteRepository.insertObservation(observed, false));
+        return archivedQuote(ticker, expectedIsin, live);
+    }
+
+    private Optional<QuoteDto> archivedQuote(String ticker, String expectedIsin, Optional<QuoteObservation> live) {
         Instant now = Instant.now();
         Instant oldest = now.minus(freshness.maxAge());
-        live.filter(observed -> !observed.quote().quotedAt().isBefore(oldest))
-                .ifPresent(observed -> priceQuoteRepository.insertObservation(observed, false));
         return priceQuoteRepository.findLatestObservation(ticker, oldest, now, false,
                 expectedIsin, live.map(QuoteObservation::quote).orElse(null)).map(observed -> {
             boolean cached = live.isEmpty() || !sameQuote(live.get().quote(), observed.quote());

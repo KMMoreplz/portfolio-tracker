@@ -25,6 +25,9 @@ services:
       TELEGRAM_WORKLOAD_KEY: ${TELEGRAM_WORKLOAD_KEY:-}
       PORTFOLIO_EVENTS_KEY: ${PORTFOLIO_EVENTS_KEY:-}
 
+  market-cache:
+    profiles: !override [prod]
+
   market-data-service:
     profiles: !override [prod]
     ports: !reset []

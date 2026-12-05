@@ -7,6 +7,8 @@ import com.mikhail.common.marketdata.InstrumentInfo;
 import com.mikhail.common.marketdata.MarketDataProvider;
 import com.mikhail.common.marketdata.Quote;
 import com.mikhail.common.marketdata.QuoteCandle;
+import com.mikhail.marketdata.cache.CachedCandles;
+import com.mikhail.marketdata.cache.CachedInstruments;
 import com.mikhail.marketdata.config.TInvestProperties;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -47,15 +49,19 @@ public class TInvestMarketDataProvider implements MarketDataProvider {
     private final RestClient restClient;
     private final ObjectMapper objectMapper;
     private final TInvestProperties properties;
+    private final CachedInstruments instruments;
+    private final CachedCandles candlesCache;
     private static final ZoneId MARKET_ZONE = ZoneId.of("Europe/Moscow");
 
     public TInvestMarketDataProvider(
             RestClient tInvestRestClient,
             ObjectMapper objectMapper,
-            TInvestProperties properties) {
+            TInvestProperties properties, CachedInstruments instruments, CachedCandles candlesCache) {
         this.restClient = tInvestRestClient;
         this.objectMapper = objectMapper;
         this.properties = properties;
+        this.instruments = instruments;
+        this.candlesCache = candlesCache;
     }
 
     @Override
@@ -75,7 +81,7 @@ public class TInvestMarketDataProvider implements MarketDataProvider {
 
     @Override
     public Optional<Quote> findQuote(String ticker, String expectedIsin) {
-        var selected = resolve(ticker, expectedIsin, true).orElse(null);
+        var selected = resolve(ticker, expectedIsin).orElse(null);
         if (selected == null) return Optional.empty();
         var info = selected.info();
         var identity = info.identity();
@@ -116,21 +122,26 @@ public class TInvestMarketDataProvider implements MarketDataProvider {
 
     @Override
     public Optional<InstrumentInfo> findInstrument(String ticker) {
-        return resolve(ticker, null, false).map(Resolved::info);
+        try {
+            return instrument(ticker, null);
+        } catch (AmbiguousInstrumentException ambiguity) {
+            return Optional.empty();
+        }
     }
 
-    public Optional<String> findInstrumentUid(String ticker) {
-        return findInstrument(ticker).map(InstrumentInfo::identity).filter(id -> !id.isBond())
-                .map(InstrumentIdentity::instrumentUid);
+    private Optional<InstrumentInfo> instrument(String ticker, String isin) {
+        return instruments.find(SOURCE_NAME, ticker, isin, () -> resolve(ticker, isin).map(Resolved::info));
     }
 
     @Override
     public List<QuoteCandle> findDailyCandles(String ticker, String expectedIsin, LocalDate from, LocalDate to) {
-        Optional<InstrumentInfo> instrument = resolve(ticker, expectedIsin, true).map(Resolved::info);
-        if (instrument.isEmpty() || instrument.get().identity().isBond()) {
-            return List.of();
-        }
-        String requestBody = "{\"instrumentId\":\"" + instrument.get().identity().instrumentUid() + "\","
+        var info = instrument(ticker, expectedIsin).orElse(null);
+        return info == null || info.identity().isBond() ? List.of()
+                : candlesCache.daily(info, from, to, () -> daily(info, from, to));
+    }
+
+    private List<QuoteCandle> daily(InstrumentInfo info, LocalDate from, LocalDate to) {
+        String requestBody = "{\"instrumentId\":\"" + info.identity().instrumentUid() + "\","
                 + "\"from\":\"" + from.atStartOfDay(ZoneOffset.UTC) + "\","
                 + "\"to\":\"" + to.plusDays(1).atStartOfDay(ZoneOffset.UTC) + "\","
                 + "\"interval\":\"" + CANDLE_INTERVAL_DAY + "\"}";
@@ -139,7 +150,7 @@ public class TInvestMarketDataProvider implements MarketDataProvider {
             return List.of();
         }
         String priceCurrency = normalizedCurrency(response.get(), "priceCurrency");
-        if (!instrument.get().currency().equals(priceCurrency)) return List.of();
+        if (!info.currency().equals(priceCurrency)) return List.of();
         JsonNode candles = response.get().get("candles");
         if (candles == null || !candles.isArray()) {
             return List.of();
@@ -165,14 +176,14 @@ public class TInvestMarketDataProvider implements MarketDataProvider {
             if (date.isBefore(from) || date.isAfter(to)) continue;
             Long volume = candle.hasNonNull("volume") ? candle.get("volume").asLong() : null;
             result.add(new QuoteCandle(date, open, high, low, close, volume,
-                    priceCurrency, SOURCE_NAME, instrument.get().identity(), null, null));
+                    priceCurrency, SOURCE_NAME, info.identity(), null, null));
         }
         return result;
     }
 
     private record Resolved(InstrumentInfo info, JsonNode card, Instant readAt) {}
 
-    private Optional<Resolved> resolve(String ticker, String expectedIsin, boolean detectAmbiguity) {
+    private Optional<Resolved> resolve(String ticker, String expectedIsin) {
         JsonNode choices = post("InstrumentsService/FindInstrument",
                 "{\"query\":\"" + ticker + "\",\"apiTradeAvailableFlag\":true}")
                 .map(response -> response.get("instruments")).orElse(null);
@@ -181,10 +192,7 @@ public class TInvestMarketDataProvider implements MarketDataProvider {
         for (JsonNode candidate : choices) {
             if (!ticker.equals(text(candidate, "ticker"))
                     || expectedIsin != null && !expectedIsin.equals(text(candidate, "isin"))) continue;
-            if (selected != null) {
-                if (detectAmbiguity) throw new AmbiguousInstrumentException(ticker);
-                return Optional.empty();
-            }
+            if (selected != null) throw new AmbiguousInstrumentException(ticker);
             selected = candidate;
         }
         if (selected == null) return Optional.empty();
