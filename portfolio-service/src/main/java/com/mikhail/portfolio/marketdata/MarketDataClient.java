@@ -1,5 +1,7 @@
 package com.mikhail.portfolio.marketdata;
 
+import com.mikhail.common.marketdata.VerifiedListing;
+
 import com.mikhail.common.domain.Currency;
 import com.mikhail.common.marketdata.FxRate;
 import com.mikhail.common.marketdata.BondPrice;
@@ -74,12 +76,22 @@ public class MarketDataClient {
     }
 
     /** Политика возраста принадлежит market-data; незнакомый/старый контракт не считаем рыночным. */
-    public Optional<CurrentQuote> currentQuote(String ticker, String expectedIsin) {
+    private static org.springframework.util.MultiValueMap<String,String> params(VerifiedListing route) {
+        var values = new org.springframework.util.LinkedMultiValueMap<String,String>();
+        values.add("isin",route.isin()); values.add("source",route.source()); values.add("venue",route.venue());
+        values.add("externalId",route.externalId()); values.add("tradingClass",route.tradingClass());
+        values.add("kind",route.kind()); values.add("currency",route.currency());
+        return values;
+    }
+
+    public Optional<CurrentQuote> currentQuote(VerifiedListing route) {
+        String ticker = route.ticker();
+        String expectedIsin = route.isin();
         if (!configured) return Optional.empty();
         try {
             QuoteResponse response = restClient.get()
                     .uri(uri -> uri.path("/api/quotes/{ticker}")
-                            .queryParamIfPresent("isin", Optional.ofNullable(expectedIsin)).build(ticker))
+                            .queryParams(params(route)).build(ticker))
                     .retrieve()
                     .body(QuoteResponse.class);
             if (response == null || !ticker.equals(response.ticker()) || response.cached() == null
@@ -160,14 +172,16 @@ public class MarketDataClient {
      * Дневные свечи по тикеру за период.
      * Пустой Optional — у тикера нет истории (404), это не ошибка доступа.
      */
-    public Optional<List<MarketDataCandle>> history(String ticker, String isin, LocalDate from, LocalDate to) {
+    public Optional<List<MarketDataCandle>> history(VerifiedListing route, LocalDate from, LocalDate to) {
+        String ticker = route.ticker();
+        String isin = route.isin();
         if (!configured) {
             throw new MarketDataUnavailableException("app.market-data.base-url не задан");
         }
         try {
             MarketDataCandle[] body = restClient.get()
                     .uri(uri -> uri.path("/api/quotes/{ticker}/history").queryParam("from", from).queryParam("to", to)
-                            .queryParamIfPresent("isin", Optional.ofNullable(isin)).build(ticker))
+                            .queryParams(params(route)).build(ticker))
                     .retrieve()
                     .body(MarketDataCandle[].class);
             return body == null ? Optional.empty() : Optional.of(java.util.Arrays.stream(body).filter(java.util.Objects::nonNull).toList());

@@ -30,7 +30,7 @@ public class NewsController {
         if (tickers.isEmpty()) {
             var selection = newsService.trackedSelection();
             if (selection.portfolioCoverage() != null) response.setHeader("X-Portfolio-Tracking", selection.portfolioCoverage());
-            tickers = selection.tickers();
+            return newsService.trackedNews(selection,limit);
         }
         return newsService.getNews(tickers, limit);
     }

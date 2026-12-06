@@ -78,15 +78,15 @@ class TrackedInstrumentSnapshotIntegrationTest {
         position(first, "SHADOWONE", "RUB");
         position(second, "SHADOWONE", "RUB");
         var snapshot = read();
-        assertEquals(11, snapshot.size(), "no position, account or owner fields in the snapshot envelope");
-        assertEquals(1, snapshot.path("schemaVersion").intValue());
-        assertEquals("portfolio-legacy-securities-v1", snapshot.path("namespace").asText());
+        assertEquals(12, snapshot.size(), "no position, account or owner fields in the snapshot envelope");
+        assertEquals(2, snapshot.path("schemaVersion").intValue());
+        assertEquals("portfolio-verified-listings-v2", snapshot.path("namespace").asText());
         assertEquals("17c1ee97-25c8-41dd-915a-1715357dddf6", snapshot.path("epoch").asText());
         assertEquals(0, snapshot.path("pageIndex").intValue());
         assertTrue(snapshot.path("complete").booleanValue());
         assertEquals(1, snapshot.path("totalCount").intValue());
-        assertEquals(Long.toString(instrument), snapshot.path("ids").get(0).asText());
-        assertEquals(digest(Long.toString(instrument)), snapshot.path("setDigest").asText());
+        assertEquals(key(instrument), snapshot.path("ids").get(0).asText());
+        assertEquals(digest(key(instrument)), snapshot.path("setDigest").asText());
 
         remove(first);
         var stillPresent = read();
@@ -105,15 +105,63 @@ class TrackedInstrumentSnapshotIntegrationTest {
     }
 
     @Test
+    void manualApiCreatesStableLocalMembershipWithoutGuessingExternalListing() throws Exception {
+        var browser = register();
+        var portfolio = json.readTree(http.perform(post("/api/portfolios").with(browser)
+                .contentType(MediaType.APPLICATION_JSON).content("{\"name\":\"manual\",\"baseCurrency\":\"RUB\"}"))
+                .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString()).path("id").longValue();
+        http.perform(post("/api/portfolios/"+portfolio+"/positions").with(browser)
+                .contentType(MediaType.APPLICATION_JSON).content("{\"ticker\":\"NEWLOCAL\",\"quantity\":2,\"averagePrice\":10}"))
+                .andExpect(status().isCreated());
+        var subset = read();
+        assertEquals(0, subset.path("totalCount").intValue());
+        assertEquals(1, subset.path("unboundCount").intValue());
+        long listing = security("BOUNDAPI","RUB");
+        http.perform(post("/api/portfolios/"+portfolio+"/positions").with(browser)
+                .contentType(MediaType.APPLICATION_JSON).content("{\"ticker\":\"BOUNDAPI\",\"marketListingId\":"+listing+",\"quantity\":2,\"averagePrice\":10}"))
+                .andExpect(status().isCreated());
+        var mixed=read();
+        assertEquals(1,mixed.path("unboundCount").intValue());
+        assertEquals(key(listing),mixed.path("ids").get(0).asText());
+
+    }
+
+    @Test
+    void attachesVerifiedListingToExistingPositionWithoutReplacingIt() throws Exception {
+        var browser = register();
+        long portfolio = json.readTree(http.perform(post("/api/portfolios").with(browser)
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"name\":\"binding\",\"baseCurrency\":\"RUB\"}"))
+                .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString()).path("id").longValue();
+        String path = "/api/portfolios/" + portfolio + "/positions";
+        long id = json.readTree(http.perform(post(path).with(browser).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"ticker\":\"BINDLATER\",\"quantity\":2,\"averagePrice\":10}"))
+                .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString()).path("id").longValue();
+        assertEquals(1, read().path("unboundCount").intValue());
+
+        long verified = security("BINDLATER", "RUB");
+        long other = security("ANOTHER", "RUB");
+        http.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put(path + "/" + id).with(browser)
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"marketListingId\":" + other + ",\"quantity\":3,\"averagePrice\":10}"))
+                .andExpect(status().isBadRequest());
+        http.perform(get(path + "/" + id).with(browser)).andExpect(status().isOk()).andExpect(jsonPath("$.quantity").value(2));
+        http.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put(path + "/" + id).with(browser)
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"marketListingId\":" + verified + ",\"quantity\":2,\"averagePrice\":10}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.id").value(id));
+        var reconciled = read();
+        assertEquals(0, reconciled.path("unboundCount").intValue());
+        assertEquals(key(verified), reconciled.path("ids").get(0).asText());
+    }
+
+    @Test
     void rejectsCallerWithoutTheDedicatedWorkloadCredential() throws Exception {
-        String jwt = register().path("accessToken").asText();
+        var browser = register();
         http.perform(get(PATH)).andExpect(status().isUnauthorized());
-        http.perform(get(PATH).header("Authorization", "Bearer " + jwt))
+        http.perform(get(PATH).with(browser))
                 .andExpect(status().isUnauthorized());
         http.perform(get(PATH).header(HEADER, "pt-tg-wl-synthetic-distinct-fixture-key-20261204"))
                 .andExpect(status().isUnauthorized());
         http.perform(get(PATH).header(HEADER, KEY, KEY)).andExpect(status().isUnauthorized());
-        http.perform(get(PATH).header(HEADER, KEY).header("Authorization", "Bearer " + jwt))
+        http.perform(get(PATH).header(HEADER, KEY).header("Authorization", "Bearer unused-fixture-value"))
                 .andExpect(status().isUnauthorized());
         http.perform(get(PATH).param("ownerId", "1").header(HEADER, KEY)).andExpect(status().isBadRequest());
         assertTrue(read().path("complete").booleanValue());
@@ -125,10 +173,12 @@ class TrackedInstrumentSnapshotIntegrationTest {
         var baseline = read();
         position(ownerPortfolio, "SHADOWGAP", "RUB");
         http.perform(get(PATH).header(HEADER, KEY)).andExpect(status().isServiceUnavailable())
-                .andExpect(jsonPath("$.ids").doesNotExist());
+                .andExpect(jsonPath("$.ids").doesNotExist())
+                .andExpect(jsonPath("$.reason").value("LEGACY_BINDING_REQUIRED"));
         security("SHADOWGAP", "USD");
         http.perform(get(PATH).header(HEADER, KEY)).andExpect(status().isServiceUnavailable())
-                .andExpect(jsonPath("$.ids").doesNotExist());
+                .andExpect(jsonPath("$.ids").doesNotExist())
+                .andExpect(jsonPath("$.reason").value("LEGACY_BINDING_REQUIRED"));
         remove(ownerPortfolio);
         assertEquals(baseline.path("throughSeq"), read().path("throughSeq"));
     }
@@ -148,7 +198,7 @@ class TrackedInstrumentSnapshotIntegrationTest {
                 throw new AssertionError("portfolio_runtime must be able to publish", e);
             }
         });
-        assertEquals(Long.toString(instrument), publishedId);
+        assertEquals(key(instrument), publishedId);
         assertTrue(jdbc.sql("SELECT through_seq > 0 FROM legacy_tracked_snapshot_version")
                 .query(Boolean.class).single());
 
@@ -169,31 +219,34 @@ class TrackedInstrumentSnapshotIntegrationTest {
                 .andExpect(header().string("Cache-Control", "no-store")).andReturn().getResponse().getContentAsString());
     }
 
-    private JsonNode register() throws Exception {
-        return json.readTree(http.perform(post("/api/auth/register").contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"email":"tracked-%s@example.com","password":"synth-pass-2026"}
-                                """.formatted(UUID.randomUUID())))
-                .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString());
+    private TestBrowserSession register() throws Exception {
+        return TestBrowserSession.registerAndLogin(http, "tracked-" + UUID.randomUUID() + "@example.invalid");
     }
 
     private long portfolio() throws Exception {
         var user = register();
         return json.readTree(http.perform(post("/api/portfolios").contentType(MediaType.APPLICATION_JSON)
-                        .header("Authorization", "Bearer " + user.path("accessToken").asText())
+                        .with(user)
                         .content("{\"name\":\"Synthetic shadow portfolio\",\"baseCurrency\":\"RUB\"}"))
                 .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString()).path("id").longValue();
     }
 
     private long security(String ticker, String currency) {
-        return jdbc.sql("INSERT INTO securities (ticker, name, currency) VALUES (:ticker, :ticker, :currency) RETURNING id")
-                .param("ticker", ticker).param("currency", currency).query(Long.class).single();
+        return jdbc.sql("""
+                INSERT INTO position_market_listing(ticker,venue,source_name,external_id,issue_isin,trading_class,instrument_kind,currency,evidence_ref)
+                VALUES (:ticker,'MOEX','t-invest','uid','RU0009029540','TQBR','share',:currency,'fixture:verified') RETURNING id
+                """).param("ticker",ticker).param("currency",currency).query(Long.class).single();
+    }
+
+    private String key(long listing) {
+        return jdbc.sql("SELECT id::text || '@' || encode(sha256(convert_to(jsonb_build_array(ticker,venue,source_name,external_id,issue_isin,trading_class,instrument_kind,currency)::text,'UTF8')),'hex') FROM position_market_listing WHERE id=:id")
+                .param("id",listing).query(String.class).single();
     }
 
     private void position(long portfolio, String ticker, String currency) {
         jdbc.sql("""
-                INSERT INTO position (portfolio_id, ticker, quantity, average_price, currency)
-                VALUES (:portfolio, :ticker, 2, 10, :currency)
+                INSERT INTO position (portfolio_id, ticker, quantity, average_price, currency, market_listing_id)
+                VALUES (:portfolio, :ticker, 2, 10, :currency,(SELECT id FROM position_market_listing WHERE ticker=:ticker AND currency=:currency))
                 """).param("portfolio", portfolio).param("ticker", ticker).param("currency", currency).update();
     }
 

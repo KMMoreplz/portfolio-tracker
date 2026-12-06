@@ -132,6 +132,7 @@ try {
   let getA = () => rowsA
   let getB = () => rowsB
   const fixtureRoutes = new Map([
+    ['GET /api/auth/csrf', () => ({ headerName: 'X-CSRF-TOKEN', token: 'fixture-only-csrf' })],
     ['GET /api/auth/me', () => ({ id: 1, email: 'fixture@example.invalid' })],
     ['GET /api/portfolios', () => [101, 102].map(id => ({ id, name: `Синтетика ${id === 101 ? 'A' : 'B'}`, baseCurrency: 'RUB', createdAt: '2026-01-01T00:00:00Z' }))],
     ['GET /api/portfolios/101/transactions', () => getA()],
@@ -190,8 +191,11 @@ try {
       const responseCode = !handler ? 403 : body instanceof FixtureError ? 500 : body === undefined ? 204 : 200
       await call('Fetch.fulfillRequest', {
         requestId, responseCode,
+        responseHeaders: [
+          { name: 'Content-Type', value: 'application/json' },
+          ...(url.pathname.startsWith('/api/') ? [{ name: 'X-Session-User', value: '1' }] : []),
+        ],
         ...(responseCode === 204 ? {} : {
-          responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
           body: Buffer.from(JSON.stringify(body)).toString('base64'),
         }),
       })
@@ -204,7 +208,6 @@ try {
   await call('Emulation.setTimezoneOverride', { timezoneId: 'America/New_York' })
   await call('Page.addScriptToEvaluateOnNewDocument', { source: `
     if (location.origin === ${JSON.stringify(origin)}) {
-      localStorage.setItem('pt.token', 'ui2-fixture-only');
       if (!localStorage.getItem('pt.portfolioId')) localStorage.setItem('pt.portfolioId', '101');
     }
   ` })

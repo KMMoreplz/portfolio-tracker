@@ -43,8 +43,10 @@ public class PositionService {
         String ticker = dto.ticker().trim();
         String currency = isBlank(dto.currency()) ? PortfolioService.DEFAULT_CURRENCY : dto.currency();
         try {
-            return positionRepository.insert(portfolioId, ticker, dto.instrumentName(),
+            var result = positionRepository.insert(portfolioId, ticker, dto.instrumentName(),
                     dto.quantity(), dto.averagePrice(), currency);
+            bindVerifiedListing(result.getId(), dto.marketListingId());
+            return result;
         } catch (DuplicateKeyException e) {
             throw new PositionAlreadyExistsException(portfolioId, ticker);
         }
@@ -56,9 +58,18 @@ public class PositionService {
                 .orElseThrow(() -> new PositionNotFoundException(portfolioId, positionId));
         String instrumentName = dto.instrumentName() != null ? dto.instrumentName() : current.getInstrumentName();
         String currency = isBlank(dto.currency()) ? current.getCurrency() : dto.currency();
-        return positionRepository.update(portfolioId, positionId, instrumentName,
+        Position updated = positionRepository.update(portfolioId, positionId, instrumentName,
                         dto.quantity(), dto.averagePrice(), currency)
                 .orElseThrow(() -> new PositionNotFoundException(portfolioId, positionId));
+        bindVerifiedListing(updated.getId(), dto.marketListingId());
+        return updated;
+    }
+
+    private void bindVerifiedListing(long positionId, Long listingId) {
+        if (listingId != null && !positionRepository.bindListing(positionId, listingId)) {
+            throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.BAD_REQUEST,
+                    "Листинг не подтверждён для указанного тикера и валюты");
+        }
     }
 
     public Position delete(OwnerIdentity owner, Long portfolioId, Long positionId) {

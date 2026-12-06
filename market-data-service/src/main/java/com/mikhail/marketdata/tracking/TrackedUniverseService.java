@@ -1,5 +1,7 @@
 package com.mikhail.marketdata.tracking;
 
+import com.mikhail.common.marketdata.VerifiedListing;
+
 import com.mikhail.marketdata.config.MarketDataProperties;
 import com.mikhail.marketdata.repository.PortfolioPositionTickerRepository;
 import com.mikhail.marketdata.repository.TrackedTickerRepository;
@@ -15,8 +17,13 @@ import java.util.TreeSet;
 @Service
 public class TrackedUniverseService {
     enum Mode { LEGACY, SHADOW, SNAPSHOT }
-    public record Selection(List<String> tickers, String portfolioCoverage) {
-        public Selection { tickers = List.copyOf(tickers); }
+    public record Selection(List<String> tickers, String portfolioCoverage, List<VerifiedListing> routes,
+                            List<String> unqualified) {
+        public Selection {
+            tickers = List.copyOf(tickers);
+            routes = List.copyOf(routes);
+            unqualified = List.copyOf(unqualified);
+        }
     }
 
     private final MarketDataProperties properties;
@@ -45,6 +52,7 @@ public class TrackedUniverseService {
                     .filter(ticker -> !ticker.isEmpty()).forEach(all::add);
         }
         all.addAll(manual.findAll());
+        List<VerifiedListing> routes = List.of();
         String coverage = null;
         switch (mode) {
             case LEGACY -> all.addAll(legacy.findTickers());
@@ -53,15 +61,17 @@ public class TrackedUniverseService {
                 all.addAll(original);
                 var observed = poller.orElseThrow().latest();
                 coverage = "fresh".equals(observed.coverage())
-                        ? (new TreeSet<>(original).equals(new TreeSet<>(observed.tickers())) ? "shadow-match" : "shadow-mismatch")
+                        ? (new TreeSet<>(original).equals(new TreeSet<>(observed.tickers())) ? "shadow-tickers-match" : "shadow-mismatch")
                         : "shadow-" + observed.coverage();
             }
             case SNAPSHOT -> {
                 var observed = poller.orElseThrow().latest();
-                all.addAll(observed.tickers());
+                routes = observed.routes();
                 coverage = observed.coverage();
             }
         }
-        return new Selection(List.copyOf(all), coverage);
+        var unqualified = List.copyOf(all);
+        routes.stream().map(VerifiedListing::ticker).forEach(all::add);
+        return new Selection(List.copyOf(all), coverage, routes, unqualified);
     }
 }

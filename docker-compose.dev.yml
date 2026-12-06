@@ -26,6 +26,9 @@ services:
     profiles: !override [dev]
     environment:
       SPRING_PROFILES_ACTIVE: dev
+      BROWSER_ORIGINS: ${BROWSER_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173,http://localhost:18084,http://127.0.0.1:18084}
+      DEV_SESSION_COOKIE_NAME: ${DEV_SESSION_COOKIE_NAME:-PORTFOLIO_DEV_${COMPOSE_PROJECT_NAME}}
+      TELEGRAM_FINGERPRINT_KEY: ${TELEGRAM_FINGERPRINT_KEY:-e14-local-dev-only-signing-value-not-for-prod}
       PORTFOLIO_DB_URL: jdbc:postgresql://postgres:5432/portfolio_dev
       PORTFOLIO_RUNTIME_PASSWORD: ${PORTFOLIO_RUNTIME_PASSWORD:-local-portfolio-runtime}
       PORTFOLIO_MIGRATOR_PASSWORD: ${PORTFOLIO_MIGRATOR_PASSWORD:-local-portfolio-migrator}

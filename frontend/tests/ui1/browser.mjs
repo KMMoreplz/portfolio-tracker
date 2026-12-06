@@ -94,6 +94,7 @@ try {
         if (failure) { status=500; body={message:'Синтетическая ошибка'} } else body = data
       }
       else if (u.pathname === '/api/securities' && r.method === 'GET') body = []
+      else if (u.pathname === '/api/auth/csrf' && r.method === 'GET') body = {headerName:'X-CSRF-TOKEN',token:'fixture-only-csrf'}
       else if (u.pathname === '/api/portfolios/101/transactions' && r.method === 'POST') {
         const v = JSON.parse(r.postData); body = { ...v, id: 3, portfolioId:101, quantity:Number(v.quantity),price:Number(v.price),commission:Number(v.commission || 0),currency:v.currency || 'RUB',executedAt:v.executedAt || '2026-03-10T00:00:00Z' }; data.push(body)
       }
@@ -107,13 +108,13 @@ try {
       else if (/^\/api\/portfolios\/10[12]\/metrics$/.test(u.pathname) && r.method === 'GET') body = {portfolioId:101,portfolioName:'fixture',baseCurrency:'RUB',totalValue:0,totalCost:0,profit:0,profitPercent:null,dividendsReceived:0,positions:[],calculatedAt:'2026-01-01T00:00:00Z'}
       else if (/^\/api\/portfolios\/10[12]\/value-history$/.test(u.pathname) && r.method === 'GET') body = {portfolioId:101,baseCurrency:'RUB',priceSource:'fixture',points:[]}
       else { status = 599; body = {message:'Unexpected fixture request'}; unknown.push(`${r.method} ${u.pathname}`) }
-      await call('Fetch.fulfillRequest',{requestId:m.params.requestId,responseCode:status,responseHeaders:[{name:'Content-Type',value:'application/json'}],body:Buffer.from(JSON.stringify(body)).toString('base64')})
+      await call('Fetch.fulfillRequest',{requestId:m.params.requestId,responseCode:status,responseHeaders:[{name:'Content-Type',value:'application/json'}, ...(u.pathname.startsWith('/api/') ? [{name:'X-Session-User',value:'1'}] : [])],body:Buffer.from(JSON.stringify(body)).toString('base64')})
     } catch (e) { console.error('interception error', e) }
   }
   await call('Fetch.enable',{patterns:[{urlPattern:'*'}]})
   await call('Page.enable')
   await call('Emulation.setTimezoneOverride',{timezoneId:'America/New_York'})
-  await call('Page.addScriptToEvaluateOnNewDocument',{source:"localStorage.setItem('pt.token','fixture-only'); if (!localStorage.getItem('pt.portfolioId')) localStorage.setItem('pt.portfolioId','101')"})
+  await call('Page.addScriptToEvaluateOnNewDocument',{source:"if (!localStorage.getItem('pt.portfolioId')) localStorage.setItem('pt.portfolioId','101')"})
   await call('Page.navigate',{url:`${origin}/transactions`})
   const evaluate = async expression => { const r = await call('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true}); if (r.exceptionDetails) throw Error(JSON.stringify(r.exceptionDetails)); return r.result.value }
   await waitFor(async () => (await evaluate('document.body.innerText')).includes('ALFA'))

@@ -8,9 +8,14 @@ spring:
     default-schema: public
 app:
   security:
-    jwt:
-      secret: e14-isolated-test-only-signing-value-not-for-prod
+    browser-origins: http://localhost:5173
+    telegram-fingerprint-key: e14-isolated-test-only-telegram-value-not-for-prod
   market-data:
     base-url: ""
 notifications:
   webhook-url: ""
+server:
+  servlet:
+    session:
+      cookie:
+        secure: false

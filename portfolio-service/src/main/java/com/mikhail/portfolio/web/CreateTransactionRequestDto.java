@@ -42,6 +42,9 @@ public record CreateTransactionRequestDto(
         OffsetDateTime executedAt,
 
         @Size(max = 200, message = "наименование не длиннее 200 символов")
-        String instrumentName
+        String instrumentName,
+
+        @jakarta.validation.constraints.Positive
+        Long marketListingId
 ) {
 }

@@ -2,7 +2,7 @@ package com.mikhail.portfolio.web;
 
 import com.mikhail.portfolio.service.MetricsService;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
-import org.springframework.security.oauth2.jwt.Jwt;
+import com.mikhail.portfolio.security.SessionUser;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -22,7 +22,7 @@ public class MetricsController {
     }
 
     @GetMapping("/metrics")
-    public MetricsDto metrics(@AuthenticationPrincipal Jwt jwt, @PathVariable Long portfolioId) {
-        return metricsService.metrics(ownerIdentity(jwt), portfolioId);
+    public MetricsDto metrics(@AuthenticationPrincipal SessionUser user, @PathVariable Long portfolioId) {
+        return metricsService.metrics(ownerIdentity(user), portfolioId);
     }
 }

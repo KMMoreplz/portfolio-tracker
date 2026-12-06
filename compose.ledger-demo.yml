@@ -29,13 +29,9 @@ services:
       SPRING_PROFILES_ACTIVE: ledger-demo
       DEMO_RUNTIME_PASSWORD: ledger-demo-runtime-only
       DEMO_MIGRATOR_PASSWORD: ledger-demo-migrator-only
-    entrypoint: [/bin/sh, -ec]
-    command:
-      - |
-        JWT_SECRET=$$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
-        test "$${#JWT_SECRET}" -eq 64
-        export JWT_SECRET
-        exec java -jar /demo/app.jar
+      BROWSER_ORIGINS: http://127.0.0.1:${LEDGER_DEMO_PORT:-18085},http://localhost:${LEDGER_DEMO_PORT:-18085}
+      LEDGER_DEMO_SESSION_COOKIE_NAME: ${LEDGER_DEMO_SESSION_COOKIE_NAME:-PORTFOLIO_LEDGER_DEMO_${COMPOSE_PROJECT_NAME}_${LEDGER_DEMO_PORT:-18085}}
+    entrypoint: [java, -jar, /demo/app.jar]
     volumes:
       - type: bind
         source: ./portfolio-service/target/portfolio-service-0.1.0.jar
@@ -50,6 +46,7 @@ services:
     entrypoint: [nginx, -g, 'daemon off;']
     ports:
       - target: 8080
+        published: "${LEDGER_DEMO_PORT:-18085}"
         host_ip: 127.0.0.1
     volumes:
       - type: bind

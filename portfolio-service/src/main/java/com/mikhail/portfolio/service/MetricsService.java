@@ -136,7 +136,7 @@ public class MetricsService {
     private Evaluated evaluate(Position position, Currency base, LocalDate today, ExchangeRateProvider.Book rates,
                                LegacyPositionBasis.State historicalBasis) {
         Currency positionCurrency = requireCurrency(position.getCurrency());
-        CurrentQuote current = currentQuote(position.getTicker())
+        CurrentQuote current = currentQuote(position)
                 .filter(item -> positionCurrency.getCode().equals(item.observation().quote().currency()))
                 .orElse(null);
 
@@ -167,7 +167,8 @@ public class MetricsService {
         BigDecimal cost = position.getQuantity().multiply(position.getAveragePrice())
                 .setScale(PRICE_SCALE, RoundingMode.HALF_UP);
         BigDecimal valueInBase = value == null ? null : rates.convert(value, positionCurrency, base, today);
-        BigDecimal costInBase = positionCurrency == base || cost.signum() == 0 ? cost
+        if (historicalBasis != null && historicalBasis.ambiguousBasis) cost = null;
+        BigDecimal costInBase = cost == null ? null : positionCurrency == base || cost.signum() == 0 ? cost
                 : historicalBasis != null && historicalBasis.matchesBasis(position) ? historicalBasis.baseCost : null;
         var valuationFx = valueInBase == null || positionCurrency == base ? null : rates.provenance(positionCurrency, base, today);
 
@@ -175,14 +176,18 @@ public class MetricsService {
                 marketInstrument, bondPrice, value, cost, valueInBase, costInBase, valuationFx);
     }
 
-    private Optional<CurrentQuote> currentQuote(String ticker) {
+    private Optional<CurrentQuote> currentQuote(Position position) {
+        String ticker = position.getTicker();
         if (!marketDataClient.isConfigured()) {
             return testMarketDataProvider.flatMap(provider -> provider.findQuote(ticker))
                     .map(quote -> new CurrentQuote(new QuoteObservation(quote, Instant.now()), QuoteFreshness.FRESH));
         }
         try {
-            String expectedIsin = securityRepository.findByTicker(ticker).map(Security::isin).orElse(null);
-            return marketDataClient.currentQuote(ticker, expectedIsin);
+            return securityRepository.listing(position.getPortfolioId(), ticker).flatMap(binding ->
+                    marketDataClient.currentQuote(binding).filter(current -> {
+                        var quote = current.observation().quote();
+                        return !quote.instrument().isBond() && binding.matches(quote.source(),quote.currency(),quote.instrument());
+                    }));
         } catch (MarketDataUnavailableException unavailable) {
             return Optional.empty();
         }
@@ -268,7 +273,7 @@ public class MetricsService {
                     bondPrice,
                     currency,
                     rounded(value),
-                    cost.setScale(MONEY_SCALE, RoundingMode.HALF_UP),
+                    rounded(cost),
                     rounded(profit),
                     profitPercent,
                     weightPercent,

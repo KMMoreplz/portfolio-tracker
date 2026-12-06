@@ -4,15 +4,15 @@ upstream market_backend { server ${MARKET_DATA_UPSTREAM}; }
 
 map "$request_method:$uri" $web_backend {
     default "";
-    ~^POST:/api/auth/(register|login)$ portfolio_backend;
-    ~^GET:/api/(auth/me|securities|settings)$ portfolio_backend;
+    ~^(POST|OPTIONS):/api/auth/(register|login|logout)$ portfolio_backend;
+    ~^(GET|OPTIONS):/api/(auth/(csrf|me)|securities|settings)$ portfolio_backend;
     ~^PUT:/api/settings$ portfolio_backend;
-    ~^POST:/api/settings/telegram/(link-code|confirm)$ portfolio_backend;
-    ~^(GET|POST):/api/portfolios$ portfolio_backend;
-    ~^(GET|PUT|DELETE):/api/portfolios/[0-9]+$ portfolio_backend;
-    ~^GET:/api/portfolios/[0-9]+/(metrics|value-history|dividend-calendar)$ portfolio_backend;
-    ~^(GET|POST):/api/portfolios/[0-9]+/(positions|transactions)$ portfolio_backend;
-    ~^(GET|PUT|DELETE):/api/portfolios/[0-9]+/(positions|transactions)/[0-9]+$ portfolio_backend;
+    ~^(POST|OPTIONS):/api/settings/telegram/(link-code|confirm)$ portfolio_backend;
+    ~^(GET|POST|OPTIONS):/api/portfolios$ portfolio_backend;
+    ~^(GET|PUT|DELETE|OPTIONS):/api/portfolios/[0-9]+$ portfolio_backend;
+    ~^(GET|OPTIONS):/api/portfolios/[0-9]+/(metrics|value-history|dividend-calendar)$ portfolio_backend;
+    ~^(GET|POST|OPTIONS):/api/portfolios/[0-9]+/(positions|transactions)$ portfolio_backend;
+    ~^(GET|PUT|DELETE|OPTIONS):/api/portfolios/[0-9]+/(positions|transactions)/[0-9]+$ portfolio_backend;
     "~^GET:/market/quotes/[A-Za-z0-9][A-Za-z0-9._-]{0,31}(/history)?$" market_backend;
     "~^GET:/market/dividends/[A-Za-z0-9][A-Za-z0-9._-]{0,31}$" market_backend;
     ~^GET:/market/news$ market_backend;
@@ -31,8 +31,8 @@ map $uri $upstream_path {
     default $uri;
 }
 
-map $web_backend $upstream_authorization {
-    portfolio_backend $http_authorization;
+map $web_backend $portfolio_cookie {
+    portfolio_backend $http_cookie;
     default "";
 }
 
@@ -51,10 +51,11 @@ server {
         if ($public_news_query = 0) { return 404; }
         # Forward the same canonical path that was checked, never the original raw path.
         proxy_pass http://$web_backend$upstream_path$is_args$args;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $remote_addr;
-        proxy_set_header Authorization $upstream_authorization;
+        proxy_set_header Authorization "";
+        proxy_set_header Cookie $portfolio_cookie;
         proxy_set_header X-Service-Key "";
         proxy_set_header X-Telegram-Chat-Id "";
         proxy_set_header X-Telegram-Grant "";

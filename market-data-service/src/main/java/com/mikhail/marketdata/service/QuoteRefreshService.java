@@ -57,7 +57,29 @@ public class QuoteRefreshService {
     }
 
     public RefreshResultDto refreshAll() {
-        return refreshAll(trackedUniverse.select().tickers());
+        return refreshAll(trackedUniverse.select());
+    }
+
+    public RefreshResultDto refreshAll(TrackedUniverseService.Selection selection) {
+        var plain = refreshAll(selection.unqualified());
+        var refreshed = new ArrayList<>(plain.refreshed());
+        var failed = new ArrayList<>(plain.failed());
+        var routeResults = new ArrayList<RefreshResultDto.RouteResult>();
+        for (var route : selection.routes()) {
+            boolean observed = false;
+            try {
+                var obs = quoteService.fetchVerifiedQuote(route);
+                if (obs.isPresent() && route.matches(obs.get().quote().source(), obs.get().quote().currency(), obs.get().quote().instrument())) {
+                    store(obs.get(), false);
+                    observed = true;
+                }
+            } catch (RuntimeException unavailable) {
+                log.warn("Не удалось обновить {} через {}: {}", route.ticker(), route.source(), unavailable.getMessage());
+            }
+            (observed ? refreshed : failed).add(route.ticker());
+            routeResults.add(new RefreshResultDto.RouteResult(route, observed));
+        }
+        return new RefreshResultDto(refreshed.stream().distinct().toList(), failed.stream().distinct().toList(), routeResults);
     }
 
     public RefreshResultDto refreshAll(List<String> tickers) {
@@ -71,7 +93,7 @@ public class QuoteRefreshService {
                     log.debug("Котировка {} не получена ни одним источником", ticker);
                     continue;
                 }
-                store(quote.get());
+                store(quote.get(), true);
                 refreshed.add(ticker);
             } catch (RuntimeException exception) {
                 failed.add(ticker);
@@ -96,12 +118,12 @@ public class QuoteRefreshService {
         trackedTickerRepository.delete(ticker);
     }
 
-    private void store(QuoteObservation observation) {
+    private void store(QuoteObservation observation, boolean allowVerifiedAliases) {
         Quote quote = observation.quote();
         var capturedAt = observation.capturedAt();
         // Чтение API сохраняет fallback, но не сдвигает базу сравнения оповещений.
         var previous = priceQuoteRepository.findLatestObservation(quote.ticker(),
-                capturedAt.minus(freshness.maxAge()), capturedAt, true, null, quote).map(QuoteObservation::quote);
+                capturedAt.minus(freshness.maxAge()), capturedAt, true, null, quote, allowVerifiedAliases).map(QuoteObservation::quote);
         if (previous.filter(last -> last.quotedAt().isAfter(quote.quotedAt())).isPresent()
                 || !priceQuoteRepository.insertObservation(observation, true)) return;
         quoteService.invalidateQuote(quote.ticker());

@@ -6,16 +6,16 @@ import {
   useState,
   type ReactNode,
 } from 'react'
-import { request, tokenStore, UNAUTHORIZED_EVENT } from '../api/client'
-import type { AuthUser, TokenResponse } from '../api/types'
+import { request, restoreBrowserSession, signInBrowser, signOutBrowser, UNAUTHORIZED_EVENT } from '../api/client'
+import type { AuthUser } from '../api/types'
 
 interface AuthContextValue {
   user: AuthUser | null
-  /** true — проверка токена при загрузке ещё идёт, спиннер вместо роутинга. */
+  /** true — первоначальная проверка сессии завершилась. */
   ready: boolean
   login(email: string, password: string): Promise<void>
   register(email: string, password: string): Promise<void>
-  logout(): void
+  logout(): Promise<void>
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null)
@@ -24,30 +24,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null)
   const [ready, setReady] = useState(false)
 
-  // Восстановление сессии: токен из localStorage проверяем через /api/auth/me.
   useEffect(() => {
-    let cancelled = false
-    const token = tokenStore.get()
-    if (!token) {
-      setReady(true)
-      return
-    }
-    request<AuthUser>('/auth/me')
+    const controller = new AbortController()
+    // One-way cleanup of credentials left by older builds; never read or send them.
+    try { localStorage.removeItem('pt.token') } catch { /* Storage is optional. */ }
+    restoreBrowserSession(controller.signal)
+      .then((authenticated) => authenticated ? request<AuthUser>('/auth/me', { signal: controller.signal }) : null)
       .then((me) => {
-        if (!cancelled) setUser(me)
+        if (!controller.signal.aborted) setUser(me)
       })
       .catch(() => {
-        tokenStore.clear()
+        if (!controller.signal.aborted) setUser(null)
       })
       .finally(() => {
-        if (!cancelled) setReady(true)
+        if (!controller.signal.aborted) setReady(true)
       })
-    return () => {
-      cancelled = true
-    }
+    return () => controller.abort()
   }, [])
 
-  // 401 от любого запроса: токен уже очищен в client.ts, гасим состояние.
   useEffect(() => {
     const onUnauthorized = () => setUser(null)
     window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized)
@@ -55,24 +49,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const login = useCallback(async (email: string, password: string) => {
-    const response = await request<TokenResponse>('/auth/login', {
-      body: { email, password },
-    })
-    tokenStore.set(response.accessToken)
-    setUser({ id: response.userId, email: response.email })
+    await signInBrowser(email, password)
+    setUser(await request<AuthUser>('/auth/me'))
   }, [])
 
   const register = useCallback(async (email: string, password: string) => {
-    const response = await request<TokenResponse>('/auth/register', {
-      body: { email, password },
-    })
-    tokenStore.set(response.accessToken)
-    setUser({ id: response.userId, email: response.email })
+    await signInBrowser(email, password, { register: true })
+    setUser(await request<AuthUser>('/auth/me'))
   }, [])
 
-  const logout = useCallback(() => {
-    tokenStore.clear()
-    setUser(null)
+  const logout = useCallback(async () => {
+    await signOutBrowser()
   }, [])
 
   return (

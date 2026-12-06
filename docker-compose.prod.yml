@@ -19,7 +19,8 @@ services:
       PORTFOLIO_DB_URL: jdbc:postgresql://postgres:5432/portfolio_prod
       PORTFOLIO_RUNTIME_PASSWORD: ${PORTFOLIO_RUNTIME_PASSWORD:?required for prod}
       PORTFOLIO_MIGRATOR_PASSWORD: ${PORTFOLIO_MIGRATOR_PASSWORD:?required for prod}
-      JWT_SECRET: ${JWT_SECRET:?required for prod}
+      BROWSER_ORIGINS: ${BROWSER_ORIGINS:?HTTPS browser origin required for prod}
+      TELEGRAM_FINGERPRINT_KEY: ${TELEGRAM_FINGERPRINT_KEY:?required for prod}
       MARKET_DATA_BASE_URL: http://market-data-service:8081
       NOTIFICATIONS_WEBHOOK_URL: ${NOTIFICATIONS_WEBHOOK_URL:-}
       TELEGRAM_WORKLOAD_KEY: ${TELEGRAM_WORKLOAD_KEY:-}

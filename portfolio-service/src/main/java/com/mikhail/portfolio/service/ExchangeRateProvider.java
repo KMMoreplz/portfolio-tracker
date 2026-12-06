@@ -36,15 +36,17 @@ public class ExchangeRateProvider {
         if (!market.isConfigured()) return new Book(Map.of(), testRates.orElse(null));
         var today = LocalDate.now(MarketCalendar.MOSCOW);
         var validDays = dates.stream().filter(day -> !day.isBefore(EARLIEST) && !day.isAfter(today))
-                .sorted(java.util.Comparator.reverseOrder()).limit(366)
-                .collect(java.util.stream.Collectors.toUnmodifiableSet());
+                .sorted(java.util.Comparator.reverseOrder()).toList();
         var rates = new HashMap<Key, FxRate>();
         var duplicates = new HashSet<Key>();
-        for (FxRate rate : market.exchangeRates(validDays, needed)) {
-            if (rate.requestedDate() == null || rate.currency() == null || !validDays.contains(rate.requestedDate())
-                    || !needed.contains(rate.currency()) || !rate.appliesTo(rate.requestedDate())) continue;
-            var key = new Key(rate.currency(), rate.requestedDate());
-            if (rates.putIfAbsent(key, rate) != null) duplicates.add(key);
+        for (int offset = 0; offset < validDays.size(); offset += 366) {
+            var batch = Set.copyOf(validDays.subList(offset, Math.min(offset + 366, validDays.size())));
+            for (FxRate rate : market.exchangeRates(batch, needed)) {
+                if (rate.requestedDate() == null || rate.currency() == null || !batch.contains(rate.requestedDate())
+                        || !needed.contains(rate.currency()) || !rate.appliesTo(rate.requestedDate())) continue;
+                var key = new Key(rate.currency(), rate.requestedDate());
+                if (rates.putIfAbsent(key, rate) != null) duplicates.add(key);
+            }
         }
         duplicates.forEach(rates::remove);
         return new Book(Map.copyOf(rates), null);

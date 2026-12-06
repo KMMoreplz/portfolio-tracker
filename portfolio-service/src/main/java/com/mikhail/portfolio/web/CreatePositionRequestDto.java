@@ -29,6 +29,8 @@ public record CreatePositionRequestDto(
         BigDecimal averagePrice,
 
         @Pattern(regexp = "^[A-Z]{3}$", message = "валюта — трёхбуквенный код ISO 4217 в верхнем регистре")
-        String currency
+        String currency,
+
+        @jakarta.validation.constraints.Positive Long marketListingId
 ) {
 }

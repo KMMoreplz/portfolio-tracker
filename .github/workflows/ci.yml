@@ -57,6 +57,7 @@ jobs:
                   'com.mikhail.portfolio.AuthApiIntegrationTest',
                   'com.mikhail.portfolio.BotAuthorizationIntegrationTest',
                   'com.mikhail.portfolio.MarketDataIntegrationTest',
+                  'com.mikhail.portfolio.TrackedInstrumentSnapshotIntegrationTest',
                   'com.mikhail.portfolio.MetricsApiIntegrationTest',
                   'com.mikhail.portfolio.OwnershipApiIntegrationTest',
                   'com.mikhail.portfolio.PortfolioApiIntegrationTest',
@@ -65,7 +66,12 @@ jobs:
                   'com.mikhail.portfolio.SettingsApiIntegrationTest',
                   'com.mikhail.portfolio.TransactionApiIntegrationTest',
               ),
-              'market-data-service': ('com.mikhail.marketdata.MarketDataServiceIntegrationTest',),
+              'market-data-service': (
+                  'com.mikhail.marketdata.MarketDataServiceIntegrationTest',
+                  'com.mikhail.marketdata.MarketRedisCacheIntegrationTest',
+                  'com.mikhail.marketdata.currency.CbrPriorityTest',
+                  'com.mikhail.marketdata.tracking.PortfolioTrackingCutoverIntegrationTest',
+              ),
               'telegram-bot-service': (
                   'com.mikhail.telegrambot.ProfileStartupTest',
                   'com.mikhail.telegrambot.web.EventApiIntegrationTest',
@@ -115,5 +121,6 @@ jobs:
           lock_sha=$(sha256sum package-lock.json)
           npm ci
           npm run build
+          node --test tests/browser-session.test.mjs
           test -s dist/index.html
           printf '%s\n' "$lock_sha" | sha256sum -c -

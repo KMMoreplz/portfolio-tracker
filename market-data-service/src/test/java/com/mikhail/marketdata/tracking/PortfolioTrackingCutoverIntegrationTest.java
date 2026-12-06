@@ -20,7 +20,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
-import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -71,7 +71,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 @Testcontainers
 class PortfolioTrackingCutoverIntegrationTest {
     private static final UUID EPOCH = UUID.fromString("17c1ee97-25c8-41dd-915a-1715357dddf6");
-    private static final String NS = "portfolio-legacy-securities-v1";
+    private static final String NS = "portfolio-verified-listings-v2";
     private static final String KEY = "pt-market-tracked-synthetic-only-fixture-key-20261204";
     private static final String OPS = "synthetic-market-ops-fixture";
     private static final AtomicReference<String> PAGE = new AtomicReference<>();
@@ -99,18 +99,22 @@ class PortfolioTrackingCutoverIntegrationTest {
     @Autowired JdbcClient jdbc;
     @Autowired TransactionTemplate tx;
     @Autowired PortfolioTrackingShadowPoller poller;
+    @Autowired TrackedUniverseService trackedUniverse;
     @Autowired ObjectMapper json;
     @Autowired MarketDataProperties marketProperties;
     @Autowired TrackedTickerRepository manual;
     @Autowired PortfolioPositionTickerRepository legacy;
-    @MockitoBean QuoteService quoteService;
+    @MockitoSpyBean QuoteService quoteService;
 
     @Test
     void bothConsumersSwitchAndKeepLastProvedMembershipWithoutCrossSchemaSql() throws Exception {
-        when(quoteService.getQuotes(anyList())).thenAnswer(call -> call.<List<String>>getArgument(0).stream()
+        org.mockito.Mockito.doAnswer(call -> call.<List<String>>getArgument(0).stream()
                 .map(PortfolioTrackingCutoverIntegrationTest::quote)
-                .map(q -> QuoteDto.of(observation(q), false, QuoteFreshness.FRESH)).toList());
-        when(quoteService.fetchLiveQuote(anyString())).thenAnswer(call -> Optional.of(observation(quote(call.getArgument(0)))));
+                .map(q -> QuoteDto.of(observation(q), false, QuoteFreshness.FRESH)).toList()).when(quoteService).getQuotes(anyList());
+        org.mockito.Mockito.doAnswer(call -> Optional.of(observation(quote(call.getArgument(0)))))
+                .when(quoteService).fetchLiveQuote(anyString());
+        org.mockito.Mockito.doAnswer(call -> Optional.of(observation(quote(call.<com.mikhail.common.marketdata.VerifiedListing>getArgument(0).ticker()))))
+                .when(quoteService).fetchVerifiedQuote(org.mockito.ArgumentMatchers.any());
         jdbc.sql("INSERT INTO market_data.tracked_tickers (ticker) VALUES ('MANUAL')").update();
         jdbc.sql("INSERT INTO public.position (ticker) VALUES ('LEGACYONLY')").update();
         jdbc.sql("REVOKE SELECT (ticker) ON public.position FROM market_runtime").update();
@@ -127,13 +131,29 @@ class PortfolioTrackingCutoverIntegrationTest {
                 VALUES (:ns, :epoch, 'fixture-r1', '17', 'MAPPED', 'FIXTURE', 'fixture:independent-catalog/17'),
                        (:ns, :epoch, 'fixture-r1', '18', 'MANUAL', 'FIXTURE', 'fixture:independent-catalog/18')
                 """).param("ns", NS).param("epoch", EPOCH).update();
+        // Old ticker/venue-only aliases do not attest a specific issue or provider listing.
         PAGE.set(page(7, Instant.now().minusSeconds(1), "17", "18"));
         asRuntime(poller::poll);
+        assertEquals("unavailable", poller.latest().coverage());
+        jdbc.sql("""
+                UPDATE market_data.portfolio_tracking_mapping SET source_name='fixture-quote',
+                  external_id=route_ticker, issue_isin='RU0009029540', trading_class='F1', instrument_kind='share', currency='RUB'
+                """).update();
+        PAGE.set(page(7, Instant.now().minusSeconds(1), "17", "18"));
+        asRuntime(poller::poll);
+        assertEquals("unavailable", poller.latest().coverage(), "bare IDs cannot prove the producer and consumer agree on the listing");
+        PAGE.set(page(7, Instant.now().minusSeconds(1), key("17"), key("18")));
+        asRuntime(poller::poll);
         asRuntime(() -> universe("fresh", "CFG", "MANUAL", "MAPPED"));
+        asRuntime(() -> assertEquals(List.of("CFG", "MANUAL"), trackedUniverse.select().unqualified(),
+                "a manual subscription and a qualified listing are separate inputs"));
         asRuntime(() -> {
             http.perform(post("/api/refresh").header("X-Service-Key", OPS)).andExpect(status().isAccepted())
                     .andExpect(header().string("X-Portfolio-Tracking", "fresh"))
-                    .andExpect(jsonPath("$.refreshed", containsInAnyOrder("CFG", "MANUAL", "MAPPED")));
+                    .andExpect(jsonPath("$.refreshed", containsInAnyOrder("CFG", "MANUAL", "MAPPED")))
+                    .andExpect(jsonPath("$.routeResults[?(@.listing.ticker=='MANUAL')].listing.tradingClass", containsInAnyOrder("F1")));
+            http.perform(get("/api/news").header("X-Service-Key", OPS)).andExpect(status().isOk())
+                    .andExpect(jsonPath("$[?(@.title=='MAPPED bulletin')].listingCandidates[0].tradingClass", containsInAnyOrder("F1")));
             assertEquals(List.of("CFG", "MANUAL", "MAPPED"), jdbc.sql("""
                     SELECT DISTINCT ticker FROM market_data.price_quotes ORDER BY ticker
                     """).query(String.class).list());
@@ -141,6 +161,17 @@ class PortfolioTrackingCutoverIntegrationTest {
                     .andExpect(header().doesNotExist("X-Portfolio-Tracking"))
                     .andExpect(jsonPath("$[*].tickers[0]", containsInAnyOrder("EXPLICIT")));
         });
+
+        // The coverage belongs to the stored routes, including when another poller publishes them.
+        var peer = new PortfolioTrackingShadowPoller(json, new PortfolioTrackingStore(jdbc, json),
+                ORIGIN, KEY, EPOCH, "PT1M", "fixture-r1");
+        PAGE.set(page(7, Instant.now().minusSeconds(1), key("17"), key("18"))
+                .replace("\"unboundCount\":0", "\"unboundCount\":2"));
+        asRuntime(peer::poll);
+        assertEquals("partial-unbound", peer.latest().coverage(), "peer accepted partial snapshot");
+        asRuntime(() -> universe("partial-unbound", "CFG", "MANUAL", "MAPPED"));
+        PAGE.set(page(7, Instant.now().minusSeconds(1), key("17"), key("18")));
+        asRuntime(poller::poll);
 
         // Deliberate pre-retirement rollback is distinct from an automatic outage fallback.
         jdbc.sql("GRANT SELECT (ticker) ON public.position TO market_runtime").update();
@@ -152,7 +183,7 @@ class PortfolioTrackingCutoverIntegrationTest {
         });
         jdbc.sql("DELETE FROM public.position").update();
         jdbc.sql("INSERT INTO public.position (ticker) VALUES ('MANUAL'), ('MAPPED')").update();
-        asRuntime(() -> assertEquals("shadow-match", shadow.select().portfolioCoverage()));
+        asRuntime(() -> assertEquals("shadow-tickers-match", shadow.select().portfolioCoverage()));
         jdbc.sql("REVOKE SELECT (ticker) ON public.position FROM market_runtime").update();
 
         PAGE.set(page(8, Instant.now().minusSeconds(1), "999"));
@@ -174,6 +205,11 @@ class PortfolioTrackingCutoverIntegrationTest {
         PAGE.set(page(8, Instant.now().minusSeconds(1)));
         asRuntime(poller::poll);
         asRuntime(() -> universe("fresh", "CFG", "MANUAL"));
+    }
+
+    private String key(String id) {
+        return jdbc.sql("SELECT instrument_id || '@' || encode(sha256(convert_to(jsonb_build_array(route_ticker,venue,source_name,external_id,issue_isin,trading_class,instrument_kind,currency)::text,'UTF8')),'hex') FROM market_data.portfolio_tracking_mapping WHERE instrument_id=:id")
+                .param("id",id).query(String.class).single();
     }
 
     private void universe(String coverage, String... tickers) throws Exception {
@@ -205,7 +241,7 @@ class PortfolioTrackingCutoverIntegrationTest {
     }
 
     private static Quote quote(String ticker) {
-        return new Quote(ticker, BigDecimal.TEN, "RUB", Instant.now(), "fixture-quote", new InstrumentIdentity(ticker, null, null, null, "F1", "share"), null);
+        return new Quote(ticker, BigDecimal.TEN, "RUB", Instant.now(), "fixture-quote", new InstrumentIdentity(ticker, null, null, "RU0009029540", "F1", "share"), null);
     }
 
     private static String page(long seq, Instant confirmed, String... ids) throws Exception {
@@ -216,7 +252,7 @@ class PortfolioTrackingCutoverIntegrationTest {
             hash.update(bytes);
         }
         return """
-                {"schemaVersion":1,"namespace":"%s","epoch":"%s","snapshotId":"%s","throughSeq":%d,
+                {"schemaVersion":2,"unboundCount":0,"namespace":"%s","epoch":"%s","snapshotId":"%s","throughSeq":%d,
                  "confirmedAsOf":"%s","pageIndex":0,"ids":%s,"totalCount":%d,"setDigest":"%s","complete":true}
                 """.formatted(NS, EPOCH, UUID.randomUUID(), seq, confirmed,
                 List.of(ids).stream().map(id -> "\"" + id + "\"").collect(java.util.stream.Collectors.joining(",", "[", "]")),
@@ -242,7 +278,7 @@ class PortfolioTrackingCutoverIntegrationTest {
                 try (request) {
                     String items = List.of("CFG", "MANUAL", "MAPPED", "LEGACYONLY", "EXPLICIT").stream()
                             .map(ticker -> "<item><title>" + ticker + " bulletin</title><link>https://example.test/" + ticker
-                                    + "</link><description>Fixture</description></item>").collect(java.util.stream.Collectors.joining());
+                                    + "</link><description>RU0009029540 FIXTURE:F1:" + ticker + "</description></item>").collect(java.util.stream.Collectors.joining());
                     byte[] data = ("<rss version=\"2.0\"><channel><title>fixture</title>" + items + "</channel></rss>")
                             .getBytes(StandardCharsets.UTF_8);
                     request.sendResponseHeaders(200, data.length);

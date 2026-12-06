@@ -7,7 +7,10 @@ import com.mikhail.portfolio.repository.UserRepository;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.server.ResponseStatusException;
-import com.mikhail.portfolio.security.JwtService;
+import org.springframework.beans.factory.annotation.Value;
+
+import javax.crypto.SecretKey;
+import javax.crypto.spec.SecretKeySpec;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -31,13 +34,15 @@ public class TelegramLinkService {
     private static final SecureRandom RANDOM = new SecureRandom();
 
     private final JdbcClient jdbc;
-    private final JwtService jwt;
+    private final SecretKey fingerprintKey;
     private final TelegramRateLimiter rateLimiter;
     private final UserRepository users;
 
-    public TelegramLinkService(JdbcClient jdbc, JwtService jwt, TelegramRateLimiter rateLimiter, UserRepository users) {
+    public TelegramLinkService(JdbcClient jdbc,
+                               @Value("${app.security.telegram-fingerprint-key}") String fingerprintKey,
+                               TelegramRateLimiter rateLimiter, UserRepository users) {
         this.jdbc = jdbc;
-        this.jwt = jwt;
+        this.fingerprintKey = new SecretKeySpec(fingerprintKey.getBytes(StandardCharsets.UTF_8), "HmacSHA256");
         this.rateLimiter = rateLimiter;
         this.users = users;
     }
@@ -207,7 +212,7 @@ public class TelegramLinkService {
     private byte[] mac(String purpose, String value) {
         try {
             Mac mac = Mac.getInstance("HmacSHA256");
-            mac.init(jwt.signingKey());
+            mac.init(fingerprintKey);
             return mac.doFinal(("telegram-link-v1:" + purpose + ":" + value).getBytes(StandardCharsets.UTF_8));
         } catch (GeneralSecurityException e) {
             throw new IllegalStateException("Не удалось вычислить отпечаток привязки", e);

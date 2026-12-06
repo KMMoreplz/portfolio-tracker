@@ -9,7 +9,6 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
-import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.ActiveProfiles;
@@ -109,17 +108,18 @@ class MarketDataIntegrationTest {
         fx = null;
         skipYesterday = false;
         QUOTE_REQUESTS.set(0);
+        mockMvc = MockMvcBuilders.webAppContextSetup(context).apply(springSecurity()).build();
+        var browser = register();
         mockMvc = MockMvcBuilders.webAppContextSetup(context)
                 .apply(springSecurity())
-                .defaultRequest(get("/")
-                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + register()))
+                .defaultRequest(get("/").with(browser))
                 .build();
     }
 
     @AfterEach
     void restoreStab() {
         down = false;
-        jdbc.sql("DELETE FROM price_quotes WHERE source = 'fixture-market'").update();
+        jdbc.sql("DELETE FROM price_quotes WHERE source = 't-invest'").update();
         jdbc.sql("UPDATE securities SET isin = NULL WHERE ticker = 'SBER'").update();
     }
 
@@ -175,6 +175,91 @@ class MarketDataIntegrationTest {
     // --- история стоимости ---
 
     @Test
+    void currentBindingDoesNotProvePreviouslyHeldDays() throws Exception {
+        long portfolioId = createPortfolio("Недатированная привязка");
+        transaction(portfolioId, "BUY", "10", "300", "RUB", TODAY.minusDays(2));
+
+        mockMvc.perform(get("/api/portfolios/" + portfolioId + "/value-history?days=3"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.points[2].totalValue").value(3005.00))
+                .andExpect(jsonPath("$.points[0].totalValue").doesNotExist())
+                .andExpect(jsonPath("$.points[0].gaps[0].reason").value("PRICE_UNAVAILABLE"));
+    }
+
+    @Test
+    void firstBuyBindsSuppliedCatalogListingNotSameTickerAlternative() throws Exception {
+        long portfolioId = createPortfolio("Выбор листинга");
+        catalogListing("uid-other", "TQTF", "RUB");
+        long selected = catalogListing("uid-SBER", "TQBR", "RUB");
+        exactBuy(portfolioId, selected, TODAY.minusDays(2));
+
+        assertEquals(selected, jdbc.sql("SELECT market_listing_id FROM position WHERE portfolio_id=:p")
+                .param("p", portfolioId).query(Long.class).optional().orElse(-1L));
+        mockMvc.perform(get("/api/portfolios/" + portfolioId + "/value-history?days=3"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.points[0].totalValue").value(3005.00));
+    }
+
+    @Test
+    void rebindUsesNewListingOnlyFromObservationDay() throws Exception {
+        long portfolioId = createPortfolio("Смена листинга");
+        long first = catalogListing("uid-SBER", "TQBR", "RUB");
+        long second = catalogListing("uid-other", "TQTF", "RUB");
+        exactBuy(portfolioId, first, TODAY.minusDays(2));
+        long position = jdbc.sql("SELECT id FROM position WHERE portfolio_id=:p")
+                .param("p", portfolioId).query(Long.class).single();
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put(
+                        "/api/portfolios/" + portfolioId + "/positions/" + position)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"quantity":10,"averagePrice":300,"marketListingId":%d}
+                                """.formatted(second)))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(get("/api/portfolios/" + portfolioId + "/value-history?days=3"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.points[2].totalValue").value(9100.00))
+                .andExpect(jsonPath("$.points[0].totalValue").value(3005.00));
+    }
+
+    @Test
+    void fullSaleKeepsClosedHistoryAndReopenUsesOnlyNewEvidence() throws Exception {
+        long portfolioId = createPortfolio("Повторная покупка");
+        long first = catalogListing("uid-SBER", "TQBR", "RUB");
+        long second = catalogListing("uid-other", "TQTF", "RUB");
+        exactBuy(portfolioId, first, TODAY.minusDays(3));
+        transaction(portfolioId, "SELL", "10", "300", "RUB", TODAY.minusDays(2));
+        String history = "/api/portfolios/" + portfolioId + "/value-history?days=4";
+        mockMvc.perform(get(history)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.points[1].totalValue").value(0.00))
+                .andExpect(jsonPath("$.points[0].totalValue").value(3005.00));
+        exactBuy(portfolioId, second, TODAY.minusDays(1));
+        mockMvc.perform(get(history)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.points[0].totalValue").value(3005.00))
+                .andExpect(jsonPath("$.points[1].totalValue").value(0.00))
+                .andExpect(jsonPath("$.points[2].totalValue").value(9100.00));
+    }
+
+    private long catalogListing(String external, String board, String currency) {
+        return jdbc.sql("""
+                INSERT INTO position_market_listing(ticker,venue,source_name,external_id,issue_isin,trading_class,
+                        instrument_kind,currency,evidence_ref)
+                VALUES ('SBER','MOEX','t-invest',:external,'RU0009029540',:board,'share',:currency,'fixture:catalog/1')
+                RETURNING id
+                """).param("external", external).param("board", board).param("currency", currency).query(Long.class).single();
+    }
+
+    private void exactBuy(long portfolioId, long listingId, LocalDate day) throws Exception {
+        mockMvc.perform(post("/api/portfolios/" + portfolioId + "/transactions")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"type":"BUY","ticker":"SBER","quantity":"10","price":"300",
+                                 "currency":"RUB","executedAt":"%sT00:00:00+03:00","marketListingId":"%d"}
+                                """.formatted(day, listingId)))
+                .andExpect(status().isCreated());
+    }
+
+    @Test
     void valueHistory_pricesFromMarketDataHistory() throws Exception {
         long portfolioId = createPortfolio("График");
         buy(portfolioId, "SBER", "10", "300");
@@ -216,7 +301,7 @@ class MarketDataIntegrationTest {
     void distinctFxForPurchaseAndCurrentValuationAndNoCarryAcrossPriceGap() throws Exception {
         long portfolioId = createPortfolio("Даты валютной оценки", "JPY");
         var firstDay = TODAY.minusDays(2);
-        transaction(portfolioId, "BUY", "10", "300", "RUB", firstDay);
+        exactBuy(portfolioId, catalogListing("uid-SBER", "TQBR", "RUB"), firstDay);
         currentQuote = quote("SBER", "345", "RUB", latestFixtureTime(60), false);
         skipYesterday = true;
         fx = "[" + jpy(firstDay, 50) + "," + jpy(TODAY, 75) + "]";
@@ -267,9 +352,20 @@ class MarketDataIntegrationTest {
                 .andExpect(jsonPath("$.profit").value(-400.00));
     }
 
+    @Test void simultaneousTradesDoNotMakeNativeProfitCertain() throws Exception {
+        long portfolio = createPortfolio("Simultaneous");
+        transaction(portfolio,"BUY","1","10","RUB",TODAY.minusDays(2));
+        transaction(portfolio,"BUY","1","30","RUB",TODAY.minusDays(1));
+        transaction(portfolio,"SELL","1","20","RUB",TODAY.minusDays(1));
+        currentQuote = quote("SBER","35","RUB",latestFixtureTime(10),false);
+        mockMvc.perform(get("/api/portfolios/"+portfolio+"/metrics")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalValue").value(35)).andExpect(jsonPath("$.totalCost").doesNotExist())
+                .andExpect(jsonPath("$.profit").doesNotExist());
+    }
+
     private static String jpy(LocalDate day, int rubles) {
         return """
-                {"currency":"JPY","requestedDate":"%s","sourceDate":"%s","source":"cbr","nominal":100,"rubles":%s}
+                {"currency":"JPY","requestedDate":"%s","sourceDate":"%s","source":"cbr","applicability":"CBR_XML_DAILY_DATE_REQ","nominal":100,"rubles":%s}
                 """.formatted(day, day, rubles);
     }
 
@@ -280,6 +376,7 @@ class MarketDataIntegrationTest {
                                  "executedAt":"%sT12:00:00+03:00"}
                                 """.formatted(type, quantity, price, currency, day)))
                 .andExpect(status().isCreated());
+        bindFixture(portfolioId, "SBER");
     }
 
     @Test
@@ -318,7 +415,7 @@ class MarketDataIntegrationTest {
                 .andExpect(jsonPath("$.positions[0].quantity").value(10))
                 .andExpect(jsonPath("$.totalValue").value(3212.50))
                 .andExpect(jsonPath("$.totalCost").value(3000.00))
-                .andExpect(jsonPath("$.positions[0].priceSource").value("fixture-market"));
+                .andExpect(jsonPath("$.positions[0].priceSource").value("t-invest"));
 
         String updatedAt = latestFixtureTime(60);
         currentQuote = quote("SBER", "344.10", "RUB", updatedAt, false);
@@ -330,7 +427,7 @@ class MarketDataIntegrationTest {
 
         assertEquals(2, QUOTE_REQUESTS.get());
         assertEquals(List.of("321.25000000", "344.10000000"), jdbc.sql("""
-                SELECT price::text FROM price_quotes WHERE ticker = 'SBER' AND source = 'fixture-market'
+                SELECT price::text FROM price_quotes WHERE ticker = 'SBER' AND source = 't-invest'
                 ORDER BY quoted_at
                 """).query(String.class).list());
     }
@@ -370,6 +467,16 @@ class MarketDataIntegrationTest {
     }
 
     @Test
+    void matchingTickerWithoutVerifiedBindingCannotValueAPosition() throws Exception {
+        long portfolioId = createPortfolio("Unbound");
+        mockMvc.perform(post("/api/portfolios/"+portfolioId+"/positions").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"ticker\":\"SBER\",\"quantity\":2,\"averagePrice\":10}"))
+                .andExpect(status().isCreated());
+        currentQuote = quote("SBER", "321", "RUB", latestFixtureTime(10), false);
+        expectUnavailable("/api/portfolios/"+portfolioId+"/metrics");
+    }
+
+    @Test
     void knownIsinRejectsSameTickerAndCurrencyOfDifferentIssue() throws Exception {
         long portfolioId = createPortfolio("Совпали тикер и валюта");
         buy(portfolioId, "SBER", "10", "300");
@@ -385,10 +492,12 @@ class MarketDataIntegrationTest {
     }
 
     @Test
-    void verifiedBondUsesDirtyMoneyButNotAClaimedOrAmbiguousPercentAsMoney() throws Exception {
+    void undatedBondComponentsAreNotMoney() throws Exception {
         long portfolioId = createPortfolio("Денежная оценка облигации");
         buy(portfolioId, "SBER", "10", "300");
         jdbc.sql("UPDATE securities SET isin = 'RU0009029540' WHERE ticker = 'SBER'").update();
+        jdbc.sql("UPDATE position_market_listing SET instrument_kind='bond' WHERE id IN (SELECT market_listing_id FROM position WHERE portfolio_id=:p)")
+                .param("p",portfolioId).update();
         var marketTime = latestFixtureTime(5);
         var marketDate = java.time.Instant.parse(marketTime).atZone(java.time.ZoneId.of("Europe/Moscow")).toLocalDate();
         var basis = """
@@ -398,8 +507,7 @@ class MarketDataIntegrationTest {
         currentQuote = withIdentity(rawQuote("SBER", "95.5", "RUB", marketTime, marketTime, false, "FRESH"), "RU0009029540", "bond", basis);
         expectUnavailable(path);
         currentQuote = withIdentity(rawQuote("SBER", "972.25", "RUB", marketTime, marketTime, false, "FRESH"), "RU0009029540", "bond", basis);
-        mockMvc.perform(get(path)).andExpect(status().isOk())
-                .andExpect(jsonPath("$.totalValue").value(9722.50));
+        expectUnavailable(path);
     }
 
     private static String withIdentity(String quote, String isin, String kind, String bond) {
@@ -436,7 +544,7 @@ class MarketDataIntegrationTest {
                 quote("SBER", "0", "RUB", timestamp, false),
                 quote("SBER", "999999999999.999999999", "RUB", timestamp, false),
                 quote("SBER", "0.000000001", "RUB", timestamp, false),
-                "{\"ticker\":\"SBER\",\"price\":321,\"currency\":\"RUB\",\"source\":\"fixture-market\"}")) {
+                "{\"ticker\":\"SBER\",\"price\":321,\"currency\":\"RUB\",\"source\":\"t-invest\"}")) {
             currentQuote = invalid;
             expectUnavailable(metrics);
         }
@@ -470,7 +578,7 @@ class MarketDataIntegrationTest {
                                    String capturedAt, boolean cached, String freshness) {
         return """
                 {"ticker":"%s","price":%s,"currency":"%s","quotedAt":"%s","capturedAt":"%s",
-                 "source":"fixture-market","cached":%s,"freshness":"%s"}
+                 "source":"t-invest","cached":%s,"freshness":"%s"}
                 """.formatted(ticker, price, currency, quotedAt, capturedAt, cached, freshness);
     }
 
@@ -507,6 +615,7 @@ class MarketDataIntegrationTest {
             return;
         }
         if (path.startsWith("/api/quotes/SBER/history")) {
+            boolean alternate = exchange.getRequestURI().getQuery().contains("uid-other");
             StringBuilder candles = new StringBuilder("[");
             for (int i = 6; i >= 0; i--) {
                 if (skipYesterday && i == 1) continue;
@@ -514,9 +623,10 @@ class MarketDataIntegrationTest {
                     candles.append(',');
                 }
                 candles.append("""
-                        {"date":"%s","close":300.50,"valuationPrice":300.50,"currency":"RUB","source":"t-invest",
-                         "instrument":{"externalId":"uid-SBER","isin":"RU0009029540","tradingClass":"TQBR","kind":"share"}}
-                        """.formatted(TODAY.minusDays(i)));
+                        {"date":"%s","close":%s,"valuationPrice":%s,"currency":"RUB","source":"t-invest",
+                         "instrument":{"externalId":"%s","isin":"RU0009029540","tradingClass":"%s","kind":"share"}}
+                        """.formatted(TODAY.minusDays(i), alternate ? "910" : "300.50", alternate ? "910" : "300.50",
+                                alternate ? "uid-other" : "uid-SBER", alternate ? "TQTF" : "TQBR"));
             }
             candles.append(']');
             respond(exchange, 200, candles.toString());
@@ -557,18 +667,21 @@ class MarketDataIntegrationTest {
                                 {"type": "BUY", "ticker": "%s", "quantity": "%s", "price": "%s"}
                                 """.formatted(ticker, quantity, price)))
                 .andExpect(status().isCreated());
+        if ("SBER".equals(ticker)) bindFixture(portfolioId, ticker);
     }
 
-    private String register() throws Exception {
-        MockMvc rawMockMvc = MockMvcBuilders.webAppContextSetup(context).build();
-        MvcResult result = rawMockMvc.perform(post("/api/auth/register")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"email": "%s", "password": "market-data-test-password"}
-                                """.formatted("marketdata-" + UUID.randomUUID() + "@example.com")))
-                .andExpect(status().isCreated())
-                .andReturn();
-        JsonNode body = objectMapper.readTree(result.getResponse().getContentAsString());
-        return body.get("accessToken").asString();
+    private void bindFixture(long portfolio, String ticker) {
+        jdbc.sql("""
+                WITH listed AS (
+                    INSERT INTO position_market_listing(ticker,venue,source_name,external_id,issue_isin,trading_class,
+                            instrument_kind,currency,evidence_ref)
+                    SELECT ticker,'MOEX','t-invest','uid-SBER','RU0009029540','TQBR','share',currency,'fixture:catalog/1'
+                    FROM position WHERE portfolio_id=:portfolio AND ticker=:ticker AND market_listing_id IS NULL RETURNING id
+                ) UPDATE position SET market_listing_id=listed.id FROM listed WHERE portfolio_id=:portfolio AND ticker=:ticker
+                """).param("portfolio",portfolio).param("ticker",ticker).update();
+    }
+
+    private TestBrowserSession register() throws Exception {
+        return TestBrowserSession.registerAndLogin(mockMvc, "market-" + java.util.UUID.randomUUID() + "@example.invalid");
     }
 }

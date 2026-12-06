@@ -41,7 +41,7 @@ public class ResilienceExecutor {
                 .intervalFunction(IntervalFunction.ofExponentialBackoff(
                         resilience.retry().waitDurationMs(),
                         resilience.retry().multiplier()))
-                .ignoreExceptions(AmbiguousInstrumentException.class)
+                .ignoreExceptions(AmbiguousInstrumentException.class, LocalCacheCapacityException.class)
                 .retryOnException(exception -> true)
                 .failAfterMaxAttempts(true)
                 .build();
@@ -54,7 +54,7 @@ public class ResilienceExecutor {
                 .minimumNumberOfCalls(cb.minimumNumberOfCalls())
                 .waitDurationInOpenState(Duration.ofMillis(cb.waitDurationInOpenStateMs()))
                 .permittedNumberOfCallsInHalfOpenState(cb.permittedCallsInHalfOpenState())
-                .ignoreExceptions(AmbiguousInstrumentException.class)
+                .ignoreExceptions(AmbiguousInstrumentException.class, LocalCacheCapacityException.class)
                 .recordExceptions(Exception.class)
                 .build();
     }

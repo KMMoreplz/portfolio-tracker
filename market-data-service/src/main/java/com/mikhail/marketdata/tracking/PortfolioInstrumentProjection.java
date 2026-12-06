@@ -23,13 +23,17 @@ final class PortfolioInstrumentProjection {
 
     record Page(int schemaVersion, String namespace, UUID epoch, UUID snapshotId, long throughSeq,
                 Instant confirmedAsOf, int pageIndex, List<String> ids, int totalCount, String setDigest,
-                boolean complete) {
+                boolean complete, long unboundCount) {
+        Page(int schemaVersion, String namespace, UUID epoch, UUID snapshotId, long throughSeq,
+             Instant confirmedAsOf, int pageIndex, List<String> ids, int totalCount, String setDigest, boolean complete) {
+            this(schemaVersion, namespace, epoch, snapshotId, throughSeq, confirmedAsOf, pageIndex, ids, totalCount, setDigest, complete, 0);
+        }
         Page {
             if (ids != null) ids = Collections.unmodifiableList(new ArrayList<>(ids));
         }
     }
 
-    record Snapshot(UUID snapshotId, long throughSeq, Instant confirmedAsOf, List<String> ids) {
+    record Snapshot(UUID snapshotId, long throughSeq, Instant confirmedAsOf, List<String> ids, Long unboundCount) {
         Snapshot {
             ids = List.copyOf(ids);
         }
@@ -72,7 +76,7 @@ final class PortfolioInstrumentProjection {
         var first = pages.getFirst();
         if (first == null || first.schemaVersion() != schemaVersion || !namespace.equals(first.namespace())
                 || !epoch.equals(first.epoch()) || first.snapshotId() == null || first.throughSeq() < 0
-                || first.totalCount() < 0 || !freshAt(first.confirmedAsOf(), now)) {
+                || first.totalCount() < 0 || first.unboundCount() < 0 || !freshAt(first.confirmedAsOf(), now)) {
             return false;
         }
         var previous = storedSnapshot();
@@ -103,7 +107,7 @@ final class PortfolioInstrumentProjection {
         if (!setDigest(encoded).equals(first.setDigest())) return false;
 
         var candidate = new Snapshot(first.snapshotId(), first.throughSeq(), first.confirmedAsOf(),
-                encoded.stream().map(EncodedId::id).toList());
+                encoded.stream().map(EncodedId::id).toList(), first.unboundCount());
         if (previous != null) {
             if (previous.snapshotId().equals(candidate.snapshotId())) return previous.equals(candidate);
             if (previous.throughSeq() == candidate.throughSeq() && !previous.ids().equals(candidate.ids())) {
@@ -135,7 +139,8 @@ final class PortfolioInstrumentProjection {
         return left.schemaVersion() == right.schemaVersion() && left.namespace().equals(right.namespace())
                 && left.epoch().equals(right.epoch()) && left.snapshotId().equals(right.snapshotId())
                 && left.throughSeq() == right.throughSeq() && left.confirmedAsOf().equals(right.confirmedAsOf())
-                && left.totalCount() == right.totalCount() && Objects.equals(left.setDigest(), right.setDigest());
+                && left.totalCount() == right.totalCount() && left.unboundCount() == right.unboundCount()
+                && Objects.equals(left.setDigest(), right.setDigest());
     }
 
     /** Hashes sorted UTF-8 bytes with an unsigned four-byte big-endian length before each ID. */

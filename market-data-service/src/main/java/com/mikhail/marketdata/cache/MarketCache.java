@@ -33,7 +33,7 @@ public class MarketCache {
     private final ObjectMapper json;
     private final MeterRegistry meters;
     private final ConcurrentHashMap<String, CompletableFuture<Object>> loading = new ConcurrentHashMap<>();
-    private final Semaphore slots = new Semaphore(64);
+    private final java.util.EnumMap<Region, Semaphore> capacity = new java.util.EnumMap<>(Region.class);
 
     MarketCache(MarketCacheProperties properties, RedisSnapshots redis, ObjectMapper json, MeterRegistry meters) {
         this.properties = properties;
@@ -42,6 +42,7 @@ public class MarketCache {
         this.json = json;
         this.meters = meters;
         for (Region region : Region.values()) {
+            capacity.put(region, new Semaphore(64));
             for (String outcome : new String[]{"hit", "miss", "error", "coalesced", "busy"}) {
                 meters.counter("market.cache.requests", "region", region.name(), "outcome", outcome);
             }
@@ -133,7 +134,8 @@ public class MarketCache {
     private String quoteVersion(String ticker) {
         try {
             String generation = redis.get(generationKey(ticker));
-            return generation == null ? "0" : generation;
+            return generation != null ? generation : redis.initializeGeneration(generationKey(ticker),
+                    UUID.randomUUID().toString(), properties.quoteTtl().plusMinutes(1));
         } catch (RedisSnapshots.Unavailable failure) {
             count(Region.QUOTE, "error");
             return null;
@@ -166,6 +168,7 @@ public class MarketCache {
     private <T> T singleFlight(Region region, String index, Class<T> type, Supplier<T> loader) {
         var active = loading.get(index);
         if (active != null) return follow(region, type, active);
+        var slots = capacity.get(region);
         if (!slots.tryAcquire()) {
             count(region, "busy");
             throw unavailable(null);
@@ -207,7 +210,7 @@ public class MarketCache {
     }
 
     private ExternalSourceUnavailableException unavailable(Throwable reason) {
-        return new ExternalSourceUnavailableException("market-cache-loader", reason);
+        return new com.mikhail.marketdata.resilience.LocalCacheCapacityException(reason);
     }
 
     private void count(Region region, String outcome) {

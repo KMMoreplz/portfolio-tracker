@@ -40,6 +40,12 @@ public class TrackedInstrumentSnapshotController {
                 : response(HttpStatus.SERVICE_UNAVAILABLE);
     }
 
+    @org.springframework.web.bind.annotation.ExceptionHandler(TrackedInstrumentSnapshotService.LegacyBindingRequired.class)
+    ResponseEntity<?> unboundLegacy(TrackedInstrumentSnapshotService.LegacyBindingRequired missing) {
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).cacheControl(CacheControl.noStore())
+                .body(java.util.Map.of("reason","LEGACY_BINDING_REQUIRED","unresolvedCount",missing.count));
+    }
+
     private boolean authorized(HttpServletRequest request) {
         if (epoch == null || readKey == null || request.getHeader(HttpHeaders.AUTHORIZATION) != null) return false;
         var keys = request.getHeaders("X-Service-Key");

@@ -11,7 +11,7 @@ import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
-import org.springframework.security.oauth2.jwt.Jwt;
+import com.mikhail.portfolio.security.SessionUser;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -41,17 +41,17 @@ public class LedgerPositionController {
     }
 
     @PostMapping("/opening")
-    public ResponseEntity<PositionEvent> openPosition(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID accountId,
+    public ResponseEntity<PositionEvent> openPosition(@AuthenticationPrincipal SessionUser user, @PathVariable UUID accountId,
                                                        @PathVariable long instrument, @RequestBody OpeningPosition command) {
         return positionCall(() -> ResponseEntity.status(HttpStatus.CREATED)
-                .body(new PositionEvent(positions.recordOpeningPosition(owner(jwt), accountId, instrument, command))));
+                .body(new PositionEvent(positions.recordOpeningPosition(owner(user), accountId, instrument, command))));
     }
 
     @GetMapping
-    public PositionView position(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID accountId,
+    public PositionView position(@AuthenticationPrincipal SessionUser user, @PathVariable UUID accountId,
                                  @PathVariable long instrument, @RequestParam LocalDate asOf) {
         return positionCall(() -> {
-            var snapshot = positions.positionSnapshot(owner(jwt), accountId, instrument, asOf);
+            var snapshot = positions.positionSnapshot(owner(user), accountId, instrument, asOf);
             var projection = snapshot.position();
             var quantity = projection == null ? null : decimal(projection.quantity());
             var basis = projection == null ? null : projection.basis().map(PositionBasis::from).orElse(null);
@@ -64,24 +64,24 @@ public class LedgerPositionController {
     }
 
     @PostMapping("/adjustments")
-    public ResponseEntity<PositionEvent> adjustPosition(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID accountId,
+    public ResponseEntity<PositionEvent> adjustPosition(@AuthenticationPrincipal SessionUser user, @PathVariable UUID accountId,
             @PathVariable long instrument, @RequestBody ManualLedgerService.PositionAdjustment command) {
         return positionCall(() -> ResponseEntity.status(HttpStatus.CREATED)
-                .body(new PositionEvent(positions.adjustPosition(owner(jwt), accountId, instrument, command))));
+                .body(new PositionEvent(positions.adjustPosition(owner(user), accountId, instrument, command))));
     }
 
     @PostMapping("/adjustments/{adjustment}/cancel")
-    public ResponseEntity<PositionEvent> cancelPositionAdjustment(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID accountId,
+    public ResponseEntity<PositionEvent> cancelPositionAdjustment(@AuthenticationPrincipal SessionUser user, @PathVariable UUID accountId,
             @PathVariable long instrument, @PathVariable UUID adjustment, @RequestBody ManualLedgerService.PositionCancellation command) {
         return positionCall(() -> ResponseEntity.status(HttpStatus.CREATED)
-                .body(new PositionEvent(positions.cancelPositionAdjustment(owner(jwt), accountId, instrument, adjustment, command))));
+                .body(new PositionEvent(positions.cancelPositionAdjustment(owner(user), accountId, instrument, adjustment, command))));
     }
 
     @GetMapping("/events")
-    public PositionEvents positionEvents(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID accountId,
+    public PositionEvents positionEvents(@AuthenticationPrincipal SessionUser user, @PathVariable UUID accountId,
                                          @PathVariable long instrument) {
         return positionCall(() -> {
-            var events = positions.positionEvents(owner(jwt), accountId, instrument);
+            var events = positions.positionEvents(owner(user), accountId, instrument);
             var opening = events.opening();
             return new PositionEvents(opening == null ? null : new OpeningView(opening.id(), opening.asOf(),
                     decimal(opening.quantity()), opening.provenance(), opening.cost() == null ? null
@@ -140,9 +140,9 @@ public class LedgerPositionController {
         }
     }
 
-    private long owner(Jwt jwt) {
-        var identity = PortfolioPrincipal.ownerIdentity(jwt);
-        return users.findById(identity.userId()).filter(user -> user.getEmail().equals(identity.subject()))
+    private long owner(SessionUser user) {
+        var identity = PortfolioPrincipal.ownerIdentity(user);
+        return users.findById(identity.userId()).filter(row -> row.getEmail().equals(identity.subject()))
                 .orElseThrow(InvalidCredentialsException::new).getId();
     }
 }

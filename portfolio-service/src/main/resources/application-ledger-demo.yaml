@@ -12,7 +12,16 @@ spring:
     create-schemas: false
     locations: classpath:db/migration,classpath:db/roles
 app:
+  security:
+    browser-origins: ${BROWSER_ORIGINS:http://localhost:18085,http://127.0.0.1:18085}
+    telegram-fingerprint-key: ledger-demo-disabled-telegram-fixture-only
   market-data:
     base-url: ""
 notifications:
   webhook-url: ""
+server:
+  servlet:
+    session:
+      cookie:
+        name: ${LEDGER_DEMO_SESSION_COOKIE_NAME:PORTFOLIO_LEDGER_DEMO_SESSION}
+        secure: false

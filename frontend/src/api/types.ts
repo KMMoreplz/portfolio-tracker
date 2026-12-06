@@ -1,13 +1,5 @@
 /** Типы REST API portfolio-service и market-data-service. */
 
-export interface TokenResponse {
-  accessToken: string
-  tokenType: string
-  expiresInSeconds: number
-  userId: number
-  email: string
-}
-
 export interface AuthUser {
   id: number
   email: string
@@ -88,6 +80,7 @@ export interface Transaction {
 }
 
 export interface TransactionRequest {
+  marketListingId?: string
   type: TransactionType
   ticker: string
   quantity: string

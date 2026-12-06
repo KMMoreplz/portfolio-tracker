@@ -1,0 +1,1 @@
+GRANT SELECT ON verified_listing_alias TO market_runtime;

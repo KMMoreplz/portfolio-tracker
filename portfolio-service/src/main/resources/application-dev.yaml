@@ -13,5 +13,11 @@ spring:
     locations: classpath:db/migration,classpath:db/roles
 app:
   security:
-    jwt:
-      secret: e14-local-dev-only-signing-value-not-for-prod
+    browser-origins: ${BROWSER_ORIGINS:http://localhost:5173,http://127.0.0.1:5173,http://localhost:18084,http://127.0.0.1:18084}
+    telegram-fingerprint-key: ${TELEGRAM_FINGERPRINT_KEY:e14-local-dev-only-signing-value-not-for-prod}
+server:
+  servlet:
+    session:
+      cookie:
+        name: ${DEV_SESSION_COOKIE_NAME:PORTFOLIO_DEV_SESSION}
+        secure: false

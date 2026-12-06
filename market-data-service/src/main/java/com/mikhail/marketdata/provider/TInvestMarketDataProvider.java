@@ -1,5 +1,7 @@
 package com.mikhail.marketdata.provider;
 
+import com.mikhail.common.marketdata.VerifiedListing;
+
 import com.mikhail.common.marketdata.AmbiguousInstrumentException;
 import com.mikhail.common.marketdata.BondPrice;
 import com.mikhail.common.marketdata.InstrumentIdentity;
@@ -81,7 +83,16 @@ public class TInvestMarketDataProvider implements MarketDataProvider {
 
     @Override
     public Optional<Quote> findQuote(String ticker, String expectedIsin) {
-        var selected = resolve(ticker, expectedIsin).orElse(null);
+        return quote(ticker, resolve(ticker, expectedIsin, null));
+    }
+
+    @Override public Optional<Quote> findVerifiedQuote(VerifiedListing route) {
+        return quote(route.ticker(), resolve(route.ticker(), route.isin(), route))
+                .filter(q -> route.matches(q.source(), q.currency(), q.instrument()));
+    }
+
+    private Optional<Quote> quote(String ticker, Optional<Resolved> resolved) {
+        var selected = resolved.orElse(null);
         if (selected == null) return Optional.empty();
         var info = selected.info();
         var identity = info.identity();
@@ -102,19 +113,9 @@ public class TInvestMarketDataProvider implements MarketDataProvider {
         if (price == null || price.signum() <= 0) return Optional.empty();
         try {
             var quotedAt = Instant.parse(match.path("time").asText());
-            BondPrice bondPrice = null;
-            if (identity.isBond()) {
-                // Карточка даёт только текущие nominal/aciValue, не значения на дату старой сделки.
-                LocalDate observedDay = selected.readAt().atZone(MARKET_ZONE).toLocalDate();
-                if (!quotedAt.atZone(MARKET_ZONE).toLocalDate().equals(observedDay)) return Optional.empty();
-                var card = selected.card();
-                BigDecimal nominal = money(card.get("nominal"), info.currency());
-                BigDecimal accrued = money(card.get("aciValue"), info.currency());
-                bondPrice = new BondPrice(price, nominal, accrued, observedDay);
-                if (!bondPrice.isValid()) return Optional.empty();
-                price = bondPrice.dirtyPrice();
-            }
-            return Optional.of(new Quote(ticker, price, info.currency(), quotedAt, SOURCE_NAME, identity, bondPrice));
+            // The card does not date the nominal or accrued interest; retrieval time is not evidence.
+            if (identity.isBond()) return Optional.empty();
+            return Optional.of(new Quote(ticker, price, info.currency(), quotedAt, SOURCE_NAME, identity, null));
         } catch (DateTimeParseException invalidTime) {
             return Optional.empty();
         }
@@ -138,6 +139,13 @@ public class TInvestMarketDataProvider implements MarketDataProvider {
         var info = instrument(ticker, expectedIsin).orElse(null);
         return info == null || info.identity().isBond() ? List.of()
                 : candlesCache.daily(info, from, to, () -> daily(info, from, to));
+    }
+
+    @Override public List<QuoteCandle> findVerifiedCandles(VerifiedListing route, LocalDate from, LocalDate to) {
+        var info = resolve(route.ticker(),route.isin(),route).map(Resolved::info)
+                .filter(found -> route.matches(SOURCE_NAME,found.currency(),found.identity())).orElse(null);
+        return info == null || info.identity().isBond() ? List.of()
+                : candlesCache.daily(info,from,to,()->daily(info,from,to));
     }
 
     private List<QuoteCandle> daily(InstrumentInfo info, LocalDate from, LocalDate to) {
@@ -181,9 +189,11 @@ public class TInvestMarketDataProvider implements MarketDataProvider {
         return result;
     }
 
-    private record Resolved(InstrumentInfo info, JsonNode card, Instant readAt) {}
+    private record Resolved(InstrumentInfo info, JsonNode card) {}
 
-    private Optional<Resolved> resolve(String ticker, String expectedIsin) {
+    private Optional<Resolved> resolve(String ticker, String expectedIsin) { return resolve(ticker, expectedIsin, null); }
+
+    private Optional<Resolved> resolve(String ticker, String expectedIsin, VerifiedListing route) {
         JsonNode choices = post("InstrumentsService/FindInstrument",
                 "{\"query\":\"" + ticker + "\",\"apiTradeAvailableFlag\":true}")
                 .map(response -> response.get("instruments")).orElse(null);
@@ -192,6 +202,8 @@ public class TInvestMarketDataProvider implements MarketDataProvider {
         for (JsonNode candidate : choices) {
             if (!ticker.equals(text(candidate, "ticker"))
                     || expectedIsin != null && !expectedIsin.equals(text(candidate, "isin"))) continue;
+            if (route != null && (!route.externalId().equals(text(candidate,"uid"))
+                    || !route.tradingClass().equals(text(candidate,"classCode")))) continue;
             if (selected != null) throw new AmbiguousInstrumentException(ticker);
             selected = candidate;
         }
@@ -205,7 +217,6 @@ public class TInvestMarketDataProvider implements MarketDataProvider {
         JsonNode card = post("InstrumentsService/" + (bond ? "BondBy" : "GetInstrumentBy"),
                 "{\"idType\":\"INSTRUMENT_ID_TYPE_UID\",\"id\":\"" + uid + "\"}")
                 .map(response -> response.get("instrument")).orElse(null);
-        Instant readAt = Instant.now();
         if (card == null || !uid.equals(text(card, "uid")) || !ticker.equals(text(card, "ticker"))
                 || !tradingClass.equals(text(card, "classCode"))
                 || (!bond && !kind.equals(text(card, "instrumentType")))) return Optional.empty();
@@ -221,7 +232,7 @@ public class TInvestMarketDataProvider implements MarketDataProvider {
                 || candidateIsin != null && !candidateIsin.equals(isin)
                 || expectedFigi != null && !expectedFigi.equals(figi)) return Optional.empty();
         return Optional.of(new Resolved(new InstrumentInfo(ticker, text(card, "name"), isin, currency,
-                lot, SOURCE_NAME, identity), card, readAt));
+                lot, SOURCE_NAME, identity), card));
     }
 
     private static String text(JsonNode node, String name) {

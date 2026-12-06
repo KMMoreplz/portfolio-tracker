@@ -118,6 +118,8 @@ class MarketRedisCacheIntegrationTest {
                 .andExpect(status().isAccepted()).andExpect(jsonPath("$.refreshed[0]").value("SBER"));
         assertThat(jdbc.sql("SELECT count(*) FROM market_data.price_quotes WHERE price = 303 AND refresh_observation")
                 .query(Long.class).single()).isEqualTo(1);
+        String key = "pt:market:v1:fixture:generation:" + com.mikhail.marketdata.cache.MarketCache.digest("SBER");
+        assertThat(REDIS.execInContainer("redis-cli", "DEL", key).getStdout().strip()).isEqualTo("1");
         quoteBody(303);
         qualified(303);
     }
@@ -246,6 +248,19 @@ class MarketRedisCacheIntegrationTest {
         wireMock.verify(1, WireMock.getRequestedFor(WireMock.urlEqualTo("/rss.xml")));
         assertThat(redisCount("DIVIDEND")).isPositive();
         assertThat(redisCount("NEWS")).isPositive();
+    }
+
+    @Test
+    void repeatedVerifiedRouteUsesCache() throws Exception {
+        stubInstrument("SBER");
+        stubLastPrice("SBER", "310", 0, Instant.now().minusSeconds(1));
+        for (int i = 0; i < 2; i++) {
+            mvc.perform(get("/api/quotes/SBER").param("isin", "RU0009029540").param("source", "t-invest")
+                            .param("externalId", "uid-SBER").param("tradingClass", "TQBR").param("kind", "share")
+                            .param("venue", "MOEX").param("currency", "RUB"))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.price").value(310));
+        }
+        providerCalls(1);
     }
 
     private String quoteBody(int expected) throws Exception {

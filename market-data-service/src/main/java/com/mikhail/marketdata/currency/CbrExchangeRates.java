@@ -57,7 +57,7 @@ public class CbrExchangeRates {
         if ("/".equals(baseUrl) || currencies.isEmpty()) return List.of();
         List<FxRate> result = new ArrayList<>();
         List<Callable<List<FxRate>>> tasks = new ArrayList<>();
-        for (LocalDate day : dates.stream().sorted(java.util.Comparator.reverseOrder()).toList()) {
+        for (LocalDate day : prioritize(dates)) {
             var existing = cached(day);
             if (existing != null) result.addAll(requested(existing.rates(), currencies));
             else tasks.add(() -> requested(daily(day), currencies));
@@ -80,6 +80,17 @@ public class CbrExchangeRates {
             workers.purge();
             return result;
         }
+    }
+
+    private static List<LocalDate> prioritize(Set<LocalDate> dates) {
+        var ordered = dates.stream().sorted().toList();
+        var priority = new ArrayList<LocalDate>(ordered.size());
+        for (int first = 0, last = ordered.size() - 1; first <= last; ) {
+            // Value now and cover the earliest cost basis before filling intermediate dates.
+            priority.add(ordered.get(last--));
+            if (first <= last) priority.add(ordered.get(first++));
+        }
+        return priority;
     }
 
     private synchronized Snapshot cached(LocalDate date) {
@@ -148,7 +159,7 @@ public class CbrExchangeRates {
             }
             try {
                 var value = new FxRate(currency, requested, sourceDate, "cbr",
-                        decimal(rate, "Nominal"), decimal(rate, "Value"));
+                        decimal(rate, "Nominal"), decimal(rate, "Value"), "CBR_XML_DAILY_DATE_REQ");
                 if (value.appliesTo(requested)) rates.put(currency, value);
             } catch (IllegalArgumentException malformed) {
                 // Строка без подтверждённых единиц не даёт курса.

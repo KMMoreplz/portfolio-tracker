@@ -8,7 +8,7 @@ import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
-import org.springframework.security.oauth2.jwt.Jwt;
+import com.mikhail.portfolio.security.SessionUser;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -39,35 +39,35 @@ public class PortfolioController {
     }
 
     @PostMapping
-    public ResponseEntity<PortfolioDto> create(@AuthenticationPrincipal Jwt jwt,
+    public ResponseEntity<PortfolioDto> create(@AuthenticationPrincipal SessionUser user,
                                                @Valid @RequestBody CreatePortfolioRequestDto dto,
                                                UriComponentsBuilder uriBuilder) {
-        Portfolio created = portfolioService.create(ownerIdentity(jwt), dto);
-        eventPublisher.publish(NotificationEvent.portfolioCreated(created, ownerIdentity(jwt).userId()));
+        Portfolio created = portfolioService.create(ownerIdentity(user), dto);
+        eventPublisher.publish(NotificationEvent.portfolioCreated(created, ownerIdentity(user).userId()));
         URI location = uriBuilder.path("/api/portfolios/{id}").buildAndExpand(created.getId()).toUri();
         return ResponseEntity.created(location).body(PortfolioDto.from(created));
     }
 
     @GetMapping
-    public List<PortfolioDto> list(@AuthenticationPrincipal Jwt jwt) {
-        return portfolioService.list(ownerIdentity(jwt)).stream().map(PortfolioDto::from).toList();
+    public List<PortfolioDto> list(@AuthenticationPrincipal SessionUser user) {
+        return portfolioService.list(ownerIdentity(user)).stream().map(PortfolioDto::from).toList();
     }
 
     @GetMapping("/{id}")
-    public PortfolioDto get(@AuthenticationPrincipal Jwt jwt, @PathVariable Long id) {
-        return PortfolioDto.from(portfolioService.getById(ownerIdentity(jwt), id));
+    public PortfolioDto get(@AuthenticationPrincipal SessionUser user, @PathVariable Long id) {
+        return PortfolioDto.from(portfolioService.getById(ownerIdentity(user), id));
     }
 
     @PutMapping("/{id}")
-    public PortfolioDto update(@AuthenticationPrincipal Jwt jwt, @PathVariable Long id,
+    public PortfolioDto update(@AuthenticationPrincipal SessionUser user, @PathVariable Long id,
                                @Valid @RequestBody UpdatePortfolioRequestDto dto) {
-        return PortfolioDto.from(portfolioService.update(ownerIdentity(jwt), id, dto));
+        return PortfolioDto.from(portfolioService.update(ownerIdentity(user), id, dto));
     }
 
     @DeleteMapping("/{id}")
     @ResponseStatus(HttpStatus.NO_CONTENT)
-    public void delete(@AuthenticationPrincipal Jwt jwt, @PathVariable Long id) {
-        Portfolio deleted = portfolioService.delete(ownerIdentity(jwt), id);
-        eventPublisher.publish(NotificationEvent.portfolioDeleted(deleted, ownerIdentity(jwt).userId()));
+    public void delete(@AuthenticationPrincipal SessionUser user, @PathVariable Long id) {
+        Portfolio deleted = portfolioService.delete(ownerIdentity(user), id);
+        eventPublisher.publish(NotificationEvent.portfolioDeleted(deleted, ownerIdentity(user).userId()));
     }
 }

@@ -5,6 +5,8 @@ import com.mikhail.common.domain.Security;
 import com.mikhail.common.domain.Transaction;
 import com.mikhail.common.domain.TransactionType;
 import com.mikhail.common.marketdata.MarketCalendar;
+import com.mikhail.common.marketdata.VerifiedListing;
+import com.mikhail.portfolio.repository.SecurityRepository.ListingEvidence;
 import com.mikhail.portfolio.error.NoExchangeRateException;
 import com.mikhail.portfolio.marketdata.MarketDataCandle;
 import com.mikhail.portfolio.marketdata.MarketDataClient;
@@ -55,7 +57,7 @@ public class ValueHistoryService {
         this.exchangeRates = exchangeRates;
     }
 
-    @Transactional(readOnly = true)
+    @Transactional(readOnly = true, isolation = org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
     public ValueHistoryDto history(OwnerIdentity owner, Long portfolioId, Integer daysRequested) {
         var portfolio = portfolios.getById(owner, portfolioId);
         Currency base = Currency.fromCode(portfolio.getBaseCurrency());
@@ -78,11 +80,11 @@ public class ValueHistoryService {
                 currencies.add(tx.currency());
             }
         }
+        var listings = heldListings(start, today, operations, securities.listingEvidence(portfolioId), base);
         var closes = new HashMap<String, Map<LocalDate, MarketDataCandle>>();
         for (String ticker : tickers) {
             if (unknown.contains(ticker)) continue;
-            String isin = securities.findByTicker(ticker).map(Security::isin).orElse(null);
-            var history = prices(ticker, isin, start, today);
+            var history = prices(listings.getOrDefault(ticker, Map.of()), start, today);
             if (!history.isEmpty()) {
                 closes.put(ticker, history);
                 fxDates.addAll(history.keySet());
@@ -94,12 +96,114 @@ public class ValueHistoryService {
         return new ValueHistoryDto(portfolioId, base, closes.isEmpty() ? "no-market-data" : "market-data", points);
     }
 
-    private Map<LocalDate, MarketDataCandle> prices(String ticker, String isin, LocalDate from, LocalDate through) {
+    /** Replays dated evidence alongside quantities, never reading the current holding's binding. */
+    private static Map<String, Map<LocalDate, VerifiedListing>> heldListings(LocalDate start, LocalDate today,
+            List<Transaction> ops, List<ListingEvidence> evidence, Currency base) {
+        var holdings = new HashMap<String, LegacyPositionBasis.State>();
+        var active = new HashMap<String, VerifiedListing>();
+        var result = new HashMap<String, Map<LocalDate, VerifiedListing>>();
+        var byTrade = new HashMap<Long, VerifiedListing>();
+        var observed = new ArrayList<ListingEvidence>();
+        for (var item : evidence) {
+            if (item.tradeId() == null) observed.add(item);
+            else if (item.listing() != null) byTrade.put(item.tradeId(), item.listing());
+        }
+        Instant now = Instant.now();
+        int tx = 0;
+        int observation = 0;
+        for (LocalDate day = start; !day.isAfter(today); day = day.plusDays(1)) {
+            Instant end = day.plusDays(1).atStartOfDay(MarketCalendar.MOSCOW).toInstant();
+            while (tx < ops.size() && ops.get(tx).executedAt().toInstant().isBefore(end)) {
+                Instant time = ops.get(tx).executedAt().toInstant();
+                while (observation < observed.size() && observed.get(observation).effectiveAt().isBefore(time)) {
+                    observe(observed.get(observation++), holdings, active);
+                }
+                int next = tx + 1;
+                while (next < ops.size() && ops.get(next).executedAt().toInstant().equals(time)) next++;
+                applyTrades(ops.subList(tx, next), holdings, active, byTrade, base);
+                tx = next;
+            }
+            while (observation < observed.size() && observed.get(observation).effectiveAt().isBefore(end)
+                    && !observed.get(observation).effectiveAt().isAfter(now)) {
+                observe(observed.get(observation++), holdings, active);
+            }
+            for (var entry : active.entrySet()) {
+                result.computeIfAbsent(entry.getKey(), key -> new HashMap<>()).put(day, entry.getValue());
+            }
+        }
+        return result;
+    }
+
+    private static void observe(ListingEvidence event, Map<String, LegacyPositionBasis.State> holdings,
+                                Map<String, VerifiedListing> active) {
+        var before = holdings.get(event.ticker());
+        if (event.listing() == null || before == null || before.inconsistent || before.quantity.signum() <= 0
+                || !before.currency.getCode().equals(event.listing().currency())) active.remove(event.ticker());
+        else active.put(event.ticker(), event.listing());
+    }
+
+    private static void applyTrades(List<Transaction> group, Map<String, LegacyPositionBasis.State> holdings,
+            Map<String, VerifiedListing> active, Map<Long, VerifiedListing> byTrade, Currency base) {
+        var sales = new HashMap<String, BigDecimal>();
+        var bought = new HashSet<String>();
+        var touched = new HashSet<String>();
+        var witnessed = new HashMap<String, Set<VerifiedListing>>();
+        for (var operation : group) {
+            if (operation.type() == TransactionType.DIVIDEND) continue;
+            String ticker = operation.ticker();
+            touched.add(ticker);
+            if (operation.type() == TransactionType.SELL) sales.merge(ticker, operation.quantity(), BigDecimal::add);
+            else {
+                bought.add(ticker);
+                var listing = byTrade.get(operation.id());
+                if (listing != null) witnessed.computeIfAbsent(ticker, key -> new HashSet<>()).add(listing);
+            }
+        }
+        for (var ticker : touched) {
+            var before = holdings.get(ticker);
+            var listings = witnessed.getOrDefault(ticker, Set.of());
+            if (before == null) {
+                if (listings.size() == 1) active.put(ticker, listings.iterator().next());
+            } else if (listings.stream().anyMatch(listing -> !listing.equals(active.get(ticker)))
+                    || (bought.contains(ticker) && sales.getOrDefault(ticker, BigDecimal.ZERO).compareTo(before.quantity) >= 0)) {
+                // A timestamp does not prove which of a simultaneous sale and purchase went first.
+                active.remove(ticker);
+            }
+        }
+        for (var operation : group) LegacyPositionBasis.apply(holdings, operation, base, null);
+        for (var ticker : touched) {
+            var after = holdings.get(ticker);
+            var listing = active.get(ticker);
+            if (after == null || after.inconsistent || after.quantity.signum() <= 0
+                    || (listing != null && !after.currency.getCode().equals(listing.currency()))) active.remove(ticker);
+        }
+    }
+
+    private Map<LocalDate, MarketDataCandle> prices(Map<LocalDate, VerifiedListing> listings,
+                                                    LocalDate start, LocalDate today) {
+        var result = new HashMap<LocalDate, MarketDataCandle>();
+        for (LocalDate day = start; !day.isAfter(today);) {
+            var listing = listings.get(day);
+            if (listing == null) {
+                day = day.plusDays(1);
+                continue;
+            }
+            var next = day.plusDays(1);
+            while (listing.equals(listings.get(next))) next = next.plusDays(1);
+            result.putAll(prices(listing, day, next.minusDays(1)));
+            day = next;
+        }
+        return result;
+    }
+
+    private Map<LocalDate, MarketDataCandle> prices(VerifiedListing binding, LocalDate from, LocalDate through) {
+        String isin = binding.isin();
         var prices = new HashMap<LocalDate, MarketDataCandle>();
         var duplicates = new HashSet<LocalDate>();
         try {
-            for (var point : market.history(ticker, isin, from, through).orElse(List.of())) {
-                if (!valid(point, isin, from, through)) continue;
+            for (var point : market.history(binding, from, through).orElse(List.of())) {
+                if (!valid(point, isin, from, through) || point.instrument().isBond()
+                        || !binding.matches(point.source(),point.currency(),point.instrument())) continue;
                 if (prices.putIfAbsent(point.date(), point) != null) duplicates.add(point.date());
             }
         } catch (MarketDataUnavailableException unavailable) {

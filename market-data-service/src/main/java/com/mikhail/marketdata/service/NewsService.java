@@ -1,5 +1,7 @@
 package com.mikhail.marketdata.service;
 
+import com.mikhail.common.marketdata.VerifiedListing;
+
 import com.mikhail.common.marketdata.InstrumentInfo;
 import com.mikhail.common.marketdata.MarketDataProvider;
 import com.mikhail.common.marketdata.NewsItem;
@@ -77,6 +79,14 @@ public class NewsService {
      * @throws ExternalSourceUnavailableException если ни одна лента недоступна
      */
     public List<NewsItemDto> getNews(List<String> tickers, Integer limit) {
+        return news(tickers,List.of(),limit);
+    }
+
+    public List<NewsItemDto> trackedNews(TrackedUniverseService.Selection selection,Integer limit) {
+        return news(selection.unqualified(),selection.routes(),limit);
+    }
+
+    private List<NewsItemDto> news(List<String> tickers,List<VerifiedListing> routes,Integer limit) {
         Map<String, Set<String>> keywords = keywordsFor(tickers);
         List<String> feeds = properties.news().feeds();
         int failures = 0;
@@ -90,8 +100,13 @@ public class NewsService {
                         continue;
                     }
                     List<String> matchedTickers = matchedTickers(item, keywords);
+                    String body = (item.title() + " " + item.summary()).toUpperCase(Locale.ROOT);
+                    // Mark text matches as candidates, never as confirmed listings of the story.
+                    var listed = routes.stream().filter(route -> containsToken(body,route.isin()) && containsToken(body,
+                            route.venue()+":"+route.tradingClass()+":"+route.ticker())).toList();
+                    for (var route : listed) if (!matchedTickers.contains(route.ticker())) matchedTickers.add(route.ticker());
                     if (!matchedTickers.isEmpty()) {
-                        matched.add(toDto(item, matchedTickers));
+                        matched.add(toDto(item, matchedTickers, listed));
                     }
                 }
             } catch (ExternalSourceUnavailableException exception) {
@@ -229,14 +244,19 @@ public class NewsService {
         }
     }
 
-    private NewsItemDto toDto(NewsItem item, List<String> matchedTickers) {
+    private static boolean containsToken(String text,String token) {
+        return java.util.regex.Pattern.compile("(?<![A-Z0-9._:-])"+java.util.regex.Pattern.quote(token.toUpperCase(Locale.ROOT))+"(?![A-Z0-9._:-])")
+                .matcher(text).find();
+    }
+
+    private NewsItemDto toDto(NewsItem item, List<String> matchedTickers, List<VerifiedListing> listed) {
         return new NewsItemDto(
                 matchedTickers,
                 item.title(),
                 item.url(),
                 item.summary(),
                 item.publishedAt(),
-                item.feed());
+                item.feed(),listed);
     }
 
 }

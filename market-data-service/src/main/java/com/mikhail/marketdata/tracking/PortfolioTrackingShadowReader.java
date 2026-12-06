@@ -57,7 +57,8 @@ final class PortfolioTrackingShadowReader {
             var page = client.get().uri(PATH).exchange((request, response) -> {
                 if (response.getStatusCode().value() != 200) return null;
                 var body = response.getBody().readNBytes(MAX_RESPONSE_BYTES + 1);
-                return body.length > MAX_RESPONSE_BYTES ? null : decode(json.readTree(body));
+                if (body.length > MAX_RESPONSE_BYTES) return null;
+                return decode(json.readTree(body));
             });
             // Measure age after the response, not before the producer can make its observation.
             return page != null && projection.publish(List.of(page), clock.instant());
@@ -67,7 +68,7 @@ final class PortfolioTrackingShadowReader {
     }
 
     private static PortfolioInstrumentProjection.Page decode(JsonNode n) {
-        if (n == null || !n.isObject() || n.size() != 11) return null;
+        if (n == null || !n.isObject() || n.size() != (n.path("schemaVersion").asInt()==2 ? 12 : 11)) return null;
         for (String f : List.of("namespace", "epoch", "snapshotId", "confirmedAsOf", "setDigest")) {
             if (!n.path(f).isTextual()) return null;
         }
@@ -78,6 +79,12 @@ final class PortfolioTrackingShadowReader {
                 || !n.path("complete").isBoolean() || !n.path("ids").isArray()) {
             return null;
         }
+        long unbound = 0;
+        if (n.path("schemaVersion").intValue() == 2) {
+            var count = n.path("unboundCount");
+            if (!count.isIntegralNumber() || !count.canConvertToLong() || count.longValue() < 0) return null;
+            unbound = count.longValue();
+        }
         var ids = new ArrayList<String>();
         for (var id : n.get("ids")) {
             if (!id.isTextual()) return null;
@@ -86,7 +93,7 @@ final class PortfolioTrackingShadowReader {
         return new PortfolioInstrumentProjection.Page(n.get("schemaVersion").intValue(), n.get("namespace").asText(),
                 uuid(n.get("epoch").asText()), uuid(n.get("snapshotId").asText()), n.get("throughSeq").longValue(),
                 Instant.parse(n.get("confirmedAsOf").asText()), n.get("pageIndex").intValue(), ids,
-                n.get("totalCount").intValue(), n.get("setDigest").asText(), n.get("complete").booleanValue());
+                n.get("totalCount").intValue(), n.get("setDigest").asText(), n.get("complete").booleanValue(), unbound);
     }
 
     private static UUID uuid(String value) {

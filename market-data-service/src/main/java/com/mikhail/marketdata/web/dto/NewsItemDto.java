@@ -1,5 +1,7 @@
 package com.mikhail.marketdata.web.dto;
 
+import com.mikhail.common.marketdata.VerifiedListing;
+
 import java.time.Instant;
 import java.util.List;
 
@@ -10,6 +12,7 @@ public record NewsItemDto(
         String url,
         String summary,
         Instant publishedAt,
-        String feed
+        String feed,
+        List<VerifiedListing> listingCandidates
 ) {
 }

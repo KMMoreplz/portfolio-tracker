@@ -22,7 +22,6 @@ import com.mikhail.portfolio.ledger.ManualLedgerService.PositionAdjustment;
 import com.mikhail.portfolio.ledger.ManualLedgerService.Purchase;
 import com.mikhail.portfolio.ledger.ManualLedgerService.Sale;
 import com.mikhail.portfolio.notification.PortfolioEventPublisher;
-import com.mikhail.portfolio.security.JwtService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.postgresql.util.PSQLException;
@@ -95,10 +94,9 @@ class LedgerAtomicityIntegrationTest {
     @MockitoBean private PortfolioEventPublisher publisher;
     @Autowired private PlatformTransactionManager transactions;
     @Autowired private MockMvc mvc;
-    @Autowired private JwtService jwt;
     private long owner;
     private long instrument;
-    private String bearer;
+    private TestBrowserSession browser;
 
     @DynamicPropertySource
     static void database(DynamicPropertyRegistry registry) {
@@ -114,7 +112,7 @@ class LedgerAtomicityIntegrationTest {
                 .param("email", email).query(Long.class).single();
         instrument = jdbc.sql("INSERT INTO securities (ticker, name, currency) VALUES (:ticker, 'Fixture', 'RUB') RETURNING id")
                 .param("ticker", "A" + owner).query(Long.class).single();
-        bearer = "Bearer " + jwt.issueToken(email, owner);
+        browser = TestBrowserSession.seeded(owner, email);
     }
 
     @Test
@@ -125,11 +123,11 @@ class LedgerAtomicityIntegrationTest {
         var cancellation = cancellation(journal, fill);
         var path = base(journal.account()) + "/operations/" + operation + "/evidence";
         commitBetweenReads("FROM ledger_broker_cancellation c JOIN ledger_broker_decision", 1,
-                () -> mvc.perform(get(path).header("Authorization", bearer)),
+                () -> mvc.perform(get(path).with(browser)),
                 () -> cancel(journal, fill, operation, cancellation))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.decisions.length()").value(1))
                 .andExpect(jsonPath("$.cancellations.length()").value(0));
-        mvc.perform(get(path).header("Authorization", bearer)).andExpect(status().isOk())
+        mvc.perform(get(path).with(browser)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.decisions.length()").value(2))
                 .andExpect(jsonPath("$.cancellations[0].decisionId").value(cancellation.decisionId().toString()));
     }
@@ -610,12 +608,12 @@ class LedgerAtomicityIntegrationTest {
                           "cash":{"amount":"%s","currency":"RUB","date":"%s"},
                           "fee":{"cash":{"amount":"%s","currency":"RUB","date":"%s"},"treatment":"SEPARATE"}}}
                 """.formatted(command.id(), root, command.quantity(), DAY.plusDays(1), command.cash(), CASH_DAY, command.fee(), FEE_DAY);
-        return mvc.perform(post(base(account) + "/operations/" + root + "/revisions").header("Authorization", bearer)
+        return mvc.perform(post(base(account) + "/operations/" + root + "/revisions").with(browser)
                 .contentType("application/json").content(payload)).andReturn().getResponse().getStatus();
     }
 
     private void assertManualSlice(Account account, LocalDate day, String quantity, String basis, Map<String, String> cash) throws Exception {
-        var response = mvc.perform(get(base(account) + "/positions/" + instrument).header("Authorization", bearer)
+        var response = mvc.perform(get(base(account) + "/positions/" + instrument).with(browser)
                 .param("asOf", day.toString())).andExpect(status().isOk()).andExpect(jsonPath("$.quantity").value(quantity));
         if (basis == null) response.andExpect(jsonPath("$.basis.totalCost").doesNotExist());
         else response.andExpect(jsonPath("$.basis.totalCost.numerator").value(basis))

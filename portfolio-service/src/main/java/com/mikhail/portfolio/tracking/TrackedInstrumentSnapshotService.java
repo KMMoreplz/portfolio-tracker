@@ -16,16 +16,21 @@ import java.util.UUID;
 
 @Service
 class TrackedInstrumentSnapshotService {
-    static final String NAMESPACE = "portfolio-legacy-securities-v1";
+    static final String NAMESPACE = "portfolio-verified-listings-v2";
 
     public record Snapshot(int schemaVersion, String namespace, UUID epoch, UUID snapshotId, long throughSeq,
                            Instant confirmedAsOf, int pageIndex, List<String> ids, int totalCount, String setDigest,
-                           boolean complete) {}
+                           boolean complete, long unboundCount) {}
 
     private final TrackedInstrumentSnapshotRepository repository;
 
     TrackedInstrumentSnapshotService(TrackedInstrumentSnapshotRepository repository) {
         this.repository = repository;
+    }
+
+    static final class LegacyBindingRequired extends RuntimeException {
+        final long count;
+        LegacyBindingRequired(long count) { this.count = count; }
     }
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
@@ -34,16 +39,16 @@ class TrackedInstrumentSnapshotService {
         var previous = repository.lockVersion();
         if (previous.epoch() != null && !previous.epoch().equals(epoch)) return Optional.empty();
         var observed = repository.observeLegacyMembership();
-        if (observed.unresolved() != 0 || (previous.lastConfirmedAt() != null
-                && observed.confirmedAt().isBefore(previous.lastConfirmedAt()))) {
+        if (observed.unresolved() != 0) throw new LegacyBindingRequired(observed.unresolved());
+        if (previous.lastConfirmedAt() != null && observed.confirmedAt().isBefore(previous.lastConfirmedAt())) {
             return Optional.empty();
         }
         var digest = digest(observed.ids());
         long sequence = digest.equals(previous.setDigest()) ? previous.throughSeq()
                 : Math.incrementExact(previous.throughSeq());
         repository.confirm(epoch, sequence, digest, observed.confirmedAt());
-        return Optional.of(new Snapshot(1, NAMESPACE, epoch, UUID.randomUUID(), sequence, observed.confirmedAt(),
-                0, observed.ids(), observed.ids().size(), digest, true));
+        return Optional.of(new Snapshot(2, NAMESPACE, epoch, UUID.randomUUID(), sequence, observed.confirmedAt(),
+                0, observed.ids(), observed.ids().size(), digest, true, observed.unbound()));
     }
 
     // Local database IDs are decimal ASCII; lexical string ordering is the UTF-8 byte order for this namespace.

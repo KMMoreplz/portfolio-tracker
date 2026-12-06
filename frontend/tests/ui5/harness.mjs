@@ -118,7 +118,9 @@ export async function runBrowser({ routes, demo }, scenario) {
     }
     // Only local Vite documents/assets continue; API never reaches Vite from the test tab.
     if (!isApi(url.pathname)) return call('Fetch.continueRequest', { requestId })
-    const handler = routes.get(key)
+    const handler = key === 'GET /api/auth/csrf'
+      ? () => ({ body: { headerName: 'X-CSRF-TOKEN', token: 'fixture-only-csrf' } })
+      : routes.get(key)
     if (!handler) blocked.push({ outside, key, resourceType })
     const entry = { key, fixture: Boolean(handler), marker: String(api.length + 1) }
     api.push(entry)
@@ -132,6 +134,7 @@ export async function runBrowser({ routes, demo }, scenario) {
         { name: 'Content-Type', value: 'application/json; charset=utf-8' },
         { name: 'Cache-Control', value: 'no-store' },
         { name: 'X-UI5-Fixture', value: entry.marker },
+        ...(url.pathname.startsWith('/api/') ? [{ name: 'X-Session-User', value: '1' }] : []),
       ],
       body: Buffer.from(JSON.stringify(body)).toString('base64'),
     })
@@ -216,7 +219,6 @@ export async function runBrowser({ routes, demo }, scenario) {
     // Observe actual consumption by client.ts, not just the acknowledgement of Fetch.fulfillRequest.
     await call('Page.addScriptToEvaluateOnNewDocument', { source: `
       if (location.origin === ${JSON.stringify(origin)}) {
-        localStorage.setItem('pt.token', 'ui5-fixture-only');
         window.ui5Reads = [];
         const nativeText = Response.prototype.text;
         Response.prototype.text = async function (...args) {

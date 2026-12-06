@@ -1,5 +1,7 @@
 package com.mikhail.marketdata.tracking;
 
+import com.mikhail.common.marketdata.VerifiedListing;
+
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -18,9 +20,11 @@ import java.util.UUID;
 @Component
 @ConditionalOnProperty(prefix = "market-data.portfolio-shadow", name = "enabled", havingValue = "true")
 final class PortfolioTrackingShadowPoller {
-    private static final String NAMESPACE = "portfolio-legacy-securities-v1";
+    private static final String NAMESPACE = "portfolio-verified-listings-v2";
     private final Clock clock = Clock.systemUTC();
-    record Latest(String coverage, List<String> tickers) {}
+    record Latest(String coverage, List<VerifiedListing> routes) {
+        List<String> tickers() { return routes.stream().map(VerifiedListing::ticker).distinct().sorted().toList(); }
+    }
 
     private final PortfolioTrackingStore store;
     private final PortfolioTrackingStore.Key storeKey;
@@ -38,7 +42,7 @@ final class PortfolioTrackingShadowPoller {
         this.store = store;
         this.storeKey = new PortfolioTrackingStore.Key(NAMESPACE, epoch, mappingRevision);
         this.maxAge = Duration.parse(maxAge);
-        var projection = new PortfolioInstrumentProjection(1, NAMESPACE, epoch, this.maxAge,
+        var projection = new PortfolioInstrumentProjection(2, NAMESPACE, epoch, this.maxAge,
                 () -> store.load(storeKey).map(PortfolioTrackingStore.Stored::snapshot),
                 snapshot -> store.publish(storeKey, snapshot));
         this.reader = new PortfolioTrackingShadowReader(RestClient.builder(), json, URI.create(origin), key, projection, clock);
@@ -61,7 +65,9 @@ final class PortfolioTrackingShadowPoller {
         if (saved.isEmpty()) return new Latest("unavailable", List.of());
         var now = clock.instant();
         var confirmed = saved.get().snapshot().confirmedAsOf();
-        var fresh = lastPollSucceeded && !confirmed.isAfter(now) && Duration.between(confirmed, now).compareTo(maxAge) <= 0;
-        return new Latest(fresh ? "fresh" : "stale", saved.get().tickers());
+        Long unbound = saved.get().snapshot().unboundCount();
+        var fresh = lastPollSucceeded && unbound != null && !confirmed.isAfter(now)
+                && Duration.between(confirmed, now).compareTo(maxAge) <= 0;
+        return new Latest(fresh ? (unbound > 0 ? "partial-unbound" : "fresh") : "stale", saved.get().routes());
     }
 }

@@ -49,6 +49,11 @@ class RedisSnapshots {
 
     String get(String key) { return execute(cmd -> cmd.get(key).toCompletableFuture()); }
 
+    String initializeGeneration(String key, String candidate, Duration ttl) {
+        String installed = execute(cmd -> cmd.set(key, candidate, SetArgs.Builder.nx().px(ttl.toMillis())).toCompletableFuture());
+        return installed == null ? get(key) : candidate;
+    }
+
     void set(String key, String value, Duration ttl) {
         execute(cmd -> cmd.set(key, value, SetArgs.Builder.px(ttl.toMillis())).toCompletableFuture());
     }

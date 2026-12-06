@@ -5,6 +5,7 @@ import com.mikhail.common.marketdata.InstrumentIdentity;
 import com.mikhail.common.marketdata.MarketDataProvider;
 import com.mikhail.common.marketdata.Quote;
 import com.mikhail.common.marketdata.QuoteCandle;
+import com.mikhail.common.marketdata.VerifiedListing;
 import com.mikhail.marketdata.cache.CachedCandles;
 import com.mikhail.marketdata.cache.CachedInstruments;
 import org.slf4j.Logger;
@@ -63,8 +64,32 @@ public class MoexIssMarketDataProvider implements MarketDataProvider {
 
     @Override
     public Optional<Quote> findQuote(String ticker) {
-        var info = findInstrument(ticker).orElse(null);
-        if (info == null) return Optional.empty();
+        return findInstrument(ticker).flatMap(this::latestTrade);
+    }
+
+    @Override
+    public Optional<Quote> findVerifiedQuote(VerifiedListing route) {
+        return findVerifiedInstrument(route).flatMap(this::latestTrade);
+    }
+
+    @Override
+    public List<QuoteCandle> findVerifiedCandles(VerifiedListing route, LocalDate from, LocalDate to) {
+        return findVerifiedInstrument(route).map(info -> candlesCache.daily(info, from, to, () -> daily(info, from, to)))
+                .orElseGet(List::of);
+    }
+
+    private Optional<InstrumentInfo> findVerifiedInstrument(VerifiedListing route) {
+        if (!SOURCE_NAME.equals(route.source()) || !"MOEX".equals(route.venue())
+                || !route.ticker().equals(route.externalId()) || !route.tradingClass().matches("[A-Z0-9_]{1,32}")) {
+            return Optional.empty();
+        }
+        return instruments.find(SOURCE_NAME, route.ticker(), route.isin(), route.tradingClass(),
+                        () -> loadInstrument(route.ticker(), route.tradingClass()))
+                .filter(info -> route.matches(info.source(), info.currency(), info.identity()));
+    }
+
+    private Optional<Quote> latestTrade(InstrumentInfo info) {
+        String ticker = info.ticker();
         var identity = info.identity();
         JsonNode trades = get(listingPath(info) + "/trades.json",
                 Map.of("iss.only", "trades", "reversed", "1", "limit", "1"))
@@ -82,7 +107,7 @@ public class MoexIssMarketDataProvider implements MarketDataProvider {
 
     @Override
     public Optional<InstrumentInfo> findInstrument(String ticker) {
-        return instruments.find(SOURCE_NAME, ticker, null, () -> loadInstrument(ticker));
+        return instruments.find(SOURCE_NAME, ticker, null, () -> loadInstrument(ticker, null));
     }
 
     @Override
@@ -129,7 +154,7 @@ public class MoexIssMarketDataProvider implements MarketDataProvider {
                 + "/securities/" + info.identity().externalId();
     }
 
-    private Optional<InstrumentInfo> loadInstrument(String ticker) {
+    private Optional<InstrumentInfo> loadInstrument(String ticker, String requestedBoard) {
         var card = get("securities/" + ticker + ".json", Map.of("iss.only", "description,boards")).orElse(null);
         if (card == null) return Optional.empty();
         var metadata = description(card);
@@ -137,16 +162,18 @@ public class MoexIssMarketDataProvider implements MarketDataProvider {
         JsonNode boards = card.get("boards");
         if (boards == null) return Optional.empty();
         var boardColumns = columns(boards);
-        var main = rows(boards).stream()
+        var matching = rows(boards).stream()
                 .filter(row -> ticker.equals(textAt(row, boardColumns, "secid")))
-                .filter(row -> "1".equals(textAt(row, boardColumns, "is_primary")))
+                .filter(row -> requestedBoard == null ? "1".equals(textAt(row, boardColumns, "is_primary"))
+                        : requestedBoard.equals(textAt(row, boardColumns, "boardid")))
                 .filter(row -> "stock".equals(textAt(row, boardColumns, "engine")))
                 .toList();
-        if (main.size() != 1 || !"shares".equals(textAt(main.getFirst(), boardColumns, "market"))) {
+        if (matching.size() != 1 || !"shares".equals(textAt(matching.getFirst(), boardColumns, "market"))) {
             // Не подставляем денежную цену для облигаций ISS без доказанного НКД и номинала.
             return Optional.empty();
         }
-        String board = textAt(main.getFirst(), boardColumns, "boardid");
+        String board = textAt(matching.getFirst(), boardColumns, "boardid");
+        if (!board.matches("[A-Z0-9_]{1,32}")) return Optional.empty();
         String type = metadata.get("TYPE");
         String kind = switch (type == null ? "" : type) {
             case "common_share", "preferred_share" -> "share";

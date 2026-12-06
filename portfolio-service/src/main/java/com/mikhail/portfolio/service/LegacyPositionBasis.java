@@ -29,12 +29,47 @@ final class LegacyPositionBasis {
         Instant now = Instant.now();
         return transactions.stream().filter(tx -> !day(tx).isAfter(through) && !tx.executedAt().toInstant().isAfter(now))
                 .sorted(Comparator.comparing((Transaction tx) -> tx.executedAt().toInstant())
-                        .thenComparing(Transaction::id)).toList();
+                        .thenComparing(tx -> tx.type() == com.mikhail.common.domain.TransactionType.BUY ? 0 : 1)).toList();
     }
 
     static Map<String, State> replay(List<Transaction> transactions, Currency base, ExchangeRateProvider.Book rates) {
         var state = new HashMap<String, State>();
-        for (Transaction transaction : transactions) apply(state, transaction, base, rates);
+        for (int i = 0; i < transactions.size();) {
+            int end = i + 1;
+            var instant = transactions.get(i).executedAt().toInstant();
+            while (end < transactions.size() && transactions.get(end).executedAt().toInstant().equals(instant)) end++;
+            var group = transactions.subList(i, end);
+            var buys = new HashSet<String>();
+            var mixed = new HashSet<String>();
+            for (var tx : group) if (tx.type() == com.mikhail.common.domain.TransactionType.BUY) buys.add(tx.ticker());
+            for (var tx : group) if (tx.type() == com.mikhail.common.domain.TransactionType.SELL && buys.contains(tx.ticker())) mixed.add(tx.ticker());
+            var nativeGaps = new HashSet<String>();
+            var baseGaps = new HashSet<String>();
+            for (String ticker : mixed) {
+                var before = state.get(ticker);
+                var quantity = before == null ? BigDecimal.ZERO : before.quantity;
+                var nativeUnitTotal = before == null ? BigDecimal.ZERO : before.nativeCost;
+                var baseUnitTotal = before == null ? BigDecimal.ZERO : before.baseCost;
+                for (var tx : group) {
+                    if (!ticker.equals(tx.ticker()) || tx.type() != com.mikhail.common.domain.TransactionType.BUY) continue;
+                    var nativeBuy = tx.netAmount();
+                    var baseBuy = rates == null ? null : rates.convert(nativeBuy,tx.currency(),base,day(tx));
+                    if (quantity.signum() != 0) {
+                        if (nativeBuy.multiply(quantity).compareTo(nativeUnitTotal.multiply(tx.quantity()))!=0) nativeGaps.add(ticker);
+                        if (baseBuy == null || baseUnitTotal == null || baseBuy.multiply(quantity)
+                                .compareTo(baseUnitTotal.multiply(tx.quantity()))!=0) baseGaps.add(ticker);
+                    } else { quantity=tx.quantity(); nativeUnitTotal=nativeBuy; baseUnitTotal=baseBuy; }
+                }
+            }
+            for (var tx : group) apply(state, tx, base, rates);
+            // Buy-first computes net quantity. Cost stays known only when permutations preserve unit basis.
+            for (String ticker : mixed) {
+                var holding = state.get(ticker);
+                if (holding != null && baseGaps.contains(ticker)) holding.baseCost=null;
+                if (holding != null && nativeGaps.contains(ticker)) holding.ambiguousBasis=true;
+            }
+            i = end;
+        }
         return state;
     }
 
@@ -93,6 +128,7 @@ final class LegacyPositionBasis {
         BigDecimal nativeCost = BigDecimal.ZERO;
         BigDecimal baseCost = BigDecimal.ZERO;
         boolean inconsistent;
+        boolean ambiguousBasis;
 
         State(Currency currency) { this.currency = currency; }
 
@@ -102,7 +138,7 @@ final class LegacyPositionBasis {
         }
 
         boolean matchesBasis(Position position) {
-            return matchesQuantity(position) && quantity.signum() > 0
+            return !ambiguousBasis && matchesQuantity(position) && quantity.signum() > 0
                     && nativeCost.divide(quantity, 8, RoundingMode.HALF_UP)
                             .compareTo(position.getAveragePrice()) == 0;
         }

@@ -6,7 +6,6 @@ import com.mikhail.portfolio.ledger.ManualLedgerService.Fee;
 import com.mikhail.portfolio.ledger.ManualLedgerService.FeeTreatment;
 import com.mikhail.portfolio.ledger.ManualLedgerService.Purchase;
 import com.mikhail.portfolio.ledger.ManualLedgerService.Sale;
-import com.mikhail.portfolio.security.JwtService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -43,10 +42,9 @@ class LedgerReplayIntegrationTest {
     @Autowired private ManualLedgerService ledger;
     @Autowired private MockMvc mvc;
     @Autowired private JdbcClient jdbc;
-    @Autowired private JwtService jwt;
     private long owner;
     private long instrument;
-    private String bearer;
+    private TestBrowserSession browser;
     private ManualLedgerService.Account account;
 
     @DynamicPropertySource
@@ -63,7 +61,7 @@ class LedgerReplayIntegrationTest {
                 .param("email", email).query(Long.class).single();
         instrument = jdbc.sql("INSERT INTO securities(ticker, name, currency) VALUES (:ticker, 'Fixture', 'RUB') RETURNING id")
                 .param("ticker", "R" + owner).query(Long.class).single();
-        bearer = "Bearer " + jwt.issueToken(email, owner);
+        browser = TestBrowserSession.seeded(owner, email);
         account = ledger.openManualAccount(owner);
     }
 
@@ -88,7 +86,7 @@ class LedgerReplayIntegrationTest {
                 {"commandId":"%s","expectedVersion":"%s","action":"CANCEL","reason":"duplicate manual sale"}
                 """.formatted(command, sell);
         for (int i = 0; i < 2; i++) {
-            mvc.perform(post(path).header("Authorization", bearer).contentType("application/json").content(payload))
+            mvc.perform(post(path).with(browser).contentType("application/json").content(payload))
                     .andExpect(status().isOk()).andExpect(jsonPath("$.versionId").value(command.toString()));
             assertPosition(sellDay.minusDays(1), "3", "31");
             assertPosition(sellDay, "3", "31");
@@ -96,7 +94,7 @@ class LedgerReplayIntegrationTest {
             assertCash(saleCashDay, "-31");
             assertCash(saleFeeDay, "-31");
         }
-        mvc.perform(get(path).header("Authorization", bearer)).andExpect(status().isOk())
+        mvc.perform(get(path).with(browser)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.originalVersionId").value(sell.toString()))
                 .andExpect(jsonPath("$.revisions.length()").value(1))
                 .andExpect(jsonPath("$.revisions[0].action").value("CANCEL"))
@@ -138,13 +136,13 @@ class LedgerReplayIntegrationTest {
         var otherEmail = UUID.randomUUID() + "@example.invalid";
         var other = jdbc.sql("INSERT INTO users (email, password_hash) VALUES (:email, 'fixture') RETURNING id")
                 .param("email", otherEmail).query(Long.class).single();
-        var otherBearer = "Bearer " + jwt.issueToken(otherEmail, other);
-        mvc.perform(post(path).header("Authorization", otherBearer).contentType("application/json").content(replacement))
+        var otherBrowser = TestBrowserSession.seeded(other, otherEmail);
+        mvc.perform(post(path).with(otherBrowser).contentType("application/json").content(replacement))
                 .andExpect(status().isNotFound());
-        mvc.perform(post(path).header("Authorization", bearer).contentType("application/json")
+        mvc.perform(post(path).with(browser).contentType("application/json")
                         .content(replacement.replace("\"quantity\":\"4\"", "\"quantity\":4")))
                 .andExpect(status().isBadRequest());
-        mvc.perform(post(path).header("Authorization", bearer).contentType("application/json")
+        mvc.perform(post(path).with(browser).contentType("application/json")
                         .content(replacement.replace("\"quantity\":\"4\"", "\"quantity\":\"1\"")))
                 .andExpect(status().isConflict());
         assertPosition(sellDay, "1", "10");
@@ -152,13 +150,13 @@ class LedgerReplayIntegrationTest {
         assertThat(operations()).containsExactlyInAnyOrder(buy, sell, deposit);
 
         for (int i = 0; i < 2; i++) {
-            mvc.perform(post(path).header("Authorization", bearer).contentType("application/json").content(replacement))
+            mvc.perform(post(path).with(browser).contentType("application/json").content(replacement))
                     .andExpect(status().isOk()).andExpect(jsonPath("$.versionId").value(command.toString()));
         }
-        mvc.perform(post(path).header("Authorization", bearer).contentType("application/json")
+        mvc.perform(post(path).with(browser).contentType("application/json")
                 .content(replacement.replace("corrected execution", "different action with same command")))
                 .andExpect(status().isConflict());
-        mvc.perform(post(path).header("Authorization", bearer).contentType("application/json")
+        mvc.perform(post(path).with(browser).contentType("application/json")
                 .content(replacement.replace(command.toString(), UUID.randomUUID().toString())))
                 .andExpect(status().isConflict());
         assertPosition(BUY_DAY, "0", null);
@@ -170,7 +168,7 @@ class LedgerReplayIntegrationTest {
         assertCash(sellDay.plusDays(1), "-12");
         assertThat(ledger.cashTotals(owner, account.accountId(), sellDay.plusDays(1))).hasEntrySatisfying("USD",
                 total -> assertThat(total).isEqualByComparingTo("100"));
-        mvc.perform(get(path).header("Authorization", bearer)).andExpect(status().isOk())
+        mvc.perform(get(path).with(browser)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.originalVersionId").value(buy.toString()))
                 .andExpect(jsonPath("$.revisions.length()").value(1))
                 .andExpect(jsonPath("$.revisions[0].action").value("REPLACE"))
@@ -198,15 +196,15 @@ class LedgerReplayIntegrationTest {
         var cancel = """
                 {"commandId":"%s","expectedVersion":"%s","action":"CANCEL","reason":"latest execution withdrawn"}
                 """.formatted(cancelled, revised);
-        mvc.perform(post(path).header("Authorization", bearer).contentType("application/json").content(replace)).andExpect(status().isOk());
+        mvc.perform(post(path).with(browser).contentType("application/json").content(replace)).andExpect(status().isOk());
         assertPosition(saleDay, "2", "20");
         assertCash(saleDay, "-10");
-        mvc.perform(post(path).header("Authorization", bearer).contentType("application/json").content(cancel)).andExpect(status().isOk());
-        mvc.perform(post(path).header("Authorization", bearer).contentType("application/json").content(replace))
+        mvc.perform(post(path).with(browser).contentType("application/json").content(cancel)).andExpect(status().isOk());
+        mvc.perform(post(path).with(browser).contentType("application/json").content(replace))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.versionId").value(revised.toString()));
         assertPosition(saleDay, "3", "30");
         assertCash(saleDay, "-30");
-        mvc.perform(get(path).header("Authorization", bearer)).andExpect(status().isOk())
+        mvc.perform(get(path).with(browser)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.revisions.length()").value(2))
                 .andExpect(jsonPath("$.revisions[1].previousVersionId").value(revised.toString()))
                 .andExpect(jsonPath("$.revisions[1].versionId").value(cancelled.toString()));
@@ -220,7 +218,7 @@ class LedgerReplayIntegrationTest {
 
     private void assertPosition(LocalDate asOf, String quantity, String basis) throws Exception {
         var result = mvc.perform(get(base() + "/positions/" + instrument).param("asOf", asOf.toString())
-                .header("Authorization", bearer)).andExpect(status().isOk())
+                .with(browser)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.quantity").value(quantity));
         if (basis == null) {
             result.andExpect(jsonPath("$.basis").doesNotExist());
