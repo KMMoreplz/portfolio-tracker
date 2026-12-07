@@ -5,7 +5,6 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
-import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.ActiveProfiles;
@@ -60,18 +59,19 @@ class PortfolioApiIntegrationTest {
     private MockMvc mockMvc;
 
     /** Токен выдаётся один раз на прогон класса: API теперь требует аутентификацию. */
-    private static String authToken;
+    private static TestBrowserSession browser;
 
     @BeforeEach
     void setUpAuthenticatedMockMvc() throws Exception {
-        if (authToken == null) {
-            authToken = registerOnce();
+        if (browser == null) {
+            mockMvc = MockMvcBuilders.webAppContextSetup(context).apply(springSecurity()).build();
+            browser = registerOnce();
         }
         // Authorization подставляется во все запросы как значение по умолчанию
         mockMvc = MockMvcBuilders.webAppContextSetup(context)
                 .apply(springSecurity())
                 .defaultRequest(get("/")
-                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + authToken))
+                        .with(browser))
                 .build();
     }
 
@@ -286,17 +286,8 @@ class PortfolioApiIntegrationTest {
                 .andExpect(status().isOk());
     }
 
-    private String registerOnce() throws Exception {
-        MockMvc rawMockMvc = MockMvcBuilders.webAppContextSetup(context).build();
-        MvcResult result = rawMockMvc.perform(post("/api/auth/register")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"email": "%s", "password": "integration-test-password"}
-                                """.formatted("integration-" + UUID.randomUUID() + "@example.com")))
-                .andExpect(status().isCreated())
-                .andReturn();
-        JsonNode body = objectMapper.readTree(result.getResponse().getContentAsString());
-        return body.get("accessToken").asString();
+    private TestBrowserSession registerOnce() throws Exception {
+        return TestBrowserSession.registerAndLogin(mockMvc, "portfolio-" + java.util.UUID.randomUUID() + "@example.invalid");
     }
 
     private int countPositions(long portfolioId) {

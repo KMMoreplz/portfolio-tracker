@@ -1,7 +1,11 @@
 package com.mikhail.portfolio.web;
 
 import com.mikhail.common.domain.Currency;
+import com.mikhail.common.marketdata.BondPrice;
+import com.mikhail.common.marketdata.InstrumentIdentity;
+import com.mikhail.common.marketdata.QuoteFreshness;
 
+import com.mikhail.portfolio.service.ExchangeRateProvider;
 import java.math.BigDecimal;
 import java.time.OffsetDateTime;
 
@@ -12,15 +16,20 @@ public record PositionMetricsDto(
         BigDecimal quantity,
         BigDecimal averagePrice,
         BigDecimal currentPrice,
-        /** Откуда взята currentPrice: источник котировки либо average-price, если котировки нет. */
         String priceSource,
+        QuoteFreshness priceStatus,
         OffsetDateTime priceAsOf,
+        OffsetDateTime priceCapturedAt,
+        InstrumentIdentity marketInstrument,
+        BondPrice bondPrice,
         Currency currency,
         BigDecimal value,
         BigDecimal cost,
         BigDecimal profit,
         BigDecimal profitPercent,
         BigDecimal weightPercent,
-        BigDecimal valueInBase
+        BigDecimal valueInBase,
+        BigDecimal costInBase,
+        ExchangeRateProvider.FxLegs valuationFx
 ) {
 }

@@ -6,6 +6,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.http.MediaType;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.web.access.AccessDeniedHandler;
+import org.springframework.security.web.csrf.CsrfException;
 import org.springframework.stereotype.Component;
 import tools.jackson.databind.ObjectMapper;
 
@@ -25,11 +26,12 @@ public class RestAccessDeniedHandler implements AccessDeniedHandler {
     @Override
     public void handle(HttpServletRequest request, HttpServletResponse response,
                        AccessDeniedException accessDeniedException) throws java.io.IOException {
+        boolean invalidCsrf = accessDeniedException instanceof CsrfException;
         ApiError body = new ApiError(
                 OffsetDateTime.now(),
                 HttpServletResponse.SC_FORBIDDEN,
-                "Forbidden",
-                "Доступ запрещён",
+                invalidCsrf ? "CSRF" : "Forbidden",
+                invalidCsrf ? "Сессия изменилась или истекла. Войдите снова." : "Доступ запрещён",
                 request.getRequestURI(),
                 null);
         response.setStatus(HttpServletResponse.SC_FORBIDDEN);

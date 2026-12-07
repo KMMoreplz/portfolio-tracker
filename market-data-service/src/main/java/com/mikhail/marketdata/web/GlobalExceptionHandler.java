@@ -15,7 +15,9 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(TickerNotFoundException.class)
     public ResponseEntity<Map<String, Object>> notFound(TickerNotFoundException exception) {
-        return error(HttpStatus.NOT_FOUND, exception.getMessage());
+        return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of(
+                "message", exception.getMessage(), "timestamp", Instant.now().toString(),
+                "freshness", com.mikhail.common.marketdata.QuoteFreshness.UNAVAILABLE));
     }
 
     @ExceptionHandler(ExternalSourceUnavailableException.class)

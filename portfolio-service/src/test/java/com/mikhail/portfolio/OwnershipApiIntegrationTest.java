@@ -2,7 +2,6 @@ package com.mikhail.portfolio;
 
 import com.mikhail.portfolio.notification.EventType;
 import com.mikhail.portfolio.notification.PortfolioEventPublisher;
-import com.mikhail.portfolio.security.JwtService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -11,7 +10,6 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
-import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.ActiveProfiles;
@@ -38,6 +36,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -69,7 +68,6 @@ class OwnershipApiIntegrationTest {
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper json;
     @Autowired JdbcClient jdbc;
-    @Autowired JwtService jwtService;
     @MockitoBean PortfolioEventPublisher publisher;
 
     private Account a;
@@ -88,7 +86,7 @@ class OwnershipApiIntegrationTest {
     void createUsesStoredPrincipalRatherThanBodyOrHeader() throws Exception {
         long id = create(a, "mine", b.id());
         assertThat(row(id)).isEqualTo(new StoredPortfolio(a.id(), "mine", "RUB"));
-        mvc.perform(get(PATH + "/{id}", id).header(HttpHeaders.AUTHORIZATION, a.bearer()))
+        mvc.perform(get(PATH + "/{id}", id).with(a.browser()))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.id").value(id));
     }
 
@@ -104,8 +102,8 @@ class OwnershipApiIntegrationTest {
     @Test
     void otherUserCannotReadKnownIdAndGetsSameNotFoundAsMissingId() throws Exception {
         long id = create(a, "mine", b.id());
-        assertSameNotFound(id, mvc.perform(get(PATH + "/{id}", id).header(HttpHeaders.AUTHORIZATION, b.bearer())),
-                mvc.perform(get(PATH + "/{id}", MISSING_ID).header(HttpHeaders.AUTHORIZATION, b.bearer())));
+        assertSameNotFound(id, mvc.perform(get(PATH + "/{id}", id).with(b.browser())),
+                mvc.perform(get(PATH + "/{id}", MISSING_ID).with(b.browser())));
     }
 
     @Test
@@ -114,7 +112,7 @@ class OwnershipApiIntegrationTest {
         StoredPortfolio before = row(id);
         assertSameNotFound(id, update(b, id, CHANGE), update(b, MISSING_ID, CHANGE));
         assertThat(row(id)).isEqualTo(before);
-        mvc.perform(get(PATH + "/{id}", id).header(HttpHeaders.AUTHORIZATION, a.bearer()))
+        mvc.perform(get(PATH + "/{id}", id).with(a.browser()))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.name").value("mine"));
     }
 
@@ -144,7 +142,7 @@ class OwnershipApiIntegrationTest {
         }).when(publisher).publish(argThat(e -> e.eventType() == EventType.PORTFOLIO_DELETED));
 
         remove(a, id).andExpect(status().isNoContent());
-        mvc.perform(get(PATH + "/{id}", id).header(HttpHeaders.AUTHORIZATION, a.bearer()))
+        mvc.perform(get(PATH + "/{id}", id).with(a.browser()))
                 .andExpect(status().isNotFound());
         remove(a, id).andExpect(status().isNotFound());
         verify(publisher).publish(argThat(e -> e.eventType() == EventType.PORTFOLIO_DELETED && e.portfolioId() == id));
@@ -155,17 +153,17 @@ class OwnershipApiIntegrationTest {
     void unauthenticatedRequestsCannotAccessAnyDirectCrudRoute() throws Exception {
         mvc.perform(get(PATH)).andExpect(status().isUnauthorized());
         mvc.perform(get(PATH + "/{id}", MISSING_ID)).andExpect(status().isUnauthorized());
-        mvc.perform(post(PATH).contentType(MediaType.APPLICATION_JSON).content(CHANGE))
+        mvc.perform(post(PATH).with(csrf()).contentType(MediaType.APPLICATION_JSON).content(CHANGE))
                 .andExpect(status().isUnauthorized());
-        mvc.perform(put(PATH + "/{id}", MISSING_ID).contentType(MediaType.APPLICATION_JSON).content(CHANGE))
+        mvc.perform(put(PATH + "/{id}", MISSING_ID).with(csrf()).contentType(MediaType.APPLICATION_JSON).content(CHANGE))
                 .andExpect(status().isUnauthorized());
-        mvc.perform(delete(PATH + "/{id}", MISSING_ID)).andExpect(status().isUnauthorized());
+        mvc.perform(delete(PATH + "/{id}", MISSING_ID).with(csrf())).andExpect(status().isUnauthorized());
     }
 
     @Test
     void signedSubjectWithoutLocalUserCannotCreate() throws Exception {
         assertThat(jdbc.sql("DELETE FROM users WHERE id = :id").param("id", a.id()).update()).isEqualTo(1);
-        mvc.perform(post(PATH).header(HttpHeaders.AUTHORIZATION, a.bearer())
+        mvc.perform(post(PATH).with(a.browser())
                         .contentType(MediaType.APPLICATION_JSON).content(CHANGE))
                 .andExpect(status().isUnauthorized());
         verifyNoInteractions(publisher);
@@ -180,16 +178,16 @@ class OwnershipApiIntegrationTest {
         long id = create(replacement, "replacement portfolio", b.id());
         assertThat(row(id).ownerId()).isEqualTo(replacement.id());
 
-        mvc.perform(get(PATH + "/{id}", id).header(HttpHeaders.AUTHORIZATION, replacement.bearer()))
+        mvc.perform(get(PATH + "/{id}", id).with(replacement.browser()))
                 .andExpect(status().isOk());
-        mvc.perform(get(PATH + "/{id}", id).header(HttpHeaders.AUTHORIZATION, a.bearer()))
+        mvc.perform(get(PATH + "/{id}", id).with(a.browser()))
                 .andExpect(status().isUnauthorized());
     }
 
     @Test
     void signedUserIdAndSubjectMustReferToSameLocalAccount() throws Exception {
-        String inconsistentJwt = jwtService.issueToken(emailOf(a), b.id());
-        mvc.perform(get(PATH).header(HttpHeaders.AUTHORIZATION, "Bearer " + inconsistentJwt))
+        var inconsistent = TestBrowserSession.seeded(b.id(), emailOf(a));
+        mvc.perform(get(PATH).with(inconsistent))
                 .andExpect(status().isUnauthorized());
     }
 
@@ -202,16 +200,16 @@ class OwnershipApiIntegrationTest {
     void listsPositionsOnlyForOwnedPortfolio() throws Exception {
         long portfolioId = create(a, "positions portfolio", b.id());
         String positions = PATH + "/{id}/positions";
-        mvc.perform(post(positions, portfolioId).header(HttpHeaders.AUTHORIZATION, a.bearer())
+        mvc.perform(post(positions, portfolioId).with(a.browser())
                         .contentType(MediaType.APPLICATION_JSON).content("""
                                 {"ticker": "SBER", "quantity": "2", "averagePrice": "100"}
                                 """))
                 .andExpect(status().isCreated());
-        mvc.perform(get(positions, portfolioId).header(HttpHeaders.AUTHORIZATION, a.bearer()))
+        mvc.perform(get(positions, portfolioId).with(a.browser()))
                 .andExpect(status().isOk()).andExpect(jsonPath("$[0].ticker").value("SBER"));
-        var absent = mvc.perform(get(positions, MISSING_ID).header(HttpHeaders.AUTHORIZATION, b.bearer()))
+        var absent = mvc.perform(get(positions, MISSING_ID).with(b.browser()))
                 .andExpect(status().isNotFound()).andReturn();
-        var foreign = mvc.perform(get(positions, portfolioId).header(HttpHeaders.AUTHORIZATION, b.bearer()))
+        var foreign = mvc.perform(get(positions, portfolioId).with(b.browser()))
                 .andExpect(status().isNotFound()).andReturn();
         assertThat(body(foreign).get("status")).isEqualTo(body(absent).get("status"));
         assertThat(body(foreign).get("message").asString().replace(Long.toString(portfolioId), "<id>"))
@@ -287,10 +285,10 @@ class OwnershipApiIntegrationTest {
         long portfolioId = create(a, "analytics portfolio", b.id());
         seedTransaction(portfolioId);
         String path = PATH + "/{id}/" + route;
-        mvc.perform(get(path, portfolioId).header(HttpHeaders.AUTHORIZATION, a.bearer()))
+        mvc.perform(get(path, portfolioId).with(a.browser()))
                 .andExpect(status().isOk());
-        var absent = mvc.perform(get(path, MISSING_ID).header(HttpHeaders.AUTHORIZATION, b.bearer()));
-        var foreign = mvc.perform(get(path, portfolioId).header(HttpHeaders.AUTHORIZATION, b.bearer()));
+        var absent = mvc.perform(get(path, MISSING_ID).with(b.browser()));
+        var foreign = mvc.perform(get(path, portfolioId).with(b.browser()));
         assertNestedNotFound(foreign, absent, portfolioId, MISSING_ID);
     }
 
@@ -298,11 +296,11 @@ class OwnershipApiIntegrationTest {
     void unknownOrInconsistentPrincipalCannotReadNestedResource() throws Exception {
         long portfolioId = create(b, "portfolio B", a.id());
         String path = PATH + "/{id}/transactions";
-        String inconsistent = jwtService.issueToken(emailOf(a), b.id());
-        mvc.perform(get(path, portfolioId).header(HttpHeaders.AUTHORIZATION, "Bearer " + inconsistent))
+        var inconsistent = TestBrowserSession.seeded(b.id(), emailOf(a));
+        mvc.perform(get(path, portfolioId).with(inconsistent))
                 .andExpect(status().isUnauthorized());
         assertThat(jdbc.sql("DELETE FROM users WHERE id = :id").param("id", a.id()).update()).isEqualTo(1);
-        mvc.perform(get(path, portfolioId).header(HttpHeaders.AUTHORIZATION, a.bearer()))
+        mvc.perform(get(path, portfolioId).with(a.browser()))
                 .andExpect(status().isUnauthorized());
     }
 
@@ -353,7 +351,9 @@ class OwnershipApiIntegrationTest {
             case DELETE -> delete(detail, parent, child);
         };
         if (account != null) {
-            request.header(HttpHeaders.AUTHORIZATION, account.bearer());
+            request.with(account.browser());
+        } else {
+            request.with(csrf());
         }
         return mvc.perform(request);
     }
@@ -392,7 +392,7 @@ class OwnershipApiIntegrationTest {
     private enum ChildRequest { LIST, DETAIL, CREATE, UPDATE, DELETE }
 
     private long create(Account account, String name, long untrustedOwner) throws Exception {
-        MvcResult result = mvc.perform(post(PATH).header(HttpHeaders.AUTHORIZATION, account.bearer())
+        MvcResult result = mvc.perform(post(PATH).with(account.browser())
                         .header("X-User-Id", untrustedOwner)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("""
@@ -403,7 +403,7 @@ class OwnershipApiIntegrationTest {
     }
 
     private List<Long> idsFor(Account account) throws Exception {
-        MvcResult result = mvc.perform(get(PATH).header(HttpHeaders.AUTHORIZATION, account.bearer()))
+        MvcResult result = mvc.perform(get(PATH).with(account.browser()))
                 .andExpect(status().isOk()).andReturn();
         var ids = new ArrayList<Long>();
         for (JsonNode item : body(result)) {
@@ -413,12 +413,12 @@ class OwnershipApiIntegrationTest {
     }
 
     private ResultActions update(Account account, long id, String payload) throws Exception {
-        return mvc.perform(put(PATH + "/{id}", id).header(HttpHeaders.AUTHORIZATION, account.bearer())
+        return mvc.perform(put(PATH + "/{id}", id).with(account.browser())
                 .contentType(MediaType.APPLICATION_JSON).content(payload));
     }
 
     private ResultActions remove(Account account, long id) throws Exception {
-        return mvc.perform(delete(PATH + "/{id}", id).header(HttpHeaders.AUTHORIZATION, account.bearer()));
+        return mvc.perform(delete(PATH + "/{id}", id).with(account.browser()));
     }
 
     private void assertSameNotFound(long id, ResultActions foreign, ResultActions missing) throws Exception {
@@ -447,19 +447,14 @@ class OwnershipApiIntegrationTest {
     }
 
     private Account register(String email) throws Exception {
-        MvcResult result = mvc.perform(post("/api/auth/register").contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"email": "%s", "password": "fixture-only-passphrase"}
-                                """.formatted(email)))
-                .andExpect(status().isCreated()).andReturn();
-        JsonNode account = body(result);
-        return new Account(account.get("userId").asLong(), "Bearer " + account.get("accessToken").asString());
+        var account = body(TestBrowserSession.register(mvc, email));
+        return new Account(account.get("id").asLong(), TestBrowserSession.login(mvc, email));
     }
 
     private JsonNode body(MvcResult result) throws Exception {
         return json.readTree(result.getResponse().getContentAsByteArray());
     }
 
-    private record Account(long id, String bearer) {}
+    private record Account(long id, TestBrowserSession browser) {}
     private record StoredPortfolio(Long ownerId, String name, String currency) {}
 }

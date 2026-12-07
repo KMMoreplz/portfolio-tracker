@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { NavLink, Outlet } from 'react-router-dom'
 import { useAuth } from '../auth/AuthContext'
 
@@ -11,6 +12,20 @@ const NAV_ITEMS = [
 /** Шапка с навигацией и выходом; содержимое страниц — <Outlet/>. */
 export default function Layout() {
   const { user, logout } = useAuth()
+  const [leaving, setLeaving] = useState(false)
+  const [logoutError, setLogoutError] = useState('')
+
+  async function signOut() {
+    setLogoutError('')
+    setLeaving(true)
+    try {
+      await logout()
+    } catch (error) {
+      setLogoutError(error instanceof Error ? error.message : 'Не удалось выйти из приложения')
+    } finally {
+      setLeaving(false)
+    }
+  }
 
   return (
     <div className="app">
@@ -30,11 +45,12 @@ export default function Layout() {
         </nav>
         <div className="app-user">
           <span className="app-user-email">{user?.email}</span>
-          <button type="button" className="btn btn-ghost" onClick={logout}>
+          <button type="button" className="btn btn-ghost" disabled={leaving} onClick={signOut}>
             Выйти
           </button>
         </div>
       </header>
+      {logoutError && <p role="alert">{logoutError}</p>}
       <main className="app-main">
         <Outlet />
       </main>

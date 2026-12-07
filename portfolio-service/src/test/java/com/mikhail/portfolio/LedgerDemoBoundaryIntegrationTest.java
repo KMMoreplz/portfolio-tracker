@@ -1,6 +1,5 @@
 package com.mikhail.portfolio;
 
-import com.mikhail.portfolio.security.JwtService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -24,14 +23,13 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 @Testcontainers
 @ActiveProfiles("test")
-@SpringBootTest(properties = {"app.ledger-demo.enabled=true", "notifications.webhook-url=", "app.market-data.base-url="})
+@SpringBootTest(properties = {"app.ledger-demo.enabled=true", "app.security.browser-origins=http://127.0.0.1:18085", "notifications.webhook-url=", "app.market-data.base-url="})
 @AutoConfigureMockMvc
 class LedgerDemoBoundaryIntegrationTest {
     @Container static final PostgreSQLContainer<?> postgres = new PostgreSQLContainer<>("postgres:17-alpine");
     @Autowired MockMvc mvc;
     @Autowired JdbcClient jdbc;
-    @Autowired JwtService jwt;
-    private String bearer;
+    private TestBrowserSession browser;
     private long portfolio;
     private long position;
     private long transaction;
@@ -58,7 +56,7 @@ class LedgerDemoBoundaryIntegrationTest {
                 INSERT INTO transactions (portfolio_id, type, ticker, quantity, price, currency, executed_at)
                 VALUES (:portfolio, 'BUY', 'OLD', 1, 10, 'RUB', now()) RETURNING id
                 """).param("portfolio", portfolio).query(Long.class).single();
-        bearer = "Bearer " + jwt.issueToken(email, owner);
+        browser = TestBrowserSession.seeded(owner, email);
     }
 
     @ParameterizedTest
@@ -76,7 +74,7 @@ class LedgerDemoBoundaryIntegrationTest {
                 """.formatted(ticker);
         var before = state();
         mvc.perform(request(HttpMethod.valueOf(method), path)
-                        .header("Authorization", bearer).contentType("application/json").content(body))
+                        .with(browser).contentType("application/json").content(body))
                 .andExpect(status().isForbidden());
         assertThat(state()).isEqualTo(before);
     }
@@ -90,6 +88,6 @@ class LedgerDemoBoundaryIntegrationTest {
 
     @Test
     void deniesAuthenticatedThymeleafDashboard() throws Exception {
-        mvc.perform(request(HttpMethod.GET, "/").header("Authorization", bearer)).andExpect(status().isForbidden());
+        mvc.perform(request(HttpMethod.GET, "/").with(browser)).andExpect(status().isForbidden());
     }
 }

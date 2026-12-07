@@ -8,7 +8,7 @@ import org.springframework.context.annotation.Profile;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
-import org.springframework.security.oauth2.jwt.Jwt;
+import com.mikhail.portfolio.security.SessionUser;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -45,9 +45,9 @@ public class LedgerDemoController {
 
     @GetMapping
     @Transactional(readOnly = true)
-    public Catalog catalog(@AuthenticationPrincipal Jwt jwt) {
+    public Catalog catalog(@AuthenticationPrincipal SessionUser user) {
         var accounts = jdbc.sql("SELECT id, mode FROM ledger_account WHERE owner_id = :owner ORDER BY mode DESC, id")
-                .param("owner", owner(jwt)).query((row, i) -> {
+                .param("owner", owner(user)).query((row, i) -> {
                     var account = row.getObject("id", UUID.class);
                     return new Account(account, row.getString("mode"), operations(account));
                 }).list();
@@ -70,8 +70,8 @@ public class LedgerDemoController {
     }
 
     @GetMapping("/accounts/{account}/cash")
-    public Map<String, String> cash(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID account) {
-        long owner = owner(jwt);
+    public Map<String, String> cash(@AuthenticationPrincipal SessionUser user, @PathVariable UUID account) {
+        long owner = owner(user);
         if (!jdbc.sql("SELECT EXISTS (SELECT 1 FROM ledger_account WHERE owner_id = :owner AND id = :id AND mode = 'MANUAL')")
                 .param("owner", owner).param("id", account).query(Boolean.class).single()) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND);
@@ -84,9 +84,9 @@ public class LedgerDemoController {
         }
     }
 
-    private long owner(Jwt jwt) {
-        var identity = PortfolioPrincipal.ownerIdentity(jwt);
-        return users.findById(identity.userId()).filter(user -> user.getEmail().equals(identity.subject()))
+    private long owner(SessionUser user) {
+        var identity = PortfolioPrincipal.ownerIdentity(user);
+        return users.findById(identity.userId()).filter(row -> row.getEmail().equals(identity.subject()))
                 .orElseThrow(InvalidCredentialsException::new).getId();
     }
 }

@@ -1,13 +1,5 @@
 /** Типы REST API portfolio-service и market-data-service. */
 
-export interface TokenResponse {
-  accessToken: string
-  tokenType: string
-  expiresInSeconds: number
-  userId: number
-  email: string
-}
-
 export interface AuthUser {
   id: number
   email: string
@@ -20,40 +12,50 @@ export interface Portfolio {
   createdAt: string
 }
 
+export type QuoteFreshness = 'FRESH' | 'STALE' | 'UNAVAILABLE'
+
 export interface PositionMetrics {
   ticker: string
   instrumentName: string | null
   quantity: number
   averagePrice: number
-  currentPrice: number
-  priceSource: string
+  currentPrice: number | null
+  priceSource: string | null
+  priceStatus: QuoteFreshness
   priceAsOf: string | null
+  priceCapturedAt: string | null
   currency: string
-  value: number
+  value: number | null
   cost: number
-  profit: number
+  profit: number | null
   profitPercent: number | null
-  weightPercent: number
-  valueInBase: number
+  weightPercent: number | null
+  valueInBase: number | null
+  costInBase: number | null
 }
 
 export interface Metrics {
   portfolioId: number
   portfolioName: string
   baseCurrency: string
-  totalValue: number
-  totalCost: number
-  profit: number
+  valuationStatus: QuoteFreshness
+  totalValue: number | null
+  totalCost: number | null
+  profit: number | null
   profitPercent: number | null
-  dividendsReceived: number
+  dividendsReceived: number | null
   positions: PositionMetrics[]
   calculatedAt: string
 }
 
+export type HistoryGapReason = 'HOLDING_UNVERIFIED' | 'PRICE_UNAVAILABLE' | 'VALUATION_FX_UNAVAILABLE' | 'CASH_FLOW_FX_UNAVAILABLE'
+
 export interface ValueHistoryPoint {
   date: string
-  totalValue: number
-  invested: number
+  totalValue: number | null
+  invested: number | null
+  gaps: { ticker: string; reason: HistoryGapReason }[]
+  bondObservations: string[]
 }
 
 export interface ValueHistory {
@@ -78,6 +80,7 @@ export interface Transaction {
 }
 
 export interface TransactionRequest {
+  marketListingId?: string
   type: TransactionType
   ticker: string
   quantity: string
@@ -130,15 +133,20 @@ export interface Quote {
   quotedAt: string
   source: string
   cached: boolean
+  capturedAt: string
+  freshness: QuoteFreshness
 }
 
 export interface QuoteCandle {
   date: string
-  open: number
-  high: number
-  low: number
-  close: number
-  volume: number
+  open: number | null
+  high: number | null
+  low: number | null
+  close: number | null
+  volume: number | null
+  valuationPrice: number
+  currency: string
+  observedAt: string | null
 }
 
 export interface Dividend {

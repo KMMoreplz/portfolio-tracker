@@ -1,7 +1,10 @@
 package com.mikhail.marketdata.web;
 
+import com.mikhail.common.marketdata.VerifiedListing;
+
 import com.mikhail.marketdata.service.QuoteRefreshService;
 import com.mikhail.marketdata.service.QuoteService;
+import jakarta.servlet.http.HttpServletResponse;
 import com.mikhail.marketdata.web.dto.QuoteCandleDto;
 import com.mikhail.marketdata.web.dto.QuoteDto;
 import com.mikhail.marketdata.web.dto.RefreshResultDto;
@@ -43,18 +46,23 @@ public class QuoteController {
 
     @GetMapping("/quotes")
     public List<QuoteDto> quotes(
-            @RequestParam(name = "tickers", required = false) String tickersParam) {
+            @RequestParam(name = "tickers", required = false) String tickersParam, HttpServletResponse response) {
         List<String> tickers = parseTickers(tickersParam);
         if (tickers.isEmpty()) {
-            tickers = quoteRefreshService.trackedTickers();
+            return quoteService.trackedQuotes(selection(response));
         }
         return quoteService.getQuotes(tickers);
     }
 
     @GetMapping("/quotes/{ticker}")
-    public ResponseEntity<QuoteDto> quote(@PathVariable String ticker) {
+    public ResponseEntity<QuoteDto> quote(@PathVariable String ticker, @RequestParam(required = false) String isin,
+                                           @RequestParam java.util.Map<String,String> params) {
         String normalized = TickerFormat.normalize(ticker);
-        return quoteService.getQuote(normalized)
+        if (isin != null && !isin.matches("[A-Z]{2}[A-Z0-9]{9}[0-9]")) {
+            throw new IllegalArgumentException("Некорректный ISIN");
+        }
+        var route = route(normalized,isin,params);
+        return (route == null ? quoteService.getQuote(normalized, isin) : quoteService.verifiedQuote(route))
                 .map(ResponseEntity::ok)
                 .orElseThrow(() -> new TickerNotFoundException(normalized));
     }
@@ -62,24 +70,39 @@ public class QuoteController {
     @GetMapping("/quotes/{ticker}/history")
     public List<QuoteCandleDto> history(
             @PathVariable String ticker,
+            @RequestParam(required = false) String isin,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate from,
-            @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate to) {
+            @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate to,
+            @RequestParam java.util.Map<String,String> params) {
         String normalized = TickerFormat.normalize(ticker);
-        LocalDate effectiveTo = to != null ? to : LocalDate.now();
-        LocalDate effectiveFrom = from != null ? from : effectiveTo.minusDays(DEFAULT_HISTORY_DAYS);
-        if (effectiveFrom.isAfter(effectiveTo)) {
-            throw new IllegalArgumentException("Дата from не может быть позже to");
+        LocalDate today = LocalDate.now(com.mikhail.common.marketdata.MarketCalendar.MOSCOW);
+        LocalDate effectiveTo = to != null ? to : today;
+        LocalDate effectiveFrom = from != null ? from : effectiveTo.minusDays(DEFAULT_HISTORY_DAYS - 1L);
+        if (effectiveTo.isAfter(today) || effectiveFrom.isBefore(effectiveTo.minusDays(364))
+                || effectiveFrom.isAfter(effectiveTo) || isin != null && !isin.matches("[A-Z]{2}[A-Z0-9]{9}[0-9]")) {
+            throw new IllegalArgumentException("Некорректный диапазон дат или ISIN");
         }
-        return quoteService.getHistory(normalized, effectiveFrom, effectiveTo);
+        return quoteService.getHistory(normalized, isin, effectiveFrom, effectiveTo,route(normalized,isin,params));
+    }
+
+    private VerifiedListing route(String ticker,String isin,java.util.Map<String,String> params) {
+        var keys = List.of("venue","source","externalId","tradingClass","kind","currency");
+        if (keys.stream().noneMatch(params::containsKey)) return null;
+        if (isin==null || !keys.stream().allMatch(k -> params.getOrDefault(k,"").matches("[A-Za-z0-9._-]{1,80}"))
+                || !params.get("currency").matches("[A-Z]{3}") || !List.of("share","etf","bond").contains(params.get("kind"))) {
+            throw new IllegalArgumentException("Неполный или некорректный листинг");
+        }
+        return new VerifiedListing(ticker,params.get("venue"),params.get("source"),params.get("externalId"),isin,
+                params.get("tradingClass"),params.get("kind"),params.get("currency"));
     }
 
     @GetMapping("/tickers")
-    public List<String> tickers() {
-        return quoteRefreshService.trackedTickers();
+    public List<String> tickers(HttpServletResponse response) {
+        return tracked(response);
     }
 
     @PostMapping("/tickers")
-    public ResponseEntity<List<String>> track(@RequestBody TrackTickersRequest request) {
+    public ResponseEntity<List<String>> track(@RequestBody TrackTickersRequest request, HttpServletResponse response) {
         if (request.tickers() == null || request.tickers().isEmpty()) {
             throw new IllegalArgumentException("Список тикеров пуст");
         }
@@ -87,7 +110,7 @@ public class QuoteController {
         request.tickers().stream()
                 .map(TickerFormat::normalize)
                 .forEach(quoteRefreshService::track);
-        return ResponseEntity.status(HttpStatus.CREATED).body(quoteRefreshService.trackedTickers());
+        return ResponseEntity.status(HttpStatus.CREATED).body(tracked(response));
     }
 
     @DeleteMapping("/tickers/{ticker}")
@@ -98,9 +121,19 @@ public class QuoteController {
     }
 
     @PostMapping("/refresh")
-    public ResponseEntity<RefreshResultDto> refresh() {
-        RefreshResultDto result = quoteRefreshService.refreshAll();
+    public ResponseEntity<RefreshResultDto> refresh(HttpServletResponse response) {
+        RefreshResultDto result = quoteRefreshService.refreshAll(selection(response));
         return ResponseEntity.accepted().body(result);
+    }
+
+    private List<String> tracked(HttpServletResponse response) {
+        return selection(response).tickers();
+    }
+
+    private com.mikhail.marketdata.tracking.TrackedUniverseService.Selection selection(HttpServletResponse response) {
+        var selection = quoteRefreshService.trackedSelection();
+        if (selection.portfolioCoverage() != null) response.setHeader("X-Portfolio-Tracking", selection.portfolioCoverage());
+        return selection;
     }
 
     private List<String> parseTickers(String tickersParam) {

@@ -1,7 +1,7 @@
 package com.mikhail.portfolio.service;
 
 import com.mikhail.common.domain.Currency;
-import com.mikhail.common.domain.Money;
+import com.mikhail.common.marketdata.MarketCalendar;
 import com.mikhail.portfolio.error.NoExchangeRateException;
 import com.mikhail.portfolio.marketdata.MarketDataClient;
 import com.mikhail.portfolio.marketdata.MarketDataDividend;
@@ -43,12 +43,12 @@ public class DividendCalendarService {
     private final PortfolioService portfolioService;
     private final PositionRepository positionRepository;
     private final MarketDataClient marketDataClient;
-    private final InMemoryExchangeRateProvider exchangeRateProvider;
+    private final ExchangeRateProvider exchangeRateProvider;
 
     public DividendCalendarService(PortfolioService portfolioService,
                                    PositionRepository positionRepository,
                                    MarketDataClient marketDataClient,
-                                   InMemoryExchangeRateProvider exchangeRateProvider) {
+                                   ExchangeRateProvider exchangeRateProvider) {
         this.portfolioService = portfolioService;
         this.positionRepository = positionRepository;
         this.marketDataClient = marketDataClient;
@@ -99,10 +99,11 @@ public class DividendCalendarService {
                     .setScale(MONEY_SCALE, RoundingMode.HALF_UP);
             BigDecimal payoutInBase = null;
             if (payoutCurrency != null) {
-                payoutInBase = exchangeRateProvider
-                        .convert(Money.of(payout, payoutCurrency), base)
-                        .amount()
-                        .setScale(MONEY_SCALE, RoundingMode.HALF_UP);
+                // Только справочный пересчёт на сегодня, не предсказание курса на дату выплаты.
+                LocalDate today = LocalDate.now(MarketCalendar.MOSCOW);
+                var rates = exchangeRateProvider.load(java.util.Set.of(today), java.util.Set.of(payoutCurrency), base);
+                var amount = rates.convert(payout, payoutCurrency, base, today);
+                payoutInBase = amount == null ? null : amount.setScale(MONEY_SCALE, RoundingMode.HALF_UP);
             }
             items.add(new DividendCalendarItemDto(
                     position.getTicker(),

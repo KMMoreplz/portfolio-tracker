@@ -5,7 +5,6 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
-import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -22,6 +21,7 @@ import java.util.UUID;
 
 import static org.hamcrest.Matchers.matchesPattern;
 import static org.hamcrest.Matchers.nullValue;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
@@ -55,22 +55,18 @@ class SettingsApiIntegrationTest {
     @Autowired
     private ObjectMapper objectMapper;
 
-    private String token;
+    private TestBrowserSession browser;
 
     @BeforeEach
     void registerUser() throws Exception {
-        if (token == null) {
-            token = register();
+        if (browser == null) {
+            browser = register();
         }
-    }
-
-    private String bearer() {
-        return "Bearer " + token;
     }
 
     @Test
     void defaults_areNullUntilSaved() throws Exception {
-        mockMvc.perform(get("/api/settings").header(HttpHeaders.AUTHORIZATION, bearer()))
+        mockMvc.perform(get("/api/settings").with(browser))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.priceAlertThreshold").value(nullValue()))
                 .andExpect(jsonPath("$.telegramLinkCode").value(nullValue()))
@@ -80,19 +76,19 @@ class SettingsApiIntegrationTest {
     @Test
     void threshold_savedAndCleared() throws Exception {
         mockMvc.perform(put("/api/settings")
-                        .header(HttpHeaders.AUTHORIZATION, bearer())
+                        .with(browser)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"priceAlertThreshold\": 2.5}"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.priceAlertThreshold").value(2.5));
 
-        mockMvc.perform(get("/api/settings").header(HttpHeaders.AUTHORIZATION, bearer()))
+        mockMvc.perform(get("/api/settings").with(browser))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.priceAlertThreshold").value(2.5));
 
         // null сбрасывает порог
         mockMvc.perform(put("/api/settings")
-                        .header(HttpHeaders.AUTHORIZATION, bearer())
+                        .with(browser)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"priceAlertThreshold\": null}"))
                 .andExpect(status().isOk())
@@ -102,14 +98,14 @@ class SettingsApiIntegrationTest {
     @Test
     void threshold_outOfRange_returns400WithFieldError() throws Exception {
         mockMvc.perform(put("/api/settings")
-                        .header(HttpHeaders.AUTHORIZATION, bearer())
+                        .with(browser)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"priceAlertThreshold\": 0}"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.fieldErrors[0].field").value("priceAlertThreshold"));
 
         mockMvc.perform(put("/api/settings")
-                        .header(HttpHeaders.AUTHORIZATION, bearer())
+                        .with(browser)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"priceAlertThreshold\": 101}"))
                 .andExpect(status().isBadRequest());
@@ -118,40 +114,32 @@ class SettingsApiIntegrationTest {
     @Test
     void linkCode_generatedWithExpiryButNotDisclosedBySettingsRead() throws Exception {
         MvcResult generated = mockMvc.perform(post("/api/settings/telegram/link-code")
-                        .header(HttpHeaders.AUTHORIZATION, bearer()))
+                        .with(browser))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.telegramLinkCode").value(matchesPattern("\\d{6}")))
                 .andExpect(jsonPath("$.telegramLinkCodeExpiresAt").isNotEmpty())
                 .andReturn();
         org.assertj.core.api.Assertions.assertThat(generated.getResponse().getHeader("Cache-Control"))
                 .isEqualTo("no-store");
-        mockMvc.perform(get("/api/settings").header(HttpHeaders.AUTHORIZATION, bearer()))
+        mockMvc.perform(get("/api/settings").with(browser))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.telegramLinkCode").value(nullValue()));
 
         // повторный запрос выдаёт новый код (прежний перестаёт действовать)
         mockMvc.perform(post("/api/settings/telegram/link-code")
-                        .header(HttpHeaders.AUTHORIZATION, bearer()))
+                        .with(browser))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.telegramLinkCode").value(matchesPattern("\\d{6}")));
     }
 
     @Test
-    void settings_withoutToken_returns401() throws Exception {
+    void settings_withoutSession_returns401() throws Exception {
         mockMvc.perform(get("/api/settings")).andExpect(status().isUnauthorized());
-        mockMvc.perform(post("/api/settings/telegram/link-code"))
+        mockMvc.perform(post("/api/settings/telegram/link-code").with(csrf()))
                 .andExpect(status().isUnauthorized());
     }
 
-    private String register() throws Exception {
-        MvcResult result = mockMvc.perform(post("/api/auth/register")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"email": "%s", "password": "settings-test-password"}
-                                """.formatted("settings-" + UUID.randomUUID() + "@example.com")))
-                .andExpect(status().isCreated())
-                .andReturn();
-        JsonNode body = objectMapper.readTree(result.getResponse().getContentAsString());
-        return body.get("accessToken").asString();
+    private TestBrowserSession register() throws Exception {
+        return TestBrowserSession.registerAndLogin(mockMvc, "settings-" + java.util.UUID.randomUUID() + "@example.invalid");
     }
 }

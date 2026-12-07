@@ -1,6 +1,8 @@
 package com.mikhail.marketdata;
 
+import com.mikhail.common.marketdata.InstrumentIdentity;
 import com.mikhail.common.marketdata.Quote;
+import com.mikhail.common.marketdata.QuoteObservation;
 import com.mikhail.marketdata.repository.PriceQuoteRepository;
 import com.mikhail.marketdata.resilience.ResilienceExecutor;
 import com.github.tomakehurst.wiremock.WireMockServer;
@@ -86,6 +88,7 @@ class MarketDataServiceIntegrationTest {
         registry.add("t-invest.base-url", () -> baseUrl);
         registry.add("t-invest.token", () -> "test-token");
         registry.add("moex.base-url", () -> baseUrl);
+        registry.add("market-data.cbr.base-url", () -> baseUrl);
         registry.add("market-data.smart-lab.base-url", () -> baseUrl);
         registry.add("market-data.news.feeds", () -> baseUrl + "rss.xml");
         registry.add("market-data.news.cache-ttl-seconds", () -> "0");
@@ -113,6 +116,7 @@ class MarketDataServiceIntegrationTest {
     @BeforeEach
     void resetState() {
         wireMock.resetAll();
+        jdbcClient.sql("DELETE FROM market_data.price_quotes").update();
         resilienceExecutor.reset("t-invest");
         resilienceExecutor.reset("moex-iss");
         resilienceExecutor.reset("smart-lab");
@@ -174,12 +178,14 @@ class MarketDataServiceIntegrationTest {
                 .withStatus(200)
                 .withHeader("Content-Type", "application/json")
                 .withBody("""
-                        {"candles":[{"open":{"units":"296","nano":300000000},
+                        {"priceCurrency":"rub","candles":[{"isComplete":true,"open":{"units":"296","nano":300000000},
                         "high":{"units":"297","nano":0},
                         "low":{"units":"295","nano":700000000},
                         "close":{"units":"296","nano":700000000},
                         "volume":1001739,
-                        "time":"2026-11-01T00:00:00.000Z"}]}
+                        "time":"2026-11-01T00:00:00.000Z"},
+                        {"isComplete":false,"time":"2026-11-02T00:00:00Z","open":{"units":"999"},
+                         "high":{"units":"999"},"low":{"units":"999"},"close":{"units":"999"}}]}
                         """)));
 
         mockMvc.perform(get("/api/quotes/SBER/history")
@@ -187,14 +193,111 @@ class MarketDataServiceIntegrationTest {
                         .param("to", "2026-11-10"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[0].date").value("2026-11-01"))
+                .andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].currency").value("RUB"))
+                .andExpect(jsonPath("$[0].valuationPrice").value(296.70))
                 .andExpect(jsonPath("$[0].open").value(296.30))
                 .andExpect(jsonPath("$[0].volume").value(1001739));
     }
 
     @Test
+    void cbrUsesRequestedDayAndDoesNotUseMalformedOrDuplicateRates() throws Exception {
+        wireMock.stubFor(WireMock.get(WireMock.urlPathEqualTo("/XML_daily.asp"))
+                .withQueryParam("date_req", WireMock.equalTo("08/11/2026"))
+                .willReturn(WireMock.okXml("""
+                        <ValCurs Date="01.10.2026">
+                          <Valute><CharCode>JPY</CharCode><Nominal>100</Nominal><Value>62,50</Value></Valute>
+                          <Valute><CharCode>USD</CharCode><Nominal>1</Nominal><Value>80</Value></Valute>
+                          <Valute><CharCode>USD</CharCode><Nominal>1</Nominal><Value>81</Value></Valute>
+                        </ValCurs>""")));
+        wireMock.stubFor(WireMock.get(WireMock.urlPathEqualTo("/XML_daily.asp"))
+                .withQueryParam("date_req", WireMock.equalTo("06/11/2026"))
+                .willReturn(WireMock.okXml("""
+                        <ValCurs Date="not-a-date"><Valute><CharCode>JPY</CharCode>
+                          <Nominal>100</Nominal><Value>62,50</Value></Valute></ValCurs>""")));
+        mockMvc.perform(post("/internal/fx").contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"dates":["2026-11-08","2026-11-06"],"currencies":["JPY","USD"]}
+                                """))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].currency").value("JPY"))
+                .andExpect(jsonPath("$[0].requestedDate").value("2026-11-08"))
+                .andExpect(jsonPath("$[0].sourceDate").value("2026-10-01"))
+                .andExpect(jsonPath("$[0].nominal").value(100))
+                .andExpect(jsonPath("$[0].rubles").value(62.50));
+        mockMvc.perform(post("/internal/fx").contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"dates":["2026-11-08"],"currencies":["JPY"]}
+                                """))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(1));
+        wireMock.verify(1, WireMock.getRequestedFor(WireMock.urlPathEqualTo("/XML_daily.asp"))
+                .withQueryParam("date_req", WireMock.equalTo("08/11/2026")));
+    }
+
+    @Test void dailyRequestNotXmlDateEstablishesFxApplicabilityAcrossWeekend() throws Exception {
+        for (String[] row : new String[][]{{"04/12/2020","03.12.2020","77"},{"05/12/2020","04.12.2020","78"},
+                {"06/12/2020","04.12.2020","78"}}) {
+            wireMock.stubFor(WireMock.get(WireMock.urlPathEqualTo("/XML_daily.asp")).withQueryParam("date_req",WireMock.equalTo(row[0]))
+                    .willReturn(WireMock.okXml("<ValCurs Date='"+row[1]+"'><Valute><CharCode>USD</CharCode><Nominal>1</Nominal><Value>"
+                            +row[2]+"</Value></Valute></ValCurs>")));
+        }
+        var response = mockMvc.perform(post("/internal/fx").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"dates\":[\"2020-12-04\",\"2020-12-05\",\"2020-12-06\",\"2020-12-07\"],\"currencies\":[\"USD\"]}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(3)).andReturn().getResponse().getContentAsString();
+        var byDay = new java.util.HashMap<String,Integer>();
+        for (var rate : new tools.jackson.databind.ObjectMapper().readTree(response)) {
+            assertThat(rate.path("applicability").asText()).isEqualTo("CBR_XML_DAILY_DATE_REQ");
+            byDay.put(rate.path("requestedDate").asText(),rate.path("rubles").asInt());
+        }
+        assertThat(byDay).isEqualTo(java.util.Map.of("2020-12-04",77,"2020-12-05",78,"2020-12-06",78));
+    }
+
+    @Test
+    void undatedLegacyBondObservationsCannotSupplyHistory() throws Exception {
+        var identity = new InstrumentIdentity("uid-bond", "uid-bond", null, "RU0009029540", "TQCB", "bond");
+        var day = java.time.LocalDate.of(2026, 11, 6);
+        for (int i = 0; i < 2; i++) {
+            var date = day.plusDays(i * 2L);
+            var time = date.atTime(12, 0).atZone(java.time.ZoneId.of("Europe/Moscow")).toInstant();
+            var parts = new com.mikhail.common.marketdata.BondPrice(new BigDecimal("95"),
+                    new BigDecimal(i == 0 ? "1000" : "800"), new BigDecimal(i == 0 ? "10" : "1"), date);
+            var quote = new Quote("SBER", parts.dirtyPrice(), "RUB", time, "t-invest", identity, parts);
+            priceQuoteRepository.insertObservation(new QuoteObservation(quote, time.plusSeconds(5)), false);
+        }
+        stubCandidate("SBER", "uid-bond", "bond");
+        stubCard("BondBy", "uid-bond", "bond", "rub", ",\"nominal\":{\"currency\":\"rub\",\"units\":\"777\"}");
+        mockMvc.perform(get("/api/quotes/SBER/history").param("isin", "RU0009029540")
+                        .param("from", "2026-11-06").param("to", "2026-11-08"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(0));
+    }
+
+    @Test
+    void archivedListingsAcrossSourcesRequireSameIssueBoardKindAndCurrency() {
+        var now = Instant.now();
+        var a = new InstrumentIdentity("uid", "uid", null, "RU0009029540", "TQBR", "share");
+        var m = new InstrumentIdentity("SBER", null, null, "RU0009029540", "TQBR", "share");
+        var first = new Quote("SBER", BigDecimal.TEN, "RUB", now.minusSeconds(30), "t-invest", a, null);
+        var newer = new Quote("SBER", BigDecimal.ONE, "RUB", now.minusSeconds(10), "moex-iss", m, null);
+        for (var quote : List.of(first,newer)) priceQuoteRepository.insertObservation(new QuoteObservation(quote, now), false);
+        assertThat(priceQuoteRepository.findLatestObservation("SBER", now.minusSeconds(100), now, false, null, null))
+                .as("equal ISIN and class without independently confirmed venue are not a cross-source alias").isEmpty();
+        jdbcClient.sql("""
+                INSERT INTO market_data.verified_listing_alias(tinvest_uid,moex_secid,venue,board,isin,kind,currency,evidence_ref)
+                VALUES ('uid','SBER','MOEX','TQBR','RU0009029540','share','RUB','fixture:independent-route')
+                """).update();
+        for (Quote anchor : java.util.Arrays.asList(null, first)) {
+            var latest = priceQuoteRepository.findLatestObservation("SBER", now.minusSeconds(100), now, false, null, anchor);
+            assertThat(latest.map(x -> x.quote().source())).contains("moex-iss");
+        }
+        var other = new InstrumentIdentity("SBER", null, null, "RU0009029540", "TQTF", "share");
+        priceQuoteRepository.insertObservation(new QuoteObservation(new Quote("SBER", BigDecimal.ONE, "RUB",
+                now.minusSeconds(1), "moex-iss", other, null), now), false);
+        assertThat(priceQuoteRepository.findLatestObservation("SBER", now.minusSeconds(100), now, false, null, null)).isEmpty();
+    }
+
+    @Test
     void externalApiDown_fallsBackToSavedQuotes_andCircuitBreakerOpens() throws Exception {
-        priceQuoteRepository.insert(new Quote(
-                "SBER", new BigDecimal("250.10"), "RUB", Instant.now(), "t-invest"));
+        seedQuote("uid-SBER", "TQBR", "RU0009029540", "250.10", Instant.now().minusSeconds(10));
         stubAllSourcesWithServerError();
 
         // первый и второй запрос: ретраи исчерпаны, circuit breaker t-invest открывается
@@ -213,6 +316,242 @@ class MarketDataServiceIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[0].price").value(250.10))
                 .andExpect(jsonPath("$[0].cached").value(true));
+    }
+
+    @Test
+    void successfulReadSurvivesProviderOutageWithOriginalObservationTime() throws Exception {
+        stubInstrument("SBER");
+        var tradedAt = Instant.now().minusSeconds(10).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        stubLastPrice("SBER", "329", 0L, tradedAt);
+        String capturedAt = tools.jackson.databind.json.JsonMapper.builder().build().readTree(
+                mockMvc.perform(get("/api/quotes/SBER"))
+                        .andExpect(status().isOk())
+                        .andExpect(jsonPath("$.price").value(329))
+                        .andExpect(jsonPath("$.quotedAt").value(tradedAt.toString()))
+                        .andReturn().getResponse().getContentAsString()).path("capturedAt").asText("");
+        stubAllSourcesWithServerError();
+        mockMvc.perform(get("/api/quotes/SBER"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.price").value(329))
+                .andExpect(jsonPath("$.freshness").value("STALE"))
+                .andExpect(jsonPath("$.cached").value(true))
+                .andExpect(jsonPath("$.capturedAt").value(capturedAt))
+                .andExpect(jsonPath("$.quotedAt").value(tradedAt.toString()));
+        assertThat(Instant.parse(capturedAt)).isAfter(tradedAt);
+    }
+
+    @Test
+    void successfulResponseWithOldMarketTimeIsNotFresh() throws Exception {
+        stubInstrument("SBER");
+        stubLastPrice("SBER", "323", 0L, Instant.now().minusSeconds(3600));
+        mockMvc.perform(get("/api/quotes/SBER"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.cached").value(false))
+                .andExpect(jsonPath("$.freshness").value("STALE"));
+    }
+
+    @Test
+    void expiredProviderQuoteDoesNotBecomeAvailable() throws Exception {
+        stubInstrument("SBER");
+        stubLastPrice("SBER", "324", 0L, Instant.now().minusSeconds(8 * 86400));
+        mockMvc.perform(get("/api/quotes/SBER"))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.freshness").value("UNAVAILABLE"));
+    }
+
+    @Test
+    void missingProviderTimestampDoesNotUseLocalClockAsMarketTime() throws Exception {
+        stubInstrument("SBER");
+        wireMock.stubFor(WireMock.post(WireMock.urlEqualTo(GET_LAST_PRICES_PATH))
+                .willReturn(WireMock.okJson("""
+                        {"lastPrices":[{"instrumentUid":"uid-SBER","price":{"units":"324","nano":0}}]}
+                        """)));
+        wireMock.stubFor(WireMock.get(WireMock.urlPathMatching("/engines/.*"))
+                .willReturn(WireMock.okJson("{}")));
+        mockMvc.perform(get("/api/quotes/SBER")).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void moexUsesTheTradeTimeAndCurrencyOfItsOwnBoard() throws Exception {
+        stubAllSourcesWithServerError();
+        var marketTime = java.time.ZonedDateTime.now(java.time.ZoneId.of("Europe/Moscow"))
+                .minusSeconds(10).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        wireMock.stubFor(WireMock.get(WireMock.urlPathEqualTo("/engines/stock/markets/shares/boards/TQBR/securities/SBER/trades.json"))
+                .withQueryParam("reversed", WireMock.equalTo("1"))
+                .willReturn(WireMock.okJson("""
+                        {"trades":{"columns":["SECID","BOARDID","PRICE","TRADETIME","TRADEDATE"],
+                        "data":[["SBER","TQBR",318.50,"%s","%s"]]}}
+                        """.formatted(marketTime.toLocalTime(), marketTime.toLocalDate()))));
+        wireMock.stubFor(WireMock.get(WireMock.urlPathEqualTo("/securities/SBER.json"))
+                .willReturn(WireMock.okJson("""
+                        {"description":{"columns":["name","value"],"data":[["SECID","SBER"],
+                        ["TYPE","common_share"],["ISIN","RU0009029540"]]},
+                        "boards":{"columns":["secid","boardid","engine","market","is_primary"],
+                        "data":[["SBER","OTHER","stock","shares",0],["SBER","TQBR","stock","shares",1]]}}
+                        """)));
+        wireMock.stubFor(WireMock.get(WireMock.urlPathEqualTo("/engines/stock/markets/shares/boards/TQBR/securities/SBER.json"))
+                .willReturn(WireMock.okJson("""
+                        {"securities":{"columns":["SECID","BOARDID","CURRENCYID","LOTSIZE"],
+                        "data":[["SBER","OTHER","USD",2],["SBER","TQBR","SUR",10]]}}
+                        """)));
+        mockMvc.perform(get("/api/quotes/SBER"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.price").value(318.50))
+                .andExpect(jsonPath("$.currency").value("RUB"))
+                .andExpect(jsonPath("$.source").value("moex-iss"))
+                .andExpect(jsonPath("$.quotedAt").value(marketTime.toInstant().toString()));
+    }
+
+    @Test
+    void exactMoexRouteUsesNonPrimaryBoard() throws Exception {
+        stubMoexBoard("OTHER", 10);
+        mockMvc.perform(get("/api/quotes/SBER").param("isin","RU0009029540").param("source","moex-iss")
+                .param("externalId","SBER").param("tradingClass","OTHER").param("kind","share")
+                .param("venue","MOEX").param("currency","RUB")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.price").value(123.45)).andExpect(jsonPath("$.instrument.tradingClass").value("OTHER"));
+    }
+
+    @Test
+    void liveFallbackDoesNotReplaceAnotherSourcesListingWithoutProof() throws Exception {
+        stubCandidate("SBER", "uid-SBER", "share");
+        stubCard("GetInstrumentBy", "uid-SBER", "share", "rub", "");
+        stubLastPrice("SBER", "98", 0, Instant.now().minusSeconds(1500));
+        stubMoexBoard("TQBR", 10);
+        mockMvc.perform(get("/api/quotes/SBER")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.source").value("t-invest")).andExpect(jsonPath("$.price").value(98));
+    }
+
+    private void stubMoexBoard(String board, long ageSeconds) {
+        var time = java.time.ZonedDateTime.now(java.time.ZoneId.of("Europe/Moscow")).minusSeconds(ageSeconds)
+                .truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        wireMock.stubFor(WireMock.get(WireMock.urlPathEqualTo("/securities/SBER.json")).willReturn(WireMock.okJson("""
+                {"description":{"columns":["name","value"],"data":[["SECID","SBER"],["TYPE","common_share"],["ISIN","RU0009029540"]]},
+                 "boards":{"columns":["secid","boardid","engine","market","is_primary"],
+                           "data":[["SBER","OTHER","stock","shares",0],["SBER","TQBR","stock","shares",1]]}}
+                """)));
+        String path = "/engines/stock/markets/shares/boards/" + board + "/securities/SBER";
+        wireMock.stubFor(WireMock.get(WireMock.urlPathEqualTo(path+".json")).willReturn(WireMock.okJson("""
+                {"securities":{"columns":["SECID","BOARDID","CURRENCYID","LOTSIZE"],"data":[["SBER","%s","RUB",1]]}}
+                """.formatted(board))));
+        wireMock.stubFor(WireMock.get(WireMock.urlPathEqualTo(path+"/trades.json")).willReturn(WireMock.okJson("""
+                {"trades":{"columns":["SECID","BOARDID","PRICE","TRADETIME","TRADEDATE"],"data":[["SBER","%s",123.45,"%s","%s"]]}}
+                """.formatted(board, time.toLocalTime(), time.toLocalDate()))));
+    }
+
+    @Test
+    void similarTickerIsNotAValidInstrument() throws Exception {
+        stubCandidate("SBERP", "uid-SBERP", "share");
+        stubLastPrice("SBERP", "210", 0, Instant.now().minusSeconds(10));
+        mockMvc.perform(get("/api/quotes/SBER")).andExpect(status().isNotFound());
+        wireMock.verify(0, postRequestedFor(WireMock.urlEqualTo(GET_LAST_PRICES_PATH)));
+    }
+
+    @Test
+    void ambiguousTickerDoesNotSelectFirstTradingClass() throws Exception {
+        wireMock.stubFor(WireMock.post(WireMock.urlEqualTo(FIND_INSTRUMENT_PATH)).willReturn(WireMock.okJson("""
+                {"instruments":[{"uid":"uid-SBER","ticker":"SBER","classCode":"TQBR","instrumentType":"share","isin":"RU0009029540"},
+                                {"uid":"other-SBER","ticker":"SBER","classCode":"SMAL","instrumentType":"share","isin":"RU0009029540"}]}
+                """)));
+        stubLastPrice("SBER", "210", 0, Instant.now().minusSeconds(10));
+        mockMvc.perform(get("/api/quotes/SBER")).andExpect(status().isNotFound());
+        wireMock.verify(0, postRequestedFor(WireMock.urlEqualTo(GET_LAST_PRICES_PATH)));
+        stubCard("GetInstrumentBy", "uid-SBER", "share", "rub", "");
+        mockMvc.perform(get("/api/quotes/SBER").param("isin","RU0009029540").param("source","t-invest")
+                .param("externalId","uid-SBER").param("tradingClass","TQBR").param("kind","share")
+                .param("venue","MOEX").param("currency","RUB")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.instrument.instrumentUid").value("uid-SBER"));
+    }
+
+    @Test
+    void resolvedUidSuppliesCurrencyAndTheQuoteMustMatchIt() throws Exception {
+        stubCandidate("SBER", "uid-SBER", "share");
+        stubCard("GetInstrumentBy", "uid-SBER", "share", "usd", "");
+        stubLastPrice("SBER", "98", 0, Instant.now().minusSeconds(10));
+        mockMvc.perform(get("/api/quotes/SBER")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.currency").value("USD"))
+                .andExpect(jsonPath("$.instrument.instrumentUid").value("uid-SBER"))
+                .andExpect(jsonPath("$.instrument.figi").value("BBG000FIXTURE"))
+                .andExpect(jsonPath("$.instrument.tradingClass").value("TQBR"));
+        wireMock.verify(1, postRequestedFor(WireMock.urlEqualTo(INSTRUMENT_PREFIX + "GetInstrumentBy"))
+                .withRequestBody(WireMock.matchingJsonPath("$.id", WireMock.equalTo("uid-SBER"))));
+    }
+
+    @Test
+    void undatedBondCardCannotProveMoneyEvenWhenReadOnTradeDay() throws Exception {
+        stubCandidate("SBER", "uid-SBER", "bond");
+        stubCard("BondBy", "uid-SBER", "bond", "rub", """
+                ,"nominal":{"currency":"rub","units":"1000","nano":0},
+                 "aciValue":{"currency":"rub","units":"17","nano":250000000}
+                """);
+        stubLastPrice("SBER", "95", 500_000_000, Instant.now().minusSeconds(10));
+        mockMvc.perform(get("/api/quotes/SBER")).andExpect(status().isNotFound());
+        assertThat(jdbcClient.sql("SELECT count(*) FROM market_data.price_quotes").query(Long.class).single()).isZero();
+    }
+
+    @Test
+    void missingBondAccruedInterestIsNotZero() throws Exception {
+        stubCandidate("SBER", "uid-SBER", "bond");
+        stubCard("BondBy", "uid-SBER", "bond", "rub", """
+                ,"nominal":{"currency":"rub","units":"1000","nano":0}
+                """);
+        stubLastPrice("SBER", "95", 0, Instant.now().minusSeconds(10));
+        mockMvc.perform(get("/api/quotes/SBER")).andExpect(status().isNotFound());
+    }
+
+    private static final String INSTRUMENT_PREFIX =
+            "/tinkoff.public.invest.api.contract.v1.InstrumentsService/";
+
+    private void stubCandidate(String ticker, String uid, String kind) {
+        wireMock.stubFor(WireMock.post(WireMock.urlEqualTo(FIND_INSTRUMENT_PATH)).willReturn(WireMock.okJson("""
+                {"instruments":[{"uid":"%s","ticker":"%s","classCode":"TQBR","instrumentType":"%s"}]}
+                """.formatted(uid, ticker, kind))));
+    }
+
+    private void stubCard(String method, String uid, String kind, String currency, String extra) {
+        wireMock.stubFor(WireMock.post(WireMock.urlEqualTo(INSTRUMENT_PREFIX + method)).willReturn(WireMock.okJson("""
+                {"instrument":{"uid":"%s","ticker":"SBER","classCode":"TQBR","instrumentType":"%s",
+                "name":"Fixture","lot":10,"currency":"%s","isin":"RU0009029540","figi":"BBG000FIXTURE" %s}}
+                """.formatted(uid, kind, currency, extra))));
+    }
+
+    @Test
+    void archivedSiblingListingDoesNotOverrideResolvedQuoteOrUnqualifiedOutage() throws Exception {
+        seedQuote("old-uid", "SECOND", "US0000000001", "999", Instant.now().minusSeconds(5));
+        stubInstrument("SBER");
+        stubLastPrice("SBER", "321", 0, Instant.now().minusSeconds(60));
+        mockMvc.perform(get("/api/quotes/SBER")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.price").value(321));
+        stubAllSourcesWithServerError();
+        mockMvc.perform(get("/api/quotes/SBER")).andExpect(status().isNotFound());
+        mockMvc.perform(get("/api/quotes/SBER").param("isin", "RU0009029540")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.price").value(321)).andExpect(jsonPath("$.freshness").value("STALE"));
+    }
+
+    @Test
+    void unrelatedLastPriceIsNotReturnedForResolvedUid() throws Exception {
+        stubInstrument("SBER");
+        stubLastPrice("SBERP", "321", 0, Instant.now().minusSeconds(10));
+        mockMvc.perform(get("/api/quotes/SBER")).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void oldArchiveWithoutListingIdentityIsNotAValidValuation() throws Exception {
+        jdbcClient.sql("""
+                INSERT INTO market_data.price_quotes (ticker, price, currency, quoted_at, source, market_time_verified)
+                VALUES ('SBER', 500, 'RUB', now() - interval '1 minute', 't-invest', true)
+                """).update();
+        stubAllSourcesWithServerError();
+        mockMvc.perform(get("/api/quotes/SBER")).andExpect(status().isNotFound());
+    }
+
+    @Test
+    void currentBondCardIsNotAppliedToYesterdayTrade() throws Exception {
+        stubCandidate("SBER", "uid-SBER", "bond");
+        stubCard("BondBy", "uid-SBER", "bond", "rub", """
+                ,"nominal":{"currency":"rub","units":"800"},"aciValue":{"currency":"rub"}
+                """);
+        stubLastPrice("SBER", "95", 0, Instant.now().minusSeconds(86_400));
+        mockMvc.perform(get("/api/quotes/SBER")).andExpect(status().isNotFound());
     }
 
     @Test
@@ -312,8 +651,7 @@ class MarketDataServiceIntegrationTest {
 
     @Test
     void priceChange_publishedToWebhook() throws Exception {
-        priceQuoteRepository.insert(new Quote(
-                "SBER", new BigDecimal("100.00"), "RUB", Instant.now().minusSeconds(60), "t-invest"));
+        seedQuote("uid-SBER", "TQBR", "RU0009029540", "100.00", Instant.now().minusSeconds(60));
         stubInstrument("SBER");
         stubLastPrice("SBER", "200", 0L, Instant.now());
 
@@ -390,6 +728,17 @@ class MarketDataServiceIntegrationTest {
                         "isin":"RU0009029540","lot":10,"classCode":"TQBR",
                         "instrumentType":"share","apiTradeAvailableFlag":true}]}
                         """.formatted(ticker, ticker, name))));
+        wireMock.stubFor(WireMock.post(WireMock.urlEqualTo(INSTRUMENT_PREFIX + "GetInstrumentBy"))
+                .willReturn(WireMock.okJson("""
+                        {"instrument":{"uid":"uid-%s","ticker":"%s","name":"%s","isin":"RU0009029540",
+                        "figi":"BBG000FIXTURE","classCode":"TQBR","instrumentType":"share","lot":10,"currency":"rub"}}
+                        """.formatted(ticker, ticker, name))));
+    }
+
+    private void seedQuote(String uid, String tradingClass, String isin, String price, Instant time) {
+        var identity = new InstrumentIdentity(uid, uid, null, isin, tradingClass, "share");
+        var quote = new Quote("SBER", new BigDecimal(price), "RUB", time, "t-invest", identity, null);
+        priceQuoteRepository.insertObservation(new QuoteObservation(quote, Instant.now()), true);
     }
 
     private void stubLastPrice(String ticker, String units, long nano, Instant time) {

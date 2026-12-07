@@ -17,6 +17,11 @@ public record Quote(
         BigDecimal price,
         String currency,
         Instant quotedAt,
-        String source
+        String source,
+        InstrumentIdentity instrument,
+        BondPrice bondPrice
 ) {
+    public Quote(String ticker, BigDecimal price, String currency, Instant quotedAt, String source) {
+        this(ticker, price, currency, quotedAt, source, null, null);
+    }
 }

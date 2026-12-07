@@ -29,12 +29,27 @@ services:
       timeout: 3s
       retries: 60
 
+  market-cache:
+    image: redis:7.4-alpine
+    profiles: [dev, prod]
+    networks: [market-cache]
+    command: [redis-server, --save, "", --appendonly, "no", --maxmemory, 64mb, --maxmemory-policy, allkeys-lru]
+    read_only: true
+    tmpfs: [/data]
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 5s
+      timeout: 1s
+      retries: 5
+
   market-data-service:
     build:
       context: .
       dockerfile: market-data-service/Dockerfile
     profiles: [dev, prod]
-    networks: [database, backend]
+    networks: [database, backend, market-cache]
+    environment:
+      MARKET_CACHE_REDIS_URL: ${MARKET_CACHE_REDIS_URL-redis://market-cache:6379}
     depends_on:
       postgres:
         condition: service_healthy
@@ -70,6 +85,8 @@ services:
         condition: service_started
 
 networks:
+  market-cache:
+    internal: true
   database:
     internal: true
   backend:

@@ -4,11 +4,15 @@ Usage from the repo root: python infra/ledger-demo/verify.py <new-output-dir> <c
 The demo JAR and static bundle must already be built; uses no working Compose project.
 """
 import argparse
+from http.cookies import SimpleCookie
+import os
+import socket
 import hashlib
 import json
 from pathlib import Path
 import subprocess
 import time
+from urllib.parse import urlencode
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 from uuid import uuid4
@@ -23,10 +27,14 @@ TABLES = (
     "ledger_broker_decision", "portfolio", "position", "transactions",
 )
 HTTP = build_opener(ProxyHandler({}))
+ENV_NAMES = ("PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "HOME", "USERPROFILE",
+             "LOCALAPPDATA", "APPDATA", "TEMP", "TMP", "COMSPEC", "DOCKER_HOST", "DOCKER_CONTEXT",
+             "ProgramFiles", "ProgramData", "ALLUSERSPROFILE", "CommonProgramFiles")
+ENV = {name: value for name in ENV_NAMES if (value := os.getenv(name)) is not None}
 
 
-def run(*args, data=None):
-    p = subprocess.run(args, cwd=ROOT, input=data, capture_output=True, timeout=100, check=False)
+def run(*args, data=None, env=None):
+    p = subprocess.run(args, cwd=ROOT, input=data, env=ENV if env is None else env, capture_output=True, timeout=100, check=False)
     if p.returncode:
         raise RuntimeError(f"{args[:7]}: exit {p.returncode}\n{p.stderr.decode(errors='replace')}")
     return p.stdout
@@ -35,15 +43,20 @@ def run(*args, data=None):
 class Stack:
     def __init__(self, project):
         self.project = project
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            self.local_port = reservation.getsockname()[1]
+        self.cookie_name = f"PORTFOLIO_LEDGER_DEMO_{project}_{self.local_port}"
+        self.env = ENV | {"LEDGER_DEMO_PORT": str(self.local_port)}
         self.cmd = ("docker", "compose", "--env-file", "infra/ledger-demo/compose.env",
                     "-f", "compose.ledger-demo.yml", "-p", project)
 
     def compose(self, *args, data=None):
-        return run(*self.cmd, *args, data=data)
+        return run(*self.cmd, *args, data=data, env=self.env)
 
     def port(self):
         addr, port = self.compose("port", "proxy", "8080").decode().strip().split(":")
-        assert addr == "127.0.0.1" and int(port) > 0, (addr, port)
+        assert addr == "127.0.0.1" and int(port) == self.local_port, (addr, port)
         return int(port)
 
     def topology(self):
@@ -78,34 +91,47 @@ class Stack:
                            f"'[]'::jsonb) FROM {table} r)" for table in TABLES)
         return json.loads(self.sql(f"SELECT json_build_object({fields})"))
 
-    def request(self, path, token=None, *, method="GET", body=None, direct=False):
+    def request(self, path, session=None, *, method="GET", body=None, direct=False, form=False, capture_cookie=False):
+        headers = {} if not session else {"Cookie": session}
+        if method not in ("GET", "HEAD", "OPTIONS") and session:
+            csrf = get(self, "/api/auth/csrf", session)
+            headers[csrf["headerName"]] = csrf["token"]
+        payload = None
+        if body is not None:
+            headers["Content-Type"] = "application/x-www-form-urlencoded" if form else "application/json"
+            payload = urlencode(body) if form else json.dumps(body)
         if direct:
             args = ["exec", "-T", "proxy", "curl", "--silent", "--show-error", "--max-time", "8",
                     "-o", "/dev/null", "-w", "%{http_code}", "-X", method]
-            if token:
-                args += ["-H", "Authorization: Bearer " + token]
-            if body is not None:
-                args += ["-H", "Content-Type: application/json", "--data", json.dumps(body)]
+            for name, value in headers.items():
+                args += ["-H", f"{name}: {value}"]
+            if payload is not None:
+                args += ["--data", payload]
             return int(self.compose(*args, "http://portfolio-service:8080" + path)), None
-        headers = {} if not token else {"Authorization": "Bearer " + token}
-        if body is not None:
-            headers["Content-Type"] = "application/json"
         req = Request(f"http://127.0.0.1:{self.port()}" + path, headers=headers,
-                      data=json.dumps(body).encode() if body is not None else None, method=method)
+                      data=payload.encode() if payload is not None else None, method=method)
         try:
             response = HTTP.open(req, timeout=8)
         except HTTPError as exc:
             response = exc
         with response:
             raw = response.read()
+            if capture_cookie:
+                cookie = SimpleCookie(response.headers.get("Set-Cookie", ""))
+                if self.cookie_name not in cookie:
+                    return response.status, None
+                received = cookie[self.cookie_name]
+                assert received["httponly"] and received["samesite"] == "Lax" and not received["secure"]
+                return response.status, self.cookie_name + "=" + received.value
             return response.status, json.loads(raw) if response.headers.get_content_type() == "application/json" else None
 
     def login(self, who="owner"):
-        status, body = self.request("/api/auth/login", method="POST",
-                                    body={"email": f"{who}@ledger-demo.invalid", "password": "ledger-demo-only"})
-        if status != 200:
-            raise AssertionError(f"demo login: HTTP {status}")
-        return body["accessToken"]
+        status, anonymous = self.request("/api/auth/csrf", capture_cookie=True)
+        assert status == 200 and anonymous, f"demo CSRF: HTTP {status}"
+        status, authenticated = self.request("/api/auth/login", anonymous, method="POST", form=True, capture_cookie=True,
+                                             body={"email": f"{who}@ledger-demo.invalid", "password": "ledger-demo-only"})
+        assert status == 204 and authenticated and anonymous != authenticated, f"demo login: HTTP {status}"
+        return authenticated
 
     def ready(self):
         deadline = time.monotonic() + 70
@@ -118,14 +144,14 @@ class Stack:
         raise RuntimeError(f"Demo not ready: {last}")
 
 
-def get(stack, path, token):
-    status, result = stack.request(path, token)
+def get(stack, path, session):
+    status, result = stack.request(path, session)
     assert status == 200 and result is not None, (path, status)
     return result
 
 
-def readback(stack, token):
-    catalog = get(stack, "/api/ledger-demo", token)
+def readback(stack, session):
+    catalog = get(stack, "/api/ledger-demo", session)
     accounts = {acct["mode"]: acct for acct in catalog["accounts"]}
     assert set(accounts) == {"MANUAL", "BROKER"}, accounts.keys()
     manual, broker = accounts["MANUAL"], accounts["BROKER"]
@@ -140,7 +166,7 @@ def readback(stack, token):
         "cash": f"/api/ledger-demo/accounts/{manual['id']}/cash",
         "history": f"/api/ledger-accounts/{manual['id']}/operations/{sale['id']}/revisions",
     }
-    return {"catalog": catalog, **{key: get(stack, path, token) for key, path in paths.items()}}, paths
+    return {"catalog": catalog, **{key: get(stack, path, session) for key, path in paths.items()}}, paths
 
 
 def verify(artifacts, chrome):
@@ -157,10 +183,13 @@ def verify(artifacts, chrome):
 
         started.append(source)
         source.compose("up", "-d", "--pull", "never")
-        token = source.ready()
+        session = source.ready()
         trace["cleanProject"] = source.topology()
-        assert source.sql("SELECT count(*) FROM flyway_schema_history WHERE success AND version IS NOT NULL") == "36"
-        before, paths = readback(source, token)
+        steps = {path.name.split("__", 1)[0][1:] for folder in ("migration", "roles")
+                 for path in (ROOT / "portfolio-service" / "src" / "main" / "resources" / "db" / folder).glob("V*__*.sql")}
+        executed = source.sql("SELECT version FROM flyway_schema_history WHERE success AND version IS NOT NULL")
+        assert set(executed.splitlines()) == steps
+        before, paths = readback(source, session)
         initial_rows = source.facts()
         assert all(not initial_rows[t] for t in ("portfolio", "position", "transactions"))
         assert len(initial_rows["ledger_operation"]) == 3
@@ -175,12 +204,12 @@ def verify(artifacts, chrome):
                                 ("transactions", {"ticker": "DEMO-E26", "type": "BUY", "quantity": 3, "price": 10})):
             for method in ("POST", "PUT", "DELETE"):
                 path = f"/api/portfolios/1/{legacy}" + ("" if method == "POST" else "/1")
-                statuses[method + " " + path] = source.request(path, token, method=method,
+                statuses[method + " " + path] = source.request(path, session, method=method,
                                          body=payload if method != "DELETE" else None, direct=True)[0]
         for path in ("/", "/app.js", "/transactions"):
-            statuses["GET " + path] = source.request(path, token, direct=True)[0]
+            statuses["GET " + path] = source.request(path, session, direct=True)[0]
         assert set(statuses.values()) == {403}, statuses
-        assert source.facts() == initial_rows and readback(source, token)[0] == before
+        assert source.facts() == initial_rows and readback(source, session)[0] == before
         trace["directDenials"] = statuses
         assert source.request("/transactions")[0] == 404
         assert source.request("/market/quotes/DEMO-E26")[0] == 404
@@ -188,6 +217,9 @@ def verify(artifacts, chrome):
         other = source.login("other")
         foreign = get(source, "/api/ledger-demo", other)
         assert foreign["accounts"] == [] and foreign.get("instrument") is None
+        assert source.request("/api/auth/logout", other, method="POST")[0] == 204
+        assert source.request("/api/ledger-demo", other)[0] == 401
+        other = source.login("other")
         trace["foreignReads"] = {key: source.request(path, other)[0] for key, path in paths.items()}
         assert set(trace["foreignReads"].values()) == {404}, trace["foreignReads"]
 
@@ -196,12 +228,12 @@ def verify(artifacts, chrome):
         # DNS failure/refusal gives 502; a recently removed upstream address can time out (504).
         assert trace["proxyWithoutBackend"] in (502, 504) and source.request("/journal")[0] == 200
         source.compose("up", "-d", "--pull", "never", "--force-recreate", "portfolio-service")
-        token = source.ready()
-        assert source.facts() == initial_rows and readback(source, token)[0] == before
+        session = source.ready()
+        assert source.facts() == initial_rows and readback(source, session)[0] == before
         trace["seedReplayBeforeCorrection"] = "unchanged"
 
         trace["browser"] = browser_check(f"http://127.0.0.1:{source.port()}", chrome, artifacts)
-        after, _ = readback(source, token)
+        after, _ = readback(source, session)
         rows = source.facts()
         assert after["catalog"] == before["catalog"] and after["unknown"] == before["unknown"]
         assert after["position"]["quantity"] == "3"

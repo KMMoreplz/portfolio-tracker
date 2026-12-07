@@ -7,7 +7,7 @@ import com.mikhail.portfolio.repository.UserRepository;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
-import org.springframework.security.oauth2.jwt.Jwt;
+import com.mikhail.portfolio.security.SessionUser;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -59,20 +59,20 @@ public class LedgerRevisionController {
     }
 
     @GetMapping
-    public LedgerReplayService.History history(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID accountId,
+    public LedgerReplayService.History history(@AuthenticationPrincipal SessionUser user, @PathVariable UUID accountId,
                                               @PathVariable UUID operationId) {
-        return revisionCall(() -> replay.history(owner(jwt), accountId, operationId));
+        return revisionCall(() -> replay.history(owner(user), accountId, operationId));
     }
 
     @PostMapping
-    public RevisionResult revise(@AuthenticationPrincipal Jwt jwt, @PathVariable UUID accountId,
+    public RevisionResult revise(@AuthenticationPrincipal SessionUser user, @PathVariable UUID accountId,
                                  @PathVariable UUID operationId, @RequestBody RevisionRequest request) {
         return revisionCall(() -> {
-            var user = owner(jwt);
+            var ownerId = owner(user);
             if (request.action() == null || (request.action() == LedgerReplayService.Action.REPLACE) != (request.trade() != null)) {
                 throw new IllegalArgumentException("Trade facts are required only for REPLACE");
             }
-            return new RevisionResult(replay.revise(user, accountId, operationId, request.commandId(),
+            return new RevisionResult(replay.revise(ownerId, accountId, operationId, request.commandId(),
                     request.expectedVersion(), request.reason(), request.trade() == null ? null : request.trade().facts()));
         });
     }
@@ -84,9 +84,9 @@ public class LedgerRevisionController {
         return new BigDecimal(input.asString());
     }
 
-    private long owner(Jwt jwt) {
-        var identity = PortfolioPrincipal.ownerIdentity(jwt);
-        return users.findById(identity.userId()).filter(user -> user.getEmail().equals(identity.subject()))
+    private long owner(SessionUser user) {
+        var identity = PortfolioPrincipal.ownerIdentity(user);
+        return users.findById(identity.userId()).filter(row -> row.getEmail().equals(identity.subject()))
                 .orElseThrow(InvalidCredentialsException::new).getId();
     }
 

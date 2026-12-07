@@ -1,6 +1,7 @@
 package com.mikhail.portfolio.web;
 
 import com.mikhail.common.domain.Currency;
+import com.mikhail.common.marketdata.QuoteFreshness;
 
 import java.math.BigDecimal;
 import java.time.OffsetDateTime;
@@ -14,6 +15,7 @@ public record MetricsDto(
         Long portfolioId,
         String portfolioName,
         Currency baseCurrency,
+        QuoteFreshness valuationStatus,
         BigDecimal totalValue,
         BigDecimal totalCost,
         BigDecimal profit,

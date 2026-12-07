@@ -1,20 +1,17 @@
 package com.mikhail.portfolio.service;
 
 import com.mikhail.common.domain.Currency;
-import com.mikhail.common.domain.Money;
-import com.mikhail.portfolio.error.NoExchangeRateException;
 import org.springframework.stereotype.Component;
+import org.springframework.context.annotation.Profile;
 
 import java.math.BigDecimal;
-import java.math.RoundingMode;
 import java.util.Map;
 
 /**
- * Заглушка курсов валют: фиксированные курсы к рублю (по ним пересчитываются итоги портфеля).
- * Реальные курсы подключаются отдельной задачей — здесь важно только место расширения
- * и честная ошибка {@link NoExchangeRateException} для неизвестной валюты.
+ * Фиксированные курсы только для явно выбранного тестового или демо-профиля.
  */
 @Component
+@Profile({"test", "ledger-demo"})
 public class InMemoryExchangeRateProvider {
 
     private static final Map<Currency, BigDecimal> RATE_TO_RUB = Map.ofEntries(
@@ -33,20 +30,7 @@ public class InMemoryExchangeRateProvider {
             Map.entry(Currency.KGS, new BigDecimal("1.04")),
             Map.entry(Currency.UZS, new BigDecimal("0.072")));
 
-    /** Пересчитывает сумму в целевую валюту; курсы берутся к рублю-посреднику. */
-    public Money convert(Money money, Currency target) {
-        if (money.currency() == target) {
-            return money;
-        }
-        BigDecimal from = RATE_TO_RUB.get(money.currency());
-        BigDecimal to = RATE_TO_RUB.get(target);
-        if (from == null) {
-            throw new NoExchangeRateException(money.currency().getCode());
-        }
-        if (to == null) {
-            throw new NoExchangeRateException(target.getCode());
-        }
-        BigDecimal rate = from.divide(to, 6, RoundingMode.HALF_UP);
-        return money.convertedTo(rate, target);
+    BigDecimal rateToRub(Currency currency) {
+        return RATE_TO_RUB.get(currency);
     }
 }

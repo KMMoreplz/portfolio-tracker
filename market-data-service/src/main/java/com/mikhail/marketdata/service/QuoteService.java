@@ -1,8 +1,16 @@
 package com.mikhail.marketdata.service;
 
+import com.mikhail.common.marketdata.VerifiedListing;
+
+import com.mikhail.common.marketdata.AmbiguousInstrumentException;
 import com.mikhail.common.marketdata.MarketDataProvider;
 import com.mikhail.common.marketdata.Quote;
 import com.mikhail.common.marketdata.QuoteCandle;
+import com.mikhail.common.marketdata.QuoteFreshness;
+import com.mikhail.common.marketdata.QuoteObservation;
+import com.mikhail.marketdata.cache.MarketCache;
+import com.mikhail.marketdata.cache.MarketCache.Region;
+import com.mikhail.marketdata.config.QuoteFreshnessProperties;
 import com.mikhail.marketdata.repository.PriceQuoteRepository;
 import com.mikhail.marketdata.resilience.ExternalSourceUnavailableException;
 import com.mikhail.marketdata.resilience.ResilienceExecutor;
@@ -12,17 +20,18 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
+import java.math.BigDecimal;
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
+import java.util.TreeMap;
+import java.util.HashSet;
 
-/**
- * Чтение котировок: сначала внешние источники (в порядке приоритета, каждый —
- * под ретраями и circuit breaker'ом), при недоступности всех — fallback на
- * последние сохранённые котировки с флагом {@code cached}.
- */
+/** Рыночная свежесть по времени рынка, а не по времени вызова поставщика. */
 @Service
 public class QuoteService {
 
@@ -30,28 +39,54 @@ public class QuoteService {
 
     private final List<MarketDataProvider> providers;
     private final ResilienceExecutor resilience;
+    private static final BigDecimal MAX_PRICE = new BigDecimal("999999999999.99999999");
+
     private final PriceQuoteRepository priceQuoteRepository;
+    private final QuoteFreshnessProperties freshness;
+    private final MarketCache cache;
 
     public QuoteService(
             List<MarketDataProvider> providers,
             ResilienceExecutor resilience,
-            PriceQuoteRepository priceQuoteRepository) {
+            PriceQuoteRepository priceQuoteRepository, QuoteFreshnessProperties freshness, MarketCache cache) {
         this.providers = providers;
         this.resilience = resilience;
         this.priceQuoteRepository = priceQuoteRepository;
+        this.freshness = freshness;
+        this.cache = cache;
     }
 
-    /** Живая котировка из внешних источников без fallback на БД. */
-    public Optional<Quote> fetchLiveQuote(String ticker) {
+    /** Наблюдение внешнего источника (без fallback); время получения фиксируется после ответа. */
+    public Optional<QuoteObservation> fetchLiveQuote(String ticker) {
+        return fetchLiveQuote(ticker, null);
+    }
+
+    private Optional<QuoteObservation> fetchLiveQuote(String ticker, String expectedIsin) {
+        return fetch(ticker, expectedIsin, null);
+    }
+
+    public Optional<QuoteObservation> fetchVerifiedQuote(VerifiedListing route) {
+        return fetch(route.ticker(), route.isin(), route);
+    }
+
+    private Optional<QuoteObservation> fetch(String ticker, String expectedIsin, VerifiedListing route) {
+        QuoteObservation latest = null;
         for (MarketDataProvider provider : providers) {
-            if (!provider.isEnabled()) {
-                continue;
-            }
+            if (!provider.isEnabled() || route != null && !route.source().equals(provider.sourceName())) continue;
             try {
                 Optional<Quote> quote = resilience.execute(
-                        provider.sourceName(), () -> provider.findQuote(ticker));
-                if (quote.isPresent()) {
-                    return quote;
+                        provider.sourceName(), () -> route == null ? provider.findQuote(ticker, expectedIsin) : provider.findVerifiedQuote(route));
+                Instant capturedAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
+                if (quote.isPresent() && isAdmissible(provider, ticker, quote.get(), capturedAt)) {
+                    Quote candidate = quote.get();
+                    if (route != null && !route.matches(candidate.source(), candidate.currency(), candidate.instrument())) continue;
+                    if (latest != null && !compatible(candidate, latest.quote())) continue;
+                    if (latest == null || candidate.quotedAt().isAfter(latest.quote().quotedAt())) {
+                        latest = new QuoteObservation(candidate, capturedAt);
+                    }
+                    if (!candidate.quotedAt().isBefore(capturedAt.minus(freshness.freshFor()))) {
+                        return Optional.of(latest);
+                    }
                 }
             } catch (ExternalSourceUnavailableException exception) {
                 log.warn("Источник '{}' недоступен для {}: {}",
@@ -59,15 +94,135 @@ public class QuoteService {
                                 ? exception.getCause().getMessage() : exception.getMessage());
             }
         }
-        return Optional.empty();
+        return Optional.ofNullable(latest);
+    }
+
+    private boolean isAdmissible(MarketDataProvider provider, String ticker, Quote quote, Instant capturedAt) {
+        return ticker.equals(quote.ticker()) && provider.sourceName().equals(quote.source())
+                && quote.instrument() != null && quote.instrument().isValid()
+                && (quote.instrument().isBond()
+                        ? quote.bondPrice() != null && quote.bondPrice().isValid() && quote.price() != null
+                                && quote.bondPrice().dirtyPrice().compareTo(quote.price()) == 0
+                        : quote.bondPrice() == null)
+                && quote.price() != null && quote.price().signum() > 0 && quote.price().compareTo(MAX_PRICE) <= 0
+                && quote.price().stripTrailingZeros().scale() <= 8
+                && quote.currency() != null && quote.currency().matches("[A-Z]{3}")
+                && quote.quotedAt() != null && !quote.quotedAt().isAfter(capturedAt)
+                && !quote.quotedAt().isBefore(capturedAt.minus(freshness.maxAge()));
     }
 
     public Optional<QuoteDto> getQuote(String ticker) {
-        Optional<Quote> live = fetchLiveQuote(ticker);
-        if (live.isPresent()) {
-            return Optional.of(QuoteDto.live(live.get()));
+        return getQuote(ticker, null);
+    }
+
+    public Optional<QuoteDto> getQuote(String ticker, String expectedIsin) {
+        var request = MarketCache.digest(ticker, expectedIsin == null ? "" : expectedIsin);
+        try {
+            return Optional.ofNullable(cache.get(Region.QUOTE, request, ticker, cache.ttl(Region.QUOTE), QuoteDto.class,
+                    dto -> eligibleCacheQuote(dto, ticker, expectedIsin),
+                    dto -> MarketCache.listing(dto.source(), dto.instrument()),
+                    () -> readQuote(ticker, expectedIsin).orElse(null)));
+        } catch (ExternalSourceUnavailableException busy) {
+            return archivedQuote(ticker, expectedIsin, Optional.empty());
         }
-        return priceQuoteRepository.findLatest(ticker).map(QuoteDto::cached);
+    }
+
+    public void invalidateQuote(String ticker) {
+        cache.invalidateQuote(ticker);
+    }
+
+    private boolean eligibleCacheQuote(QuoteDto dto, String ticker, String expectedIsin) {
+        if (dto.cached() || dto.freshness() != QuoteFreshness.FRESH || dto.instrument() == null
+                || !dto.instrument().isValid() || dto.capturedAt() == null || dto.quotedAt() == null
+                || dto.quotedAt().isBefore(Instant.now().minus(freshness.freshFor()))
+                || dto.capturedAt().isAfter(Instant.now())
+                || expectedIsin != null && !expectedIsin.equals(dto.instrument().isin())) return false;
+        return providers.stream().anyMatch(provider -> provider.isEnabled() && isAdmissible(provider, ticker,
+                new Quote(dto.ticker(), dto.price(), dto.currency(), dto.quotedAt(), dto.source(), dto.instrument(), dto.bondPrice()),
+                dto.capturedAt()));
+    }
+
+    private Optional<QuoteDto> readQuote(String ticker, String expectedIsin) {
+        Optional<QuoteObservation> live;
+        try {
+            live = fetchLiveQuote(ticker, expectedIsin);
+        } catch (AmbiguousInstrumentException ambiguity) {
+            return Optional.empty();
+        }
+        live.filter(observed -> !observed.quote().quotedAt().isBefore(Instant.now().minus(freshness.maxAge())))
+                .ifPresent(observed -> priceQuoteRepository.insertObservation(observed, false));
+        return archivedQuote(ticker, expectedIsin, live);
+    }
+
+    private Optional<QuoteDto> archivedQuote(String ticker, String expectedIsin, Optional<QuoteObservation> live) {
+        Instant now = Instant.now();
+        Instant oldest = now.minus(freshness.maxAge());
+        return priceQuoteRepository.findLatestObservation(ticker, oldest, now, false,
+                expectedIsin, live.map(QuoteObservation::quote).orElse(null)).map(observed -> {
+            boolean cached = live.isEmpty() || !sameQuote(live.get().quote(), observed.quote());
+            boolean stale = cached || observed.quote().quotedAt().isBefore(now.minus(freshness.freshFor()));
+            return QuoteDto.of(observed, cached, stale ? QuoteFreshness.STALE : QuoteFreshness.FRESH);
+        });
+    }
+
+    private boolean compatible(Quote a, Quote b) {
+        var x = a.instrument();
+        var y = b.instrument();
+        if (!a.ticker().equals(b.ticker()) || !a.currency().equals(b.currency())) return false;
+        if (a.source().equals(b.source())) return x.sameListing(y);
+        if (x.isin() == null || !x.isin().equals(y.isin()) || !x.tradingClass().equals(y.tradingClass())
+                || !x.kind().equals(y.kind())) return false;
+        return priceQuoteRepository.hasVerifiedAlias(a, b);
+    }
+
+    private static boolean sameQuote(Quote a, Quote b) {
+        return a.quotedAt().truncatedTo(ChronoUnit.MICROS).equals(b.quotedAt())
+                && a.source().equals(b.source()) && a.currency().equals(b.currency())
+                && a.instrument().sameListing(b.instrument())
+                && a.price().compareTo(b.price()) == 0;
+    }
+
+    public List<QuoteDto> trackedQuotes(com.mikhail.marketdata.tracking.TrackedUniverseService.Selection selection) {
+        var result = new ArrayList<>(getQuotes(selection.unqualified()));
+        for (var route : selection.routes()) verifiedQuote(route).ifPresent(result::add);
+        return result.stream().collect(java.util.stream.Collectors.toMap(
+                        q -> MarketCache.digest(q.ticker(), q.currency(), MarketCache.listing(q.source(), q.instrument())), q -> q,
+                        (first, second) -> second.quotedAt().isAfter(first.quotedAt()) ? second : first,
+                        java.util.LinkedHashMap::new)).values().stream().toList();
+    }
+
+    public Optional<QuoteDto> verifiedQuote(VerifiedListing route) {
+        if ("bond".equals(route.kind())) return Optional.empty();
+        var request = MarketCache.digest("verified", route.ticker(), route.venue(), route.source(), route.externalId(),
+                route.isin(), route.tradingClass(), route.kind(), route.currency());
+        try {
+            return Optional.ofNullable(cache.get(Region.QUOTE, request, route.ticker(), cache.ttl(Region.QUOTE), QuoteDto.class,
+                    dto -> eligibleCacheQuote(dto, route.ticker(), route.isin())
+                            && route.matches(dto.source(), dto.currency(), dto.instrument()),
+                    dto -> MarketCache.listing(dto.source(), dto.instrument()),
+                    () -> readVerifiedQuote(route).orElse(null)));
+        } catch (ExternalSourceUnavailableException busy) {
+            return archivedVerifiedQuote(route, Optional.empty());
+        }
+    }
+
+    private Optional<QuoteDto> readVerifiedQuote(VerifiedListing route) {
+        var live = fetchVerifiedQuote(route);
+        live.ifPresent(obs -> priceQuoteRepository.insertObservation(obs, false));
+        return archivedVerifiedQuote(route, live);
+    }
+
+    private Optional<QuoteDto> archivedVerifiedQuote(VerifiedListing route, Optional<QuoteObservation> live) {
+        var id = new com.mikhail.common.marketdata.InstrumentIdentity(route.externalId(),null,null,route.isin(),route.tradingClass(),route.kind());
+        var anchor = new Quote(route.ticker(),null,route.currency(),null,route.source(),id,null);
+        var now = Instant.now();
+        return priceQuoteRepository.findLatestObservation(route.ticker(),now.minus(freshness.maxAge()),now,false,route.isin(),anchor,false)
+                .filter(obs -> route.matches(obs.quote().source(),obs.quote().currency(),obs.quote().instrument()))
+                .map(obs -> {
+                    boolean cached = live.isEmpty() || !sameQuote(live.get().quote(),obs.quote());
+                    return QuoteDto.of(obs,cached,cached || obs.quote().quotedAt().isBefore(now.minus(freshness.freshFor()))
+                            ? QuoteFreshness.STALE : QuoteFreshness.FRESH);
+                });
     }
 
     public List<QuoteDto> getQuotes(Collection<String> tickers) {
@@ -78,27 +233,41 @@ public class QuoteService {
         return result;
     }
 
-    public List<QuoteCandleDto> getHistory(String ticker, LocalDate from, LocalDate to) {
+    public List<QuoteCandleDto> getHistory(String ticker, String isin, LocalDate from, LocalDate to) {
+        return getHistory(ticker,isin,from,to,null);
+    }
+
+    public List<QuoteCandleDto> getHistory(String ticker,String isin,LocalDate from,LocalDate to,VerifiedListing route) {
         ExternalSourceUnavailableException lastFailure = null;
         for (MarketDataProvider provider : providers) {
-            if (!provider.isEnabled()) {
-                continue;
-            }
+            if (!provider.isEnabled() || route != null && !route.source().equals(provider.sourceName())) continue;
             try {
                 List<QuoteCandle> candles = resilience.execute(
-                        provider.sourceName(), () -> provider.findDailyCandles(ticker, from, to));
-                if (!candles.isEmpty()) {
-                    return candles.stream().map(QuoteCandleDto::from).toList();
+                        provider.sourceName(), () -> route == null ? provider.findDailyCandles(ticker, isin, from, to)
+                                : provider.findVerifiedCandles(route,from,to));
+                var byDay = new TreeMap<LocalDate, QuoteCandle>();
+                var ambiguousDays = new HashSet<LocalDate>();
+                for (var point : candles) {
+                    if (route != null && !route.matches(point.source(),point.currency(),point.instrument())) continue;
+                    if (point.date() == null || point.date().isBefore(from) || point.date().isAfter(to)
+                            || point.valuationPrice() == null || point.valuationPrice().signum() <= 0
+                            || point.instrument() == null || !point.instrument().isValid()
+                            || isin != null && !isin.equals(point.instrument().isin())) continue;
+                    if (byDay.putIfAbsent(point.date(), point) != null) ambiguousDays.add(point.date());
                 }
+                ambiguousDays.forEach(byDay::remove);
+                if (!byDay.isEmpty()) return byDay.values().stream().map(QuoteCandleDto::from).toList();
+            } catch (AmbiguousInstrumentException ambiguity) {
+                return List.of();
             } catch (ExternalSourceUnavailableException exception) {
                 lastFailure = exception;
                 log.warn("Источник '{}' недоступен для истории {}: {}",
                         provider.sourceName(), ticker, exception.getMessage());
             }
         }
-        if (lastFailure != null) {
-            throw lastFailure;
-        }
+        var bonds = priceQuoteRepository.findBondHistory(ticker, isin, from, to);
+        if (!bonds.isEmpty()) return bonds.stream().map(QuoteCandleDto::from).toList();
+        if (lastFailure != null) throw lastFailure;
         return List.of();
     }
 }

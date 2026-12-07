@@ -19,7 +19,11 @@ public class PortfolioPositionTickerRepository {
         boolean tableExists = jdbcClient.sql("SELECT to_regclass('public.position') IS NOT NULL")
                 .query(Boolean.class).single();
         if (!tableExists) return List.of();
-        // A permission failure is not equivalent to an empty portfolio universe.
+        return findExistingTickers();
+    }
+
+    public List<String> findExistingTickers() {
+        // Missing table or permission failure is not evidence that the portfolio universe is empty.
         return jdbcClient.sql("SELECT DISTINCT ticker FROM public.position ORDER BY ticker")
                 .query(String.class).list();
     }

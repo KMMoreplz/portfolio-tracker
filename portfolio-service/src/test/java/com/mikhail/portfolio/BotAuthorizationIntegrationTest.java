@@ -25,6 +25,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
@@ -57,14 +58,14 @@ class BotAuthorizationIntegrationTest {
     @Autowired
     private org.springframework.jdbc.core.simple.JdbcClient jdbc;
 
-    private String token;
+    private TestBrowserSession browser;
 
     @BeforeEach
     void registerUser() throws Exception {
         jdbc.sql("DELETE FROM telegram_rate_limit").update();
         jdbc.sql("DELETE FROM telegram_binding").update();
         jdbc.sql("DELETE FROM telegram_link_intent").update();
-        token = register();
+        browser = register();
     }
 
     private static final String WORKLOAD = "synthetic-workload-fixture";
@@ -94,13 +95,13 @@ class BotAuthorizationIntegrationTest {
         String challenge = challenge(code, CHAT, PROOF);
         result(CHAT, PROOF).andExpect(status().isAccepted()).andExpect(jsonPath("$.token").doesNotExist());
         confirm(register(), challenge).andExpect(status().isBadRequest());
-        confirm(token, challenge).andExpect(status().isNoContent());
+        confirm(browser, challenge).andExpect(status().isNoContent());
         String grant = grant(CHAT, PROOF);
         assertThat(grant(CHAT, PROOF)).isEqualTo(grant);
         result(CHAT + 1, PROOF).andExpect(status().isUnauthorized());
-        confirm(token, challenge).andExpect(status().isBadRequest());
+        confirm(browser, challenge).andExpect(status().isBadRequest());
 
-        long mine = createPortfolio(token, "Owned fixture");
+        long mine = createPortfolio(browser, "Owned fixture");
         long other = createPortfolio(register(), "Other fixture");
         botGet("/api/telegram/portfolios", CHAT, grant).andExpect(status().isOk())
                 .andExpect(jsonPath("$.length()").value(1)).andExpect(jsonPath("$[0].id").value(mine));
@@ -112,7 +113,7 @@ class BotAuthorizationIntegrationTest {
         botGet("/api/telegram/portfolios", CHAT + 1, grant).andExpect(status().isUnauthorized());
         mockMvc.perform(get("/api/portfolios").header(HttpHeaders.AUTHORIZATION, "Bearer " + grant))
                 .andExpect(status().isUnauthorized());
-        mockMvc.perform(post("/api/portfolios").header(HttpHeaders.AUTHORIZATION, "Bearer " + grant)
+        mockMvc.perform(post("/api/portfolios").with(csrf()).header(HttpHeaders.AUTHORIZATION, "Bearer " + grant)
                         .contentType(MediaType.APPLICATION_JSON).content("{\"name\":\"no\"}"))
                 .andExpect(status().isUnauthorized());
         mockMvc.perform(get("/api/telegram/portfolios").header("X-Telegram-Chat-Id", CHAT)
@@ -125,7 +126,7 @@ class BotAuthorizationIntegrationTest {
         botGet("/api/telegram/portfolios", CHAT, grant).andExpect(status().isUnauthorized());
         result(CHAT, PROOF).andExpect(status().isUnauthorized());
         String nextProof = "b".repeat(43);
-        confirm(token, challenge(generateCode(), CHAT, nextProof)).andExpect(status().isNoContent());
+        confirm(browser, challenge(generateCode(), CHAT, nextProof)).andExpect(status().isNoContent());
         String nextGrant = grant(CHAT, nextProof);
         assertThat(nextGrant).isNotEqualTo(grant);
         botGet("/api/telegram/portfolios", CHAT, nextGrant).andExpect(status().isOk());
@@ -172,7 +173,7 @@ class BotAuthorizationIntegrationTest {
     void expiryIsFifteenMinutesAndConfirmationCannotExtendIt() throws Exception {
         var earliest = java.time.OffsetDateTime.now().plusMinutes(15);
         JsonNode response = body(mockMvc.perform(post("/api/settings/telegram/link-code")
-                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + token))
+                        .with(browser))
                 .andExpect(status().isOk()).andReturn());
         var latest = java.time.OffsetDateTime.now().plusMinutes(15);
         String code = response.path("telegramLinkCode").asText();
@@ -185,7 +186,7 @@ class BotAuthorizationIntegrationTest {
         String confirmation = challenge(code, CHAT, PROOF);
         jdbc.sql("UPDATE telegram_link_intent SET expires_at = clock_timestamp() - INTERVAL '1 second' WHERE chat_id = :chat")
                 .param("chat", CHAT).update();
-        confirm(token, confirmation).andExpect(status().isBadRequest());
+        confirm(browser, confirmation).andExpect(status().isBadRequest());
         assertThat(jdbc.sql("SELECT count(*) FROM telegram_binding WHERE chat_id = :chat")
                 .param("chat", CHAT).query(Long.class).single()).isZero();
     }
@@ -193,38 +194,23 @@ class BotAuthorizationIntegrationTest {
     @Test
     void botCanReadOwnAlertThresholdButNotWriteWebSettings() throws Exception {
         mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put("/api/settings")
-                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + token).contentType(MediaType.APPLICATION_JSON)
+                        .with(browser).contentType(MediaType.APPLICATION_JSON)
                         .content("{\"priceAlertThreshold\":2.5}"))
                 .andExpect(status().isOk());
-        confirm(token, challenge(generateCode(), CHAT, PROOF)).andExpect(status().isNoContent());
+        confirm(browser, challenge(generateCode(), CHAT, PROOF)).andExpect(status().isNoContent());
         String grant = grant(CHAT, PROOF);
         botGet("/api/telegram/settings", CHAT, grant).andExpect(status().isOk())
                 .andExpect(jsonPath("$.priceAlertThreshold").value(2.5));
         mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put("/api/settings")
-                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + grant).contentType(MediaType.APPLICATION_JSON)
+                        .with(csrf()).header(HttpHeaders.AUTHORIZATION, "Bearer " + grant).contentType(MediaType.APPLICATION_JSON)
                         .content("{\"priceAlertThreshold\":10}"))
                 .andExpect(status().isUnauthorized());
     }
 
-    @Autowired
-    private com.mikhail.portfolio.security.JwtService jwtService;
-
     @Test
-    void legacyAudienceLessBearerCannotBeUsedAsAWebUser() throws Exception {
-        var key = new com.nimbusds.jose.jwk.source.ImmutableSecret<com.nimbusds.jose.proc.SecurityContext>(jwtService.signingKey());
-        var encoder = new org.springframework.security.oauth2.jwt.NimbusJwtEncoder(key);
-        long id = jdbc.sql("SELECT max(id) FROM users").query(Long.class).single();
-        String email = jdbc.sql("SELECT email FROM users WHERE id = :id").param("id", id).query(String.class).single();
-        var now = java.time.Instant.now();
-        var header = org.springframework.security.oauth2.jwt.JwsHeader.with(
-                org.springframework.security.oauth2.jose.jws.MacAlgorithm.HS256).build();
-        var claims = org.springframework.security.oauth2.jwt.JwtClaimsSet.builder().issuer("portfolio-service")
-                .subject(email).issuedAt(now).expiresAt(now.plusSeconds(300)).claim("userId", id).build();
-        String legacy = encoder.encode(org.springframework.security.oauth2.jwt.JwtEncoderParameters.from(header, claims)).getTokenValue();
-        mockMvc.perform(get("/api/portfolios").header(HttpHeaders.AUTHORIZATION, "Bearer " + legacy))
+    void browserSessionAloneCannotCallTelegramWorkload() throws Exception {
+        mockMvc.perform(get("/api/telegram/settings").with(browser))
                 .andExpect(status().isUnauthorized());
-        mockMvc.perform(get("/api/portfolios").header(HttpHeaders.AUTHORIZATION, "Bearer " + token))
-                .andExpect(status().isOk());
     }
 
     @Test
@@ -234,7 +220,7 @@ class BotAuthorizationIntegrationTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"chatId\":" + CHAT + ",\"proof\":\"" + PROOF + "\"}"))
                 .andExpect(status().isNoContent());
-        confirm(token, confirmation).andExpect(status().isBadRequest());
+        confirm(browser, confirmation).andExpect(status().isBadRequest());
         result(CHAT, PROOF).andExpect(status().isUnauthorized());
     }
 
@@ -258,7 +244,7 @@ class BotAuthorizationIntegrationTest {
                 .andExpect(jsonPath("$.confirmationCode").value(issued.path("confirmationCode").asText()))
                 .andExpect(jsonPath("$.expiresAt").value(issued.path("expiresAt").asText()))
                 .andExpect(jsonPath("$.token").doesNotExist());
-        confirm(token, issued.path("confirmationCode").asText()).andExpect(status().isNoContent());
+        confirm(browser, issued.path("confirmationCode").asText()).andExpect(status().isNoContent());
         resume(WORKLOAD, CHAT, PROOF).andExpect(status().isOk())
                 .andExpect(jsonPath("$.token").value(grant(CHAT, PROOF)))
                 .andExpect(jsonPath("$.confirmationCode").doesNotExist());
@@ -273,12 +259,12 @@ class BotAuthorizationIntegrationTest {
 
     @Test
     void anotherOwnerCanConfirmAfterAnExpiredBindingWithoutRevivingItsGrant() throws Exception {
-        confirm(token, challenge(generateCode(), CHAT, PROOF)).andExpect(status().isNoContent());
+        confirm(browser, challenge(generateCode(), CHAT, PROOF)).andExpect(status().isNoContent());
         String originalGrant = grant(CHAT, PROOF);
         jdbc.sql("UPDATE telegram_binding SET expires_at = clock_timestamp() - INTERVAL '1 second' WHERE chat_id = :chat")
                 .param("chat", CHAT).update();
         botGet("/api/telegram/portfolios", CHAT, originalGrant).andExpect(status().isUnauthorized());
-        String nextOwner = register();
+        var nextOwner = register();
         String nextProof = "z".repeat(43);
         confirm(nextOwner, challenge(issueFor(nextOwner), CHAT, nextProof)).andExpect(status().isNoContent());
         assertThat(grant(CHAT, nextProof)).isNotEqualTo(originalGrant);
@@ -288,9 +274,9 @@ class BotAuthorizationIntegrationTest {
 
     @Test
     void anotherOwnerCannotReplaceAStillActiveChatBinding() throws Exception {
-        confirm(token, challenge(generateCode(), CHAT, PROOF)).andExpect(status().isNoContent());
+        confirm(browser, challenge(generateCode(), CHAT, PROOF)).andExpect(status().isNoContent());
         String originalGrant = grant(CHAT, PROOF);
-        String nextOwner = register();
+        var nextOwner = register();
         String nextProof = "z".repeat(43);
         confirm(nextOwner, challenge(issueFor(nextOwner), CHAT, nextProof)).andExpect(status().isConflict());
         botGet("/api/telegram/portfolios", CHAT, originalGrant).andExpect(status().isOk());
@@ -299,10 +285,10 @@ class BotAuthorizationIntegrationTest {
 
     @Test
     void concurrentConfirmationsOfAnExpiredChatHaveExactlyOneWinner() throws Exception {
-        confirm(token, challenge(generateCode(), CHAT, PROOF)).andExpect(status().isNoContent());
+        confirm(browser, challenge(generateCode(), CHAT, PROOF)).andExpect(status().isNoContent());
         jdbc.sql("UPDATE telegram_binding SET expires_at = clock_timestamp() - INTERVAL '1 second'").update();
-        String firstOwner = register();
-        String secondOwner = register();
+        var firstOwner = register();
+        var secondOwner = register();
         String first = challenge(issueFor(firstOwner), CHAT, "w".repeat(43));
         String second = challenge(issueFor(secondOwner), CHAT, "z".repeat(43));
         var ready = new CountDownLatch(2);
@@ -324,9 +310,9 @@ class BotAuthorizationIntegrationTest {
                 .contentType(MediaType.APPLICATION_JSON).content("{\"chatId\":" + chat + ",\"proof\":\"" + proof + "\"}"));
     }
 
-    private String issueFor(String owner) throws Exception {
+    private String issueFor(TestBrowserSession owner) throws Exception {
         return body(mockMvc.perform(post("/api/settings/telegram/link-code")
-                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + owner))
+                        .with(owner))
                 .andExpect(status().isOk()).andReturn()).path("telegramLinkCode").asText();
     }
 
@@ -338,8 +324,8 @@ class BotAuthorizationIntegrationTest {
         return challenge;
     }
 
-    private org.springframework.test.web.servlet.ResultActions confirm(String bearer, String challenge) throws Exception {
-        return mockMvc.perform(post("/api/settings/telegram/confirm").header(HttpHeaders.AUTHORIZATION, "Bearer " + bearer)
+    private org.springframework.test.web.servlet.ResultActions confirm(TestBrowserSession bearer, String challenge) throws Exception {
+        return mockMvc.perform(post("/api/settings/telegram/confirm").with(bearer)
                 .contentType(MediaType.APPLICATION_JSON).content("{\"code\":\"" + challenge + "\"}"));
     }
 
@@ -348,8 +334,8 @@ class BotAuthorizationIntegrationTest {
                 .contentType(MediaType.APPLICATION_JSON).content("{\"chatId\":" + chat + ",\"proof\":\"" + proof + "\"}"));
     }
 
-    private long createPortfolio(String bearer, String name) throws Exception {
-        return body(mockMvc.perform(post("/api/portfolios").header(HttpHeaders.AUTHORIZATION, "Bearer " + bearer)
+    private long createPortfolio(TestBrowserSession bearer, String name) throws Exception {
+        return body(mockMvc.perform(post("/api/portfolios").with(bearer)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"name\":\"" + name + "\",\"baseCurrency\":\"RUB\"}"))
                 .andExpect(status().isCreated()).andReturn()).get("id").asLong();
@@ -376,22 +362,14 @@ class BotAuthorizationIntegrationTest {
 
     private String generateCode() throws Exception {
         MvcResult generated = mockMvc.perform(post("/api/settings/telegram/link-code")
-                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + token))
+                        .with(browser))
                 .andExpect(status().isOk())
                 .andReturn();
         return objectMapper.readTree(generated.getResponse().getContentAsString())
                 .get("telegramLinkCode").asString();
     }
 
-    private String register() throws Exception {
-        MvcResult result = mockMvc.perform(post("/api/auth/register")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"email": "%s", "password": "link-test-password"}
-                                """.formatted("link-" + UUID.randomUUID() + "@example.com")))
-                .andExpect(status().isCreated())
-                .andReturn();
-        return objectMapper.readTree(result.getResponse().getContentAsString())
-                .get("accessToken").asString();
+    private TestBrowserSession register() throws Exception {
+        return TestBrowserSession.registerAndLogin(mockMvc, "bot-" + java.util.UUID.randomUUID() + "@example.invalid");
     }
 }

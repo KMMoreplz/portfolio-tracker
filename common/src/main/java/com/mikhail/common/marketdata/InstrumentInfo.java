@@ -16,6 +16,10 @@ public record InstrumentInfo(
         String isin,
         String currency,
         int lotSize,
-        String source
+        String source,
+        InstrumentIdentity identity
 ) {
+    public InstrumentInfo(String ticker, String name, String isin, String currency, int lotSize, String source) {
+        this(ticker, name, isin, currency, lotSize, source, null);
+    }
 }

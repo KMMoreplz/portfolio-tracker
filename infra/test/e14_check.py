@@ -1,5 +1,7 @@
 """Run from source root after `mvn -B verify` and `npm run build`. Needs only local images."""
 import http.client
+from http.cookies import SimpleCookie
+from urllib.parse import urlencode
 import json
 import os
 from pathlib import Path
@@ -19,7 +21,7 @@ ENV = {k: v for k, v in os.environ.items() if k.upper() in ENV_NAMES}
 MODULES = {'portfolio': 'portfolio-service', 'market': 'market-data-service', 'bot': 'telegram-bot-service'}
 PASSWORDS = ('PG_BOOTSTRAP_PASSWORD', 'PORTFOLIO_RUNTIME_PASSWORD', 'PORTFOLIO_MIGRATOR_PASSWORD',
              'MARKET_RUNTIME_PASSWORD', 'MARKET_MIGRATOR_PASSWORD')
-PREFIXES = {'JWT_SECRET': '', 'TELEGRAM_WORKLOAD_KEY': 'pt-workload-', 'PORTFOLIO_EVENTS_KEY': 'pt-p-event-',
+PREFIXES = {'TELEGRAM_FINGERPRINT_KEY': '', 'TELEGRAM_WORKLOAD_KEY': 'pt-workload-', 'PORTFOLIO_EVENTS_KEY': 'pt-p-event-',
             'MARKET_EVENTS_KEY': 'pt-m-event-', 'MARKET_OPERATIONS_KEY': 'pt-market-ops-'}
 
 
@@ -74,7 +76,8 @@ def verify(work):
     env_file = work / 'synthetic.env'
     creds = {key: secrets.token_urlsafe(32) for key in PASSWORDS}
     creds.update({key: prefix + secrets.token_urlsafe(32) for key, prefix in PREFIXES.items()})
-    settings = {'E14_ARTIFACTS': (work / 'artifacts').as_posix(),
+    settings = {'BROWSER_ORIGINS': 'https://portfolio.example.invalid',
+                'E14_ARTIFACTS': (work / 'artifacts').as_posix(),
                 'NOTIFICATIONS_WEBHOOK_URL': 'http://telegram-bot-service:8082/api/events',
                 'MARKET_DATA_WEBHOOK_URL': 'http://telegram-bot-service:8082/api/events/price',
                 'BOT_PORTFOLIO_URL': 'http://portfolio-service:8080'}
@@ -98,7 +101,7 @@ def verify(work):
 
     want(not any(resources().values()), 'project collision')
     actual_names = {'postgres','portfolio-service','market-data-service','telegram-bot-service','frontend','fixtures'}
-    expected_keys = {'portfolio-service': {'JWT_SECRET','TELEGRAM_WORKLOAD_KEY','PORTFOLIO_EVENTS_KEY'},
+    expected_keys = {'portfolio-service': {'TELEGRAM_FINGERPRINT_KEY','TELEGRAM_WORKLOAD_KEY','PORTFOLIO_EVENTS_KEY'},
                      'market-data-service': {'MARKET_OPERATIONS_KEY','MARKET_EVENTS_KEY'},
                      'telegram-bot-service': {'TELEGRAM_WORKLOAD_KEY','PORTFOLIO_EVENTS_KEY','MARKET_EVENTS_KEY'}}
     pure = json.loads(run(prefix + ['-f','docker-compose.prod.yml','--profile','prod','config','--format','json']).stdout)
@@ -151,16 +154,28 @@ def verify(work):
             want(bool(bound) == (item['Service'] == 'frontend'), 'non-web container has bound port')
         emit('running-project', project=project, services=sorted(actual_names), loopback_port=port, **resources())
 
-        def edge(method, url, status=None, body=None, token=None):
+        def edge(method, url, status=None, body=None, session=None, *, form=False, bearer=None):
             headers = {'Accept':'application/json'}
-            if token: headers['Authorization'] = 'Bearer ' + token
+            if session and session.get('cookie'):
+                headers['Cookie'] = session['cookie']
+            if session and method in ('POST', 'PUT', 'DELETE'):
+                csrf = json.loads(edge('GET','/api/auth/csrf',200,session=session)[1])
+                headers['Cookie'] = session['cookie']
+                headers[csrf['headerName']] = csrf['token']
+            if bearer:
+                headers['Authorization'] = 'Bearer ' + bearer
             if body is not None:
-                headers['Content-Type'] = 'application/json'
-                body = json.dumps(body)
+                headers['Content-Type'] = 'application/x-www-form-urlencoded' if form else 'application/json'
+                body = urlencode(body) if form else json.dumps(body)
             conn = http.client.HTTPConnection('127.0.0.1', port, timeout=20)
             try:
                 conn.request(method, url, body=body, headers=headers)
                 response = conn.getresponse()
+                if session is not None and (raw := response.getheader('Set-Cookie')):
+                    cookie = SimpleCookie(raw)['PORTFOLIO_SESSION']
+                    # Observe the prod attributes on isolated HTTP, but do not use a real browser over HTTP.
+                    want(cookie['secure'] and cookie['httponly'] and cookie['samesite'] == 'Lax', 'prod session cookie flags')
+                    session['cookie'] = 'PORTFOLIO_SESSION=' + cookie.value
                 data = response.read()
                 code = response.status
             finally:
@@ -189,28 +204,31 @@ def verify(work):
         asset = re.search(rb'(?:src|href)="(/assets/[^\"]+)"', html).group(1).decode()
         edge('GET',asset,200)
         owner = {'email':'e14-owner@fixture.invalid','password':secrets.token_urlsafe(18)}
-        new_user = json.loads(edge('POST','/api/auth/register',201,owner)[1])
-        token = json.loads(edge('POST','/api/auth/login',200,owner)[1])['accessToken']
+        session = {}
+        new_user = json.loads(edge('POST','/api/auth/register',201,owner,session)[1])
+        anonymous_cookie = session['cookie']
+        edge('POST','/api/auth/login',204,owner,session,form=True)
+        want(session['cookie'] != anonymous_cookie, 'session ID rotation')
         edge('GET','/api/auth/me',401)
-        edge('GET','/api/auth/me',401,token=creds['TELEGRAM_WORKLOAD_KEY'])
-        edge('GET','/api/auth/me',200,token=token)
-        edge('GET','/api/portfolios',200,token=token)
-        pid = json.loads(edge('POST','/api/portfolios',201,{'name':'E14 fixture','baseCurrency':'RUB'},token)[1])['id']
+        edge('GET','/api/auth/me',401,bearer=creds['TELEGRAM_WORKLOAD_KEY'])
+        edge('GET','/api/auth/me',200,session=session)
+        edge('GET','/api/portfolios',200,session=session)
+        pid = json.loads(edge('POST','/api/portfolios',201,{'name':'E14 fixture','baseCurrency':'RUB'},session)[1])['id']
         pbase = f'/api/portfolios/{pid}'
-        edge('GET',pbase,200,token=token)
-        edge('PUT',pbase,200,{'name':'E14 updated','baseCurrency':'RUB'},token)
-        edge('POST',pbase+'/positions',201,{'ticker':'PORTTEST','quantity':2,'averagePrice':10,'currency':'RUB'},token)
-        edge('GET',pbase+'/positions',200,token=token)
-        edge('POST',pbase+'/transactions',201,{'ticker':'PORTTEST','type':'BUY','quantity':1,'price':10,'currency':'RUB'},token)
-        edge('GET',pbase+'/transactions',200,token=token)
-        edge('GET',pbase+'/metrics',200,token=token)
-        edge('GET',pbase+'/value-history',200,token=token)
-        edge('GET',pbase+'/dividend-calendar',200,token=token)
-        edge('GET','/api/securities?query=PORT',200,token=token)
-        edge('GET','/api/settings',200,token=token)
-        edge('PUT','/api/settings',200,{'priceAlertThreshold':3},token)
-        issue = json.loads(edge('POST','/api/settings/telegram/link-code',200,token=token)[1])
-        edge('POST','/api/settings/telegram/confirm',400,{'code':'000000'},token)
+        edge('GET',pbase,200,session=session)
+        edge('PUT',pbase,200,{'name':'E14 updated','baseCurrency':'RUB'},session)
+        edge('POST',pbase+'/positions',201,{'ticker':'PORTTEST','quantity':2,'averagePrice':10,'currency':'RUB'},session)
+        edge('GET',pbase+'/positions',200,session=session)
+        edge('POST',pbase+'/transactions',201,{'ticker':'PORTTEST','type':'BUY','quantity':1,'price':10,'currency':'RUB'},session)
+        edge('GET',pbase+'/transactions',200,session=session)
+        edge('GET',pbase+'/metrics',200,session=session)
+        edge('GET',pbase+'/value-history',200,session=session)
+        edge('GET',pbase+'/dividend-calendar',200,session=session)
+        edge('GET','/api/securities?query=PORT',200,session=session)
+        edge('GET','/api/settings',200,session=session)
+        edge('PUT','/api/settings',200,{'priceAlertThreshold':3},session)
+        issue = json.loads(edge('POST','/api/settings/telegram/link-code',200,session=session)[1])
+        edge('POST','/api/settings/telegram/confirm',400,{'code':'000000'},session)
         for path in ['/market/quotes/PORTTEST','/market/quotes/PORTTEST/history',
                      '/market/dividends/PORTTEST','/market/news?tickers=PORTTEST']:
             edge('GET',path,200)
@@ -226,7 +244,7 @@ def verify(work):
         news = json.loads(inside(market,'/api/news',200,ops))
         want(set(news[0]['tickers']) == {'PORTTEST','MANUALTEST','CFGTEST'}, 'NewsService union')
         emit('three-tracking-bases', quote_refresh=True, news=True)
-        event = {'eventType':'PORTFOLIO_CREATED','portfolioId':pid,'ownerId':new_user['userId']}
+        event = {'eventType':'PORTFOLIO_CREATED','portfolioId':pid,'ownerId':new_user['id']}
         price = {'ticker':'PORTTEST','newPrice':11,'changePercent':10}
         for path, valid, wrong, body in [('/api/events',pk,mk,event),('/api/events/price',mk,pk,price)]:
             inside(bot,path,401,body=body)
@@ -236,9 +254,9 @@ def verify(work):
         inside(pf,'/api/telegram/link',401,body=link)
         inside(pf,'/api/telegram/link',401,pk,link)
         pending = json.loads(inside(pf,'/api/telegram/link',202,wk,link))
-        edge('POST','/api/settings/telegram/confirm',204,{'code':pending['confirmationCode']},token)
+        edge('POST','/api/settings/telegram/confirm',204,{'code':pending['confirmationCode']},session)
         recovered = json.loads(inside(pf,'/api/telegram/result',200,wk,{'chatId':link['chatId'],'proof':link['proof']}))
-        want(recovered.get('userId') == new_user['userId'] and recovered.get('token'), 'bot grant for owner')
+        want(recovered.get('userId') == new_user['id'] and recovered.get('token'), 'bot grant for owner')
         denied = [('GET','/api/telegram/portfolios'),('POST','/api/telegram/link'),('POST','/api/events'),
                   ('POST','/api/events/price'),('GET','/market/tickers'),('POST','/market/tickers'),
                   ('DELETE','/market/tickers/PORTTEST'),('POST','/market/refresh'),('GET','/market/quotes'),
@@ -250,7 +268,7 @@ def verify(work):
                   ('POST','/api/broker/connections'),('POST','/api/broker/token'),('POST','/api/settings/broker'),
                   ('GET','/api/settings/telegram/link-code'),('PUT','/api/auth/me'),('GET','/api/telegram%2Fsettings')]
         for method, path in denied:
-            edge(method,path,404,token=token)
+            edge(method,path,404,session=session)
         nginx = dc('logs','--no-log-prefix','--no-color','frontend').stdout
         blocked = [line for line in nginx.splitlines() if re.fullmatch(r'\w+ \S+ 404 -',line)]
         want(len(blocked) >= len(denied), 'not all blocked requests were recorded as local nginx denials')
@@ -277,13 +295,15 @@ def verify(work):
         restart_port = dc('port','frontend','80').stdout.strip()
         want(re.fullmatch(r'127\.0\.0\.1:\d+', restart_port), 'restart loopback mapping')
         port = int(restart_port.rsplit(':', 1)[1])
-        wait(lambda: edge('GET','/api/auth/me',token=token)[0] == 200
+        wait(lambda: edge('GET','/api/auth/me',session=session)[0] == 401
              and edge('GET','/market/news?tickers=PORTTEST')[0] == 200)
+        edge('POST','/api/auth/login',204,owner,session,form=True)
+        edge('GET',pbase,200,session=session)
         sql_probe('restart')
         emit('restart', persisted_portfolio=True, migrated_versions_unchanged=True, loopback_port=port)
 
-        cases = [('portfolio-service','JWT_SECRET=','JWT_SECRET: required'),
-                 ('portfolio-service','JWT_SECRET=invalid-test-only','JWT_SECRET: 32 random bytes'),
+        cases = [('portfolio-service','TELEGRAM_FINGERPRINT_KEY=','TELEGRAM_FINGERPRINT_KEY: required'),
+                 ('portfolio-service','TELEGRAM_FINGERPRINT_KEY=invalid-test-only','TELEGRAM_FINGERPRINT_KEY: 32 random bytes'),
                  ('portfolio-service','PORTFOLIO_DB_URL=','PORTFOLIO_DB_URL (spring.datasource.url): required'),
                  ('portfolio-service','PORTFOLIO_MIGRATOR_PASSWORD=','PORTFOLIO_MIGRATOR_PASSWORD: required'),
                  ('market-data-service','SPRING_PROFILES_ACTIVE=prod,dev','spring.profiles.active: select exactly one'),
@@ -350,23 +370,29 @@ def verify_dev(work):
         published = dc('port','frontend','80').stdout.strip()
         want(re.fullmatch(r'127\.0\.0\.1:\d+',published), 'dev loopback')
         port = int(published.rsplit(':',1)[1])
-        def status(method, path, payload=None):
+        def dev_request(method, path, payload=None, headers=None):
             cn = http.client.HTTPConnection('127.0.0.1',port,timeout=8)
             try:
-                cn.request(method,path,json.dumps(payload) if payload else None,
-                           {'Content-Type':'application/json'} if payload else {})
+                request_headers = ({'Content-Type':'application/json'} if payload else {}) | (headers or {})
+                cn.request(method,path,json.dumps(payload) if payload else None,request_headers)
                 resp = cn.getresponse()
-                resp.read()
-                return resp.status
+                return resp.status, resp.getheader('Set-Cookie'), resp.read()
             finally:
                 cn.close()
         def bot_ready():
             probe = dc('exec','-T','frontend','wget','-S','-O','-','--post-data={}',
                        'http://telegram-bot-service:8082/api/events',check=False)
             return bool(re.search(r'HTTP/1\.[01] 401',probe.stderr))
-        wait(lambda: status('GET','/api/auth/me') == 401 and status('GET','/market/news?tickers=CFGTEST') == 200 and bot_ready())
-        want(status('POST','/api/auth/register',{'email':'e14-dev@fixture.invalid','password':secrets.token_urlsafe(18)}) == 201,
-             'dev JWT/profile database runtime')
+        wait(lambda: dev_request('GET','/api/auth/me')[0] == 401 and dev_request('GET','/market/news?tickers=CFGTEST')[0] == 200 and bot_ready())
+        code, raw_cookie, raw_csrf = dev_request('GET','/api/auth/csrf')
+        cookie_name = f'PORTFOLIO_DEV_{project}'
+        cookie = SimpleCookie(raw_cookie)[cookie_name]
+        csrf = json.loads(raw_csrf)
+        want(code == 200 and not cookie['secure'] and cookie['httponly'] and cookie['samesite'] == 'Lax', 'dev cookie flags')
+        headers = {'Cookie': cookie_name + '=' + cookie.value, csrf['headerName']: csrf['token']}
+        want(dev_request('POST','/api/auth/register',
+                         {'email':'e14-dev@fixture.invalid','password':secrets.token_urlsafe(18)}, headers)[0] == 201,
+             'dev session/profile database runtime')
         ddl = dc('exec','-T','postgres','psql','-X','-U','bootstrap_admin','-d','portfolio_dev','-Atc',
                  "SELECT current_database() = 'portfolio_dev' AND to_regclass('public.position') IS NOT NULL "
                  "AND to_regclass('market_data.price_quotes') IS NOT NULL").stdout.strip()
@@ -377,7 +403,7 @@ def verify_dev(work):
         for item in ps:
             bound = json.loads(run(['docker','inspect','--format','{{json .HostConfig.PortBindings}}',item['ID']]).stdout)
             want(bool(bound) == (item['Service'] == 'frontend'), 'dev test extra published port')
-        emit('dev-runtime', project=project, dev_jwt_and_db=True, market_and_telegram=True, **resources())
+        emit('dev-runtime', project=project, dev_session_and_db=True, market_and_telegram=True, **resources())
     finally:
         before = resources()
         down = dc('down','--volumes','--remove-orphans',check=False)

@@ -14,6 +14,7 @@ interface FormState {
   commission: string
   currency: string
   executedAt: string
+  marketListingId: string
   instrumentName: string
 }
 
@@ -26,6 +27,7 @@ function initialState(transaction?: Transaction): FormState {
     commission: transaction && transaction.commission !== 0 ? String(transaction.commission) : '',
     currency: transaction?.currency ?? '',
     executedAt: toLocalDateTimeValue(transaction?.executedAt),
+    marketListingId: '',
     instrumentName: '',
   }
 }
@@ -52,7 +54,13 @@ export default function TransactionForm({
   const isEdit = transaction !== undefined
 
   function update<K extends keyof FormState>(key: K, value: FormState[K]) {
-    setForm((current) => ({ ...current, [key]: value }))
+    setForm((current) => ({
+      ...current,
+      ...((key === 'ticker' || key === 'type' || key === 'currency') && current[key] !== value
+        ? { marketListingId: '' }
+        : {}),
+      [key]: value,
+    }))
   }
 
   async function submit(event: FormEvent) {
@@ -78,6 +86,7 @@ export default function TransactionForm({
       quantity: form.quantity,
       price: form.price,
     }
+    if (!isEdit && form.type === 'BUY' && form.marketListingId) body.marketListingId = form.marketListingId
     if (form.commission) body.commission = form.commission
     if (form.currency) body.currency = form.currency.toUpperCase()
     if (form.executedAt) body.executedAt = fromLocalDateTimeValue(form.executedAt)
@@ -218,6 +227,26 @@ export default function TransactionForm({
           )}
         </label>
       </div>
+
+      {!isEdit && form.type === 'BUY' && (
+        <label className="field">
+          <span className="field-label">ID подтверждённого листинга</span>
+          <input
+            name="marketListingId"
+            type="text"
+            inputMode="numeric"
+            pattern="[1-9][0-9]{0,18}"
+            maxLength={19}
+            value={form.marketListingId}
+            onChange={(event) => update('marketListingId', event.target.value)}
+          />
+          <span className="field-hint">
+            Только при открытии позиции. Укажите ID из справочника оператора для вашего тикера и валюты.
+            Если ID неизвестен, оставьте поле пустым: рыночная оценка может быть неполной.
+          </span>
+          {fieldErrors.marketListingId && <span className="field-error">{fieldErrors.marketListingId}</span>}
+        </label>
+      )}
 
       {error && Object.keys(fieldErrors).length === 0 && (
         <div className="error-banner" role="alert">

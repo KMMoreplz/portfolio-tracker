@@ -1,21 +1,35 @@
 package com.mikhail.portfolio.marketdata;
 
+import com.mikhail.common.marketdata.VerifiedListing;
+
+import com.mikhail.common.domain.Currency;
+import com.mikhail.common.marketdata.FxRate;
+import com.mikhail.common.marketdata.BondPrice;
+import com.mikhail.common.marketdata.InstrumentIdentity;
+import com.mikhail.common.marketdata.Quote;
+import com.mikhail.common.marketdata.QuoteFreshness;
+import com.mikhail.common.marketdata.QuoteObservation;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 
+import java.math.BigDecimal;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 /**
- * Клиент market-data-service: дивиденды и история котировок по тикеру.
+ * Клиент market-data-service: текущие котировки, дивиденды и история по тикеру.
  *
  * Адрес задаётся свойством {@code app.market-data.base-url}; пустой адрес —
- * интеграция не настроена, вызовы бросают {@link MarketDataUnavailableException}.
+ * интеграция не настроена. Для текущей котировки это пустой результат;
+ * дивиденды и история сигнализируют о недоступности через {@link MarketDataUnavailableException}.
  * Таймауты короткие: недоступный источник не должен подвешивать ответ API.
  */
 @Component
@@ -23,6 +37,10 @@ public class MarketDataClient {
 
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(3);
     private static final Duration READ_TIMEOUT = Duration.ofSeconds(8);
+    private static final BigDecimal MAX_AUDIT_PRICE = new BigDecimal("999999999999.99999999");
+    private static final BigDecimal MIN_AUDIT_PRICE = new BigDecimal("0.00000001");
+    private static final Instant MIN_AUDIT_INSTANT = Instant.parse("0001-01-01T00:00:00Z");
+    private static final Instant MAX_AUDIT_INSTANT = Instant.parse("9999-12-31T23:59:59Z");
 
     private final RestClient restClient;
     private final boolean configured;
@@ -38,6 +56,96 @@ public class MarketDataClient {
                 .requestFactory(requestFactory)
                 .build();
     }
+
+    public List<FxRate> exchangeRates(Set<LocalDate> dates, Set<Currency> currencies) {
+        if (!configured || dates.isEmpty() || currencies.isEmpty()) return List.of();
+        try {
+            var rates = restClient.post().uri("/internal/fx")
+                    .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                    .body(new FxRequest(dates, currencies)).retrieve().body(FxRate[].class);
+            return rates == null ? List.of() : java.util.Arrays.stream(rates).filter(java.util.Objects::nonNull).toList();
+        } catch (RestClientException unavailable) {
+            return List.of();
+        }
+    }
+
+    private record FxRequest(Set<LocalDate> dates, Set<Currency> currencies) {}
+
+    public boolean isConfigured() {
+        return configured;
+    }
+
+    /** Политика возраста принадлежит market-data; незнакомый/старый контракт не считаем рыночным. */
+    private static org.springframework.util.MultiValueMap<String,String> params(VerifiedListing route) {
+        var values = new org.springframework.util.LinkedMultiValueMap<String,String>();
+        values.add("isin",route.isin()); values.add("source",route.source()); values.add("venue",route.venue());
+        values.add("externalId",route.externalId()); values.add("tradingClass",route.tradingClass());
+        values.add("kind",route.kind()); values.add("currency",route.currency());
+        return values;
+    }
+
+    public Optional<CurrentQuote> currentQuote(VerifiedListing route) {
+        String ticker = route.ticker();
+        String expectedIsin = route.isin();
+        if (!configured) return Optional.empty();
+        try {
+            QuoteResponse response = restClient.get()
+                    .uri(uri -> uri.path("/api/quotes/{ticker}")
+                            .queryParams(params(route)).build(ticker))
+                    .retrieve()
+                    .body(QuoteResponse.class);
+            if (response == null || !ticker.equals(response.ticker()) || response.cached() == null
+                    || (response.freshness() != QuoteFreshness.FRESH && response.freshness() != QuoteFreshness.STALE)
+                    || (response.cached() && response.freshness() == QuoteFreshness.FRESH)
+                    || !auditableTime(response.capturedAt())
+                    || response.currency() == null || !response.currency().matches("[A-Z]{3}")
+                    || response.source() == null || response.source().isBlank() || response.source().length() > 50
+                    || InMemoryMarketDataProvider.SOURCE.equals(response.source())
+                    || !auditablePrice(response.price()) || !auditableTime(response.quotedAt())
+                    || response.quotedAt().isAfter(response.capturedAt())
+                    || response.capturedAt().isAfter(Instant.now().plusSeconds(5))
+                    || !validIdentityAndUnit(response, expectedIsin)) {
+                return Optional.empty();
+            }
+            var quote = new Quote(ticker, response.price(), response.currency(), response.quotedAt(), response.source(),
+                    response.instrument(), response.bondPrice());
+            return Optional.of(new CurrentQuote(new QuoteObservation(quote, response.capturedAt()), response.freshness()));
+        } catch (org.springframework.web.client.HttpClientErrorException.NotFound e) {
+            return Optional.empty();
+        } catch (RestClientException e) {
+            throw new MarketDataUnavailableException("market-data-service недоступен", e);
+        }
+    }
+
+    private static boolean validIdentityAndUnit(QuoteResponse quote, String expectedIsin) {
+        var identity = quote.instrument();
+        if (identity == null || !identity.isValid() || expectedIsin != null && !expectedIsin.equals(identity.isin())) {
+            return false;
+        }
+        if (!identity.isBond()) return quote.bondPrice() == null;
+        // В legacy-позиции совпадение тикера и валюты не доказывает выпуск облигации.
+        if (expectedIsin == null || quote.bondPrice() == null || !quote.bondPrice().isValid()) return false;
+        var date = quote.bondPrice().marketDate();
+        var marketZone = ZoneId.of("Europe/Moscow");
+        return date.equals(quote.quotedAt().atZone(marketZone).toLocalDate())
+                && date.equals(quote.capturedAt().atZone(marketZone).toLocalDate())
+                && quote.price().compareTo(quote.bondPrice().dirtyPrice()) == 0;
+    }
+
+    private static boolean auditablePrice(BigDecimal price) {
+        return price != null && price.compareTo(MIN_AUDIT_PRICE) >= 0 && price.compareTo(MAX_AUDIT_PRICE) <= 0
+                && price.stripTrailingZeros().scale() <= 8;
+    }
+
+    private static boolean auditableTime(Instant instant) {
+        return instant != null && !instant.isBefore(MIN_AUDIT_INSTANT) && !instant.isAfter(MAX_AUDIT_INSTANT);
+    }
+
+    private record QuoteResponse(String ticker, BigDecimal price, String currency, Instant quotedAt, String source,
+                                 Boolean cached, Instant capturedAt, QuoteFreshness freshness,
+                                 InstrumentIdentity instrument, BondPrice bondPrice) {}
+
+    public record CurrentQuote(QuoteObservation observation, QuoteFreshness freshness) {}
 
     /**
      * Предстоящие и прошедшие выплаты по тикеру.
@@ -64,16 +172,19 @@ public class MarketDataClient {
      * Дневные свечи по тикеру за период.
      * Пустой Optional — у тикера нет истории (404), это не ошибка доступа.
      */
-    public Optional<List<MarketDataCandle>> history(String ticker, LocalDate from, LocalDate to) {
+    public Optional<List<MarketDataCandle>> history(VerifiedListing route, LocalDate from, LocalDate to) {
+        String ticker = route.ticker();
+        String isin = route.isin();
         if (!configured) {
             throw new MarketDataUnavailableException("app.market-data.base-url не задан");
         }
         try {
             MarketDataCandle[] body = restClient.get()
-                    .uri("/api/quotes/{ticker}/history?from={from}&to={to}", ticker, from, to)
+                    .uri(uri -> uri.path("/api/quotes/{ticker}/history").queryParam("from", from).queryParam("to", to)
+                            .queryParams(params(route)).build(ticker))
                     .retrieve()
                     .body(MarketDataCandle[].class);
-            return body == null ? Optional.empty() : Optional.of(List.of(body));
+            return body == null ? Optional.empty() : Optional.of(java.util.Arrays.stream(body).filter(java.util.Objects::nonNull).toList());
         } catch (org.springframework.web.client.HttpClientErrorException.NotFound e) {
             return Optional.empty();
         } catch (RestClientException e) {

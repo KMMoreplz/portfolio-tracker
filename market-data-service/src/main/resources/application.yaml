@@ -11,13 +11,21 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,metrics
 
 market-data:
+  cache:
+    redis-url: ${MARKET_CACHE_REDIS_URL:}
+    namespace: ${MARKET_CACHE_NAMESPACE:default}
+  cbr:
+    base-url: ${CBR_BASE_URL:https://www.cbr.ru/scripts/}
   tickers:
     - SBER
     - GAZP
   refresh-interval-ms: 300000
+  quote-freshness:
+    fresh-for: PT20M
+    max-age: P7D
   trading-hours:
     enforced: true
     start: "10:00"

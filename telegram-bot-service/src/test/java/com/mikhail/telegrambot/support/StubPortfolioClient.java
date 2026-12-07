@@ -43,7 +43,7 @@ public class StubPortfolioClient implements PortfolioClient {
                 new BigDecimal("1000"), new BigDecimal("900"), new BigDecimal("100"),
                 new BigDecimal("11.11"), BigDecimal.ZERO,
                 List.of(new PositionValue(ticker, null, new BigDecimal("1000"), "RUB",
-                        new BigDecimal("11.11"), new BigDecimal("100")))));
+                        new BigDecimal("11.11"), new BigDecimal("100"))), "FRESH"));
     }
 
     @Override

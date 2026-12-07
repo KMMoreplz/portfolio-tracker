@@ -5,7 +5,6 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
-import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -56,17 +55,18 @@ class MetricsApiIntegrationTest {
 
     private MockMvc mockMvc;
 
-    private static String authToken;
+    private static TestBrowserSession browser;
 
     @BeforeEach
     void setUpAuthenticatedMockMvc() throws Exception {
-        if (authToken == null) {
-            authToken = registerOnce();
+        if (browser == null) {
+            mockMvc = MockMvcBuilders.webAppContextSetup(context).apply(springSecurity()).build();
+            browser = registerOnce();
         }
         mockMvc = MockMvcBuilders.webAppContextSetup(context)
                 .apply(springSecurity())
                 .defaultRequest(get("/")
-                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + authToken))
+                        .with(browser))
                 .build();
     }
 
@@ -114,19 +114,19 @@ class MetricsApiIntegrationTest {
     }
 
     @Test
-    void unknownTicker_valuedAtAveragePriceAndFlagged() throws Exception {
+    void unknownTicker_keepsCostButHasNoMarketValue() throws Exception {
         long portfolioId = createPortfolio("Без котировки", "RUB");
         buy(portfolioId, "ZZZZ", "5", "100", null, null);
 
         mockMvc.perform(get("/api/portfolios/" + portfolioId + "/metrics"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.totalValue").value(500.00))
+                .andExpect(jsonPath("$.totalValue").doesNotExist())
                 .andExpect(jsonPath("$.totalCost").value(500.00))
-                .andExpect(jsonPath("$.profit").value(0.00))
-                .andExpect(jsonPath("$.profitPercent").value(0.00))
-                .andExpect(jsonPath("$.positions[0].priceSource").value("average-price"))
+                .andExpect(jsonPath("$.profit").doesNotExist())
+                .andExpect(jsonPath("$.profitPercent").doesNotExist())
+                .andExpect(jsonPath("$.positions[0].priceStatus").value("UNAVAILABLE"))
                 .andExpect(jsonPath("$.positions[0].priceAsOf").doesNotExist())
-                .andExpect(jsonPath("$.positions[0].currentPrice").value(100));
+                .andExpect(jsonPath("$.positions[0].currentPrice").doesNotExist());
     }
 
     @Test
@@ -202,16 +202,7 @@ class MetricsApiIntegrationTest {
         return body.get("id").asLong();
     }
 
-    private String registerOnce() throws Exception {
-        MockMvc rawMockMvc = MockMvcBuilders.webAppContextSetup(context).build();
-        MvcResult result = rawMockMvc.perform(post("/api/auth/register")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"email": "%s", "password": "metrics-test-password"}
-                                """.formatted("metrics-" + UUID.randomUUID() + "@example.com")))
-                .andExpect(status().isCreated())
-                .andReturn();
-        JsonNode body = objectMapper.readTree(result.getResponse().getContentAsString());
-        return body.get("accessToken").asString();
+    private TestBrowserSession registerOnce() throws Exception {
+        return TestBrowserSession.registerAndLogin(mockMvc, "metrics-" + java.util.UUID.randomUUID() + "@example.invalid");
     }
 }

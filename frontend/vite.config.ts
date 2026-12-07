@@ -11,7 +11,7 @@ export default defineConfig({
     proxy: {
       '/api': {
         target: env.PORTFOLIO_DEV_PROXY_TARGET || 'http://127.0.0.1:18080',
-        changeOrigin: true,
+        changeOrigin: false,
       },
       '/market': {
         target: env.MARKET_DEV_PROXY_TARGET || 'http://127.0.0.1:18081',

@@ -1,11 +1,14 @@
 package com.mikhail.marketdata.service;
 
+import com.mikhail.common.marketdata.VerifiedListing;
+
 import com.mikhail.common.marketdata.InstrumentInfo;
 import com.mikhail.common.marketdata.MarketDataProvider;
 import com.mikhail.common.marketdata.NewsItem;
+import com.mikhail.marketdata.cache.MarketCache;
+import com.mikhail.marketdata.cache.MarketCache.Region;
 import com.mikhail.marketdata.config.MarketDataProperties;
-import com.mikhail.marketdata.repository.PortfolioPositionTickerRepository;
-import com.mikhail.marketdata.repository.TrackedTickerRepository;
+import com.mikhail.marketdata.tracking.TrackedUniverseService;
 import com.mikhail.marketdata.resilience.ExternalSourceUnavailableException;
 import com.mikhail.marketdata.resilience.ResilienceExecutor;
 import com.mikhail.marketdata.web.dto.NewsItemDto;
@@ -31,7 +34,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
+import java.time.Duration;
+import java.util.Arrays;
 
 /**
  * Агрегация новостей по бумагам из RSS-лент: заметки фильтруются по тикеру
@@ -48,33 +52,41 @@ public class NewsService {
     private final RestClient newsRestClient;
     private final ResilienceExecutor resilience;
     private final List<MarketDataProvider> providers;
-    private final TrackedTickerRepository trackedTickerRepository;
-    private final PortfolioPositionTickerRepository positionTickerRepository;
-    private final Map<String, CachedFeed> feedCache = new ConcurrentHashMap<>();
-    private final Map<String, Set<String>> keywordCache = new ConcurrentHashMap<>();
+    private final TrackedUniverseService trackedUniverse;
+    private final MarketCache cache;
 
     public NewsService(
             MarketDataProperties properties,
             RestClient newsRestClient,
             ResilienceExecutor resilience,
             List<MarketDataProvider> providers,
-            TrackedTickerRepository trackedTickerRepository,
-            PortfolioPositionTickerRepository positionTickerRepository) {
+            TrackedUniverseService trackedUniverse, MarketCache cache) {
         this.properties = properties;
         this.newsRestClient = newsRestClient;
         this.resilience = resilience;
         this.providers = providers;
-        this.trackedTickerRepository = trackedTickerRepository;
-        this.positionTickerRepository = positionTickerRepository;
+        this.trackedUniverse = trackedUniverse;
+        this.cache = cache;
+    }
+
+    public TrackedUniverseService.Selection trackedSelection() {
+        return trackedUniverse.select();
     }
 
     /**
-     * Новости по тикерам; если тикеры не переданы — по всем отслеживаемым.
+     * Новости по выбранным тикерам.
      *
      * @throws ExternalSourceUnavailableException если ни одна лента недоступна
      */
-    public List<NewsItemDto> getNews(List<String> requestedTickers, Integer limit) {
-        List<String> tickers = requestedTickers.isEmpty() ? trackedTickers() : requestedTickers;
+    public List<NewsItemDto> getNews(List<String> tickers, Integer limit) {
+        return news(tickers,List.of(),limit);
+    }
+
+    public List<NewsItemDto> trackedNews(TrackedUniverseService.Selection selection,Integer limit) {
+        return news(selection.unqualified(),selection.routes(),limit);
+    }
+
+    private List<NewsItemDto> news(List<String> tickers,List<VerifiedListing> routes,Integer limit) {
         Map<String, Set<String>> keywords = keywordsFor(tickers);
         List<String> feeds = properties.news().feeds();
         int failures = 0;
@@ -88,8 +100,13 @@ public class NewsService {
                         continue;
                     }
                     List<String> matchedTickers = matchedTickers(item, keywords);
+                    String body = (item.title() + " " + item.summary()).toUpperCase(Locale.ROOT);
+                    // Mark text matches as candidates, never as confirmed listings of the story.
+                    var listed = routes.stream().filter(route -> containsToken(body,route.isin()) && containsToken(body,
+                            route.venue()+":"+route.tradingClass()+":"+route.ticker())).toList();
+                    for (var route : listed) if (!matchedTickers.contains(route.ticker())) matchedTickers.add(route.ticker());
                     if (!matchedTickers.isEmpty()) {
-                        matched.add(toDto(item, matchedTickers));
+                        matched.add(toDto(item, matchedTickers, listed));
                     }
                 }
             } catch (ExternalSourceUnavailableException exception) {
@@ -107,16 +124,6 @@ public class NewsService {
                 ? Math.min(limit, 100)
                 : properties.news().limit();
         return matched.stream().limit(effectiveLimit).toList();
-    }
-
-    private List<String> trackedTickers() {
-        Set<String> tickers = new LinkedHashSet<>();
-        if (properties.tickers() != null) {
-            properties.tickers().forEach(ticker -> tickers.add(ticker.trim().toUpperCase(Locale.ROOT)));
-        }
-        tickers.addAll(trackedTickerRepository.findAll());
-        tickers.addAll(positionTickerRepository.findTickers());
-        return tickers.stream().sorted().toList();
     }
 
     /** Ключевые слова для тикера: сам тикер и слова краткого наименования инструмента. */
@@ -152,25 +159,17 @@ public class NewsService {
     }
 
     private Optional<String> instrumentName(String ticker) {
-        Set<String> cached = keywordCache.computeIfAbsent(ticker, key -> {
-            for (MarketDataProvider provider : providers) {
-                if (!provider.isEnabled()) {
-                    continue;
-                }
-                try {
-                    Optional<InstrumentInfo> instrument = resilience.execute(
-                            provider.sourceName(), () -> provider.findInstrument(key));
-                    if (instrument.isPresent() && instrument.get().name() != null) {
-                        return Set.of(instrument.get().name());
-                    }
-                } catch (ExternalSourceUnavailableException exception) {
-                    log.debug("Источник '{}' недоступен для справки {}: {}",
-                            provider.sourceName(), key, exception.getMessage());
-                }
+        for (MarketDataProvider provider : providers) {
+            if (!provider.isEnabled()) continue;
+            try {
+                Optional<InstrumentInfo> instrument = resilience.execute(
+                        provider.sourceName(), () -> provider.findInstrument(ticker));
+                if (instrument.isPresent() && instrument.get().name() != null) return Optional.of(instrument.get().name());
+            } catch (ExternalSourceUnavailableException exception) {
+                log.debug("Источник '{}' недоступен для справки {}", provider.sourceName(), ticker);
             }
-            return Set.of();
-        });
-        return cached.stream().findFirst();
+        }
+        return Optional.empty();
     }
 
     private List<String> matchedTickers(NewsItem item, Map<String, Set<String>> keywords) {
@@ -191,16 +190,12 @@ public class NewsService {
         return matched;
     }
 
-    /** Загрузка ленты с коротким кэшем: повторные запросы не ходят в сеть. */
     private List<NewsItem> fetchFeedCached(String feedUrl) {
-        CachedFeed cached = feedCache.get(feedUrl);
-        long ttlSeconds = properties.news().cacheTtlSeconds();
-        if (cached != null && cached.fetchedAt().plusSeconds(ttlSeconds).isAfter(Instant.now())) {
-            return cached.items();
-        }
-        List<NewsItem> items = fetchFeed(feedUrl);
-        feedCache.put(feedUrl, new CachedFeed(Instant.now(), items));
-        return items;
+        var items = cache.get(Region.NEWS, MarketCache.digest("rss", feedUrl),
+                Duration.ofSeconds(properties.news().cacheTtlSeconds()), NewsItem[].class,
+                values -> values.length > 0 && Arrays.stream(values).allMatch(item -> item != null && feedUrl.equals(item.feed())),
+                () -> fetchFeed(feedUrl).toArray(NewsItem[]::new));
+        return List.of(items);
     }
 
     private List<NewsItem> fetchFeed(String feedUrl) {
@@ -249,16 +244,19 @@ public class NewsService {
         }
     }
 
-    private NewsItemDto toDto(NewsItem item, List<String> matchedTickers) {
+    private static boolean containsToken(String text,String token) {
+        return java.util.regex.Pattern.compile("(?<![A-Z0-9._:-])"+java.util.regex.Pattern.quote(token.toUpperCase(Locale.ROOT))+"(?![A-Z0-9._:-])")
+                .matcher(text).find();
+    }
+
+    private NewsItemDto toDto(NewsItem item, List<String> matchedTickers, List<VerifiedListing> listed) {
         return new NewsItemDto(
                 matchedTickers,
                 item.title(),
                 item.url(),
                 item.summary(),
                 item.publishedAt(),
-                item.feed());
+                item.feed(),listed);
     }
 
-    private record CachedFeed(Instant fetchedAt, List<NewsItem> items) {
-    }
 }

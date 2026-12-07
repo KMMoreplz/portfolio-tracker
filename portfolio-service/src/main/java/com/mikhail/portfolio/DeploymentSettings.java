@@ -5,6 +5,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
 
+import java.net.URI;
 import java.util.Base64;
 import java.util.HashSet;
 import java.util.Set;
@@ -23,9 +24,10 @@ class DeploymentSettings {
             throw invalid("spring.profiles.active", "select exactly one of dev, test, prod, ledger-demo");
         }
         String profile = profiles[0];
+        browserSettings(env, profile);
         if (profile.equals("prod")) {
-            String key = required(env, "app.security.jwt.secret", "JWT_SECRET");
-            if (!random32(key)) throw invalid("JWT_SECRET", "32 random bytes encoded as unpadded base64url are required");
+            String key = required(env, "app.security.telegram-fingerprint-key", "TELEGRAM_FINGERPRINT_KEY");
+            if (!random32(key)) throw invalid("TELEGRAM_FINGERPRINT_KEY", "32 random bytes encoded as unpadded base64url are required");
             serviceKey(env, "TELEGRAM_WORKLOAD_KEY", "e1.telegram.workload-key", "pt-workload-", false);
             serviceKey(env, "PORTFOLIO_EVENTS_KEY", "e1.telegram.portfolio-events-key", "pt-p-event-",
                     !value(env, "notifications.webhook-url").isBlank());
@@ -69,6 +71,43 @@ class DeploymentSettings {
             String runtime = required(env, "spring.datasource.password", "PORTFOLIO_RUNTIME_PASSWORD");
             String migration = required(env, "spring.flyway.password", "PORTFOLIO_MIGRATOR_PASSWORD");
             if (runtime.equals(migration)) throw invalid("PORTFOLIO_MIGRATOR_PASSWORD", "must differ from runtime password");
+        }
+    }
+
+    private static void browserSettings(Environment env, String profile) {
+        String origins = value(env, "app.security.browser-origins");
+        boolean production = profile.equals("prod");
+        String cookiePrefix = switch (profile) {
+            case "dev" -> "PORTFOLIO_DEV_";
+            case "ledger-demo" -> "PORTFOLIO_LEDGER_DEMO_";
+            default -> null;
+        };
+        if (cookiePrefix != null && !value(env, "server.servlet.session.cookie.name")
+                .matches(cookiePrefix + "[A-Za-z0-9_-]+")) {
+            throw invalid("server.servlet.session.cookie.name", "must start with " + cookiePrefix
+                    + " and end with a non-empty instance name (letters, digits, hyphens or underscores)");
+        }
+        if (production && !Boolean.TRUE.equals(env.getProperty("server.servlet.session.cookie.secure", Boolean.class))) {
+            throw invalid("server.servlet.session.cookie.secure", "must be true in prod");
+        }
+        if (origins.isBlank()) throw invalid("BROWSER_ORIGINS", "at least one exact browser origin is required");
+        for (String item : origins.split(",", -1)) {
+            URI origin;
+            try {
+                origin = URI.create(item.strip());
+            } catch (IllegalArgumentException ex) {
+                throw invalid("BROWSER_ORIGINS", "must contain only exact browser origins");
+            }
+            String host = origin.getHost();
+            boolean loopback = host != null && Set.of("localhost", "127.0.0.1", "[::1]").contains(host);
+            boolean scheme = "https".equals(origin.getScheme()) ||
+                    (!production && loopback && "http".equals(origin.getScheme()));
+            if (!scheme || host == null || origin.getUserInfo() != null || !"".equals(origin.getRawPath())
+                    || origin.getRawQuery() != null || origin.getRawFragment() != null
+                    || origin.getPort() == 0 || origin.getPort() > 65535
+                    || !origin.getRawAuthority().equals(host + (origin.getPort() == -1 ? "" : ":" + origin.getPort()))) {
+                throw invalid("BROWSER_ORIGINS", "must contain exact HTTPS origins (local HTTP only outside prod)");
+            }
         }
     }
 

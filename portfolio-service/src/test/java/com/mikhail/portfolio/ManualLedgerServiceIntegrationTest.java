@@ -32,7 +32,6 @@ import com.mikhail.portfolio.ledger.ManualLedgerService.Sale;
 import com.mikhail.portfolio.ledger.ManualLedgerService.StandaloneCashKind;
 import com.mikhail.portfolio.ledger.ManualLedgerService.TaxTreatment;
 import com.mikhail.portfolio.notification.PortfolioEventPublisher;
-import com.mikhail.portfolio.security.JwtService;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -97,7 +96,6 @@ class ManualLedgerServiceIntegrationTest {
     }
 
     @Autowired private MockMvc mvc;
-    @Autowired private JwtService jwt;
     @Autowired private BrokerLedgerService brokerLedger;
     @Autowired private BrokerLedgerObservationStore observations;
     @Autowired private JdbcClient jdbc;
@@ -118,7 +116,7 @@ class ManualLedgerServiceIntegrationTest {
     void boundBrokerWithoutCoverageDoesNotProveZeroQuantity() throws Exception {
         var account = seedBoundBrokerAccount(new Scope("fixture", Environment.SANDBOX, "no-position-coverage"));
         var path = "/api/ledger-accounts/" + account.accountId() + "/positions/" + instrument;
-        mvc.perform(get(path).param("asOf", TRADE_DAY.toString()).header("Authorization", bearerFor(owner)))
+        mvc.perform(get(path).param("asOf", TRADE_DAY.toString()).with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.quantity").doesNotExist())
                 .andExpect(jsonPath("$.quantityStatus").value("PARTIAL_HISTORY"))
                 .andExpect(jsonPath("$.confirmedQuantity").doesNotExist());
@@ -132,14 +130,14 @@ class ManualLedgerServiceIntegrationTest {
                 {"commandId":"%s","asOf":"%s","quantity":"0","provenance":"dated statement confirms no holding"}
                 """.formatted(UUID.randomUUID(), TRADE_DAY);
         for (int i = 0; i < 2; i++) {
-            mvc.perform(post(path + "/opening").header("Authorization", bearerFor(owner))
+            mvc.perform(post(path + "/opening").with(sessionFor(owner))
                     .contentType("application/json").content(body)).andExpect(status().isCreated());
         }
-        mvc.perform(get(path).param("asOf", TRADE_DAY.toString()).header("Authorization", bearerFor(owner)))
+        mvc.perform(get(path).param("asOf", TRADE_DAY.toString()).with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.quantity").value("0"))
                 .andExpect(jsonPath("$.quantityStatus").value("ESTABLISHED"))
                 .andExpect(jsonPath("$.basis").doesNotExist());
-        mvc.perform(get(path).param("asOf", TRADE_DAY.plusDays(1).toString()).header("Authorization", bearerFor(owner)))
+        mvc.perform(get(path).param("asOf", TRADE_DAY.plusDays(1).toString()).with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.quantity").doesNotExist())
                 .andExpect(jsonPath("$.quantityStatus").value("PARTIAL_HISTORY"))
                 .andExpect(jsonPath("$.confirmedQuantity").value("0"));
@@ -152,7 +150,7 @@ class ManualLedgerServiceIntegrationTest {
                 UUID.randomUUID(), TRADE_DAY.minusDays(1), amount("6"), "statement shows total basis only",
                 new ManualLedgerService.OpeningCost("RUB", amount("120")), false, null));
         var path = "/api/ledger-accounts/" + account.accountId() + "/positions/" + instrument;
-        mvc.perform(get(path).param("asOf", TRADE_DAY.minusDays(1).toString()).header("Authorization", bearerFor(owner)))
+        mvc.perform(get(path).param("asOf", TRADE_DAY.minusDays(1).toString()).with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.quantity").value("6"))
                 .andExpect(jsonPath("$.basis.acquisitionCost").doesNotExist())
                 .andExpect(jsonPath("$.basis.knownCapitalizedPurchaseFee").doesNotExist())
@@ -163,7 +161,7 @@ class ManualLedgerServiceIntegrationTest {
                 cash("RUB", "-40", CASH_DAY), Optional.of(fee)));
         ledger.recordSale(owner, account.accountId(), new Sale(instrument, amount("4"), amount("30"), "RUB", TRADE_DAY.plusDays(1),
                 cash("RUB", "120", CASH_DAY), Optional.empty()));
-        mvc.perform(get(path).param("asOf", TRADE_DAY.plusDays(1).toString()).header("Authorization", bearerFor(owner)))
+        mvc.perform(get(path).param("asOf", TRADE_DAY.plusDays(1).toString()).with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.quantity").value("4"))
                 .andExpect(jsonPath("$.basis.acquisitionCost").doesNotExist())
                 .andExpect(jsonPath("$.basis.knownCapitalizedPurchaseFee.numerator").value("1"))
@@ -187,7 +185,7 @@ class ManualLedgerServiceIntegrationTest {
                         new Origin(Component.INSTRUMENT, observation, OriginMode.DERIVED, "lots", "lots-to-items:v1", "3"),
                         new Origin(Component.FEE, observation, OriginMode.DERIVED, "fee", "statement:v1", "2")));
         var path = "/api/ledger-accounts/" + account.accountId() + "/positions/" + instrument;
-        var read = get(path).param("asOf", TRADE_DAY.toString()).header("Authorization", bearerFor(owner));
+        var read = get(path).param("asOf", TRADE_DAY.toString()).with(sessionFor(owner));
         var reader = new tools.jackson.databind.ObjectMapper();
         var before = reader.readTree(mvc.perform(read).andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray());
         var beforeBasis = before.hasNonNull("confirmedBasis") ? before.path("confirmedBasis") : before.path("basis");
@@ -217,10 +215,10 @@ class ManualLedgerServiceIntegrationTest {
         var account = ledger.openManualAccount(owner);
         ledger.recordPurchase(owner, account.accountId(), purchase(instrument, cash("RUB", "-120", CASH_DAY), Optional.empty()));
         var path = "/api/ledger-accounts/" + account.accountId() + "/positions/" + instrument;
-        mvc.perform(post(path + "/opening").header("Authorization", bearerFor(owner)).contentType("application/json").content("""
+        mvc.perform(post(path + "/opening").with(sessionFor(owner)).contentType("application/json").content("""
                 {"commandId":"%s","asOf":"%s","quantity":"6","provenance":"earlier but not yet used to reconcile trades"}
                 """.formatted(UUID.randomUUID(), TRADE_DAY.minusDays(1)))).andExpect(status().isBadRequest());
-        mvc.perform(get(path).param("asOf", TRADE_DAY.toString()).header("Authorization", bearerFor(owner)))
+        mvc.perform(get(path).param("asOf", TRADE_DAY.toString()).with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.quantity").value("3"));
         assertThat(ledger.positionEvents(owner, account.accountId(), instrument).opening()).isNull();
     }
@@ -231,11 +229,11 @@ class ManualLedgerServiceIntegrationTest {
         var day = TRADE_DAY.minusDays(2);
         var base = "/api/ledger-accounts/" + account.accountId() + "/positions/" + instrument;
         mvc.perform(post(base + "/opening")
-                .header("Authorization", bearerFor(owner)).contentType("application/json").content("""
+                .with(sessionFor(owner)).contentType("application/json").content("""
                 {"commandId":"%s","asOf":"%s","quantity":"6","provenance":"signed opening statement",
                  "cost":{"currency":"RUB","amount":"120"}}
                 """.formatted(UUID.randomUUID(), day))).andExpect(status().isCreated());
-        mvc.perform(get(base).param("asOf", day.minusDays(1).toString()).header("Authorization", bearerFor(owner)))
+        mvc.perform(get(base).param("asOf", day.minusDays(1).toString()).with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("BEFORE_OPENING"))
                 .andExpect(jsonPath("$.quantity").doesNotExist());
         assertThat(ledger.cashTotals(owner, account.accountId())).isEmpty();
@@ -259,15 +257,17 @@ class ManualLedgerServiceIntegrationTest {
                  "reason":"two units omitted","provenance":"owner confirms original execution"}
                 """.formatted(correction, purchase);
         var other = newOwner();
-        mvc.perform(post(path + "/adjustments").contentType("application/json").content(data))
+        mvc.perform(post(path + "/adjustments")
+                        .with(org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf())
+                        .contentType("application/json").content(data))
                 .andExpect(status().isUnauthorized());
-        mvc.perform(post(path + "/adjustments").header("Authorization", bearerFor(other))
+        mvc.perform(post(path + "/adjustments").with(sessionFor(other))
                 .contentType("application/json").content(data)).andExpect(status().isNotFound());
         for (int i = 0; i < 2; i++) {
-            mvc.perform(post(path + "/adjustments").header("Authorization", bearerFor(owner))
+            mvc.perform(post(path + "/adjustments").with(sessionFor(owner))
                     .contentType("application/json").content(data)).andExpect(status().isCreated());
         }
-        mvc.perform(get(path).param("asOf", TRADE_DAY.toString()).header("Authorization", bearerFor(owner)))
+        mvc.perform(get(path).param("asOf", TRADE_DAY.toString()).with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.quantity").value("8"))
                 .andExpect(jsonPath("$.status").value("MANUAL_ADJUSTMENT"))
                 .andExpect(jsonPath("$.basis").doesNotExist());
@@ -278,14 +278,14 @@ class ManualLedgerServiceIntegrationTest {
                 {"commandId":"%s","reason":"statement clarified the number of units"}
                 """.formatted(UUID.randomUUID());
         for (int i = 0; i < 2; i++) {
-            mvc.perform(post(path + "/adjustments/" + correction + "/cancel").header("Authorization", bearerFor(owner))
+            mvc.perform(post(path + "/adjustments/" + correction + "/cancel").with(sessionFor(owner))
                     .contentType("application/json").content(cancel)).andExpect(status().isCreated());
         }
-        mvc.perform(post(path + "/adjustments").header("Authorization", bearerFor(owner))
+        mvc.perform(post(path + "/adjustments").with(sessionFor(owner))
                 .contentType("application/json").content(data)).andExpect(status().isCreated());
-        mvc.perform(get(path).param("asOf", TRADE_DAY.toString()).header("Authorization", bearerFor(owner)))
+        mvc.perform(get(path).param("asOf", TRADE_DAY.toString()).with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.quantity").value("6"));
-        mvc.perform(get(path + "/events").header("Authorization", bearerFor(owner)))
+        mvc.perform(get(path + "/events").with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.adjustments[0].id").value(correction.toString()))
                 .andExpect(jsonPath("$.adjustments[0].cancellationId").exists());
     }
@@ -298,10 +298,10 @@ class ManualLedgerServiceIntegrationTest {
                 {"commandId":"%s","asOf":"%s","quantity":"3","provenance":"opening statement"}
                 """.formatted(UUID.randomUUID(), TRADE_DAY);
         for (int i = 0; i < 2; i++) {
-            mvc.perform(post(path + "/opening").header("Authorization", bearerFor(owner))
+            mvc.perform(post(path + "/opening").with(sessionFor(owner))
                     .contentType("application/json").content(json)).andExpect(status().isCreated());
         }
-        mvc.perform(post(path + "/opening").header("Authorization", bearerFor(owner))
+        mvc.perform(post(path + "/opening").with(sessionFor(owner))
                 .contentType("application/json").content(json.replace("3\"", "4\""))).andExpect(status().isBadRequest());
         assertThat(ledger.position(owner, account.accountId(), instrument).basis()).isEmpty();
         assertThatThrownBy(() -> ledger.recordPurchase(owner, account.accountId(), new Purchase(instrument, BigDecimal.ONE,
@@ -339,7 +339,7 @@ class ManualLedgerServiceIntegrationTest {
         brokerLedger.reviewComponentConflict(owner, account.accountId(),
                 new Evidence(UUID.randomUUID(), dispute, "Contradictory execution quantity independently established", List.of(renamed)),
                 purchase, Component.INSTRUMENT);
-        mvc.perform(get(path).param("asOf", TRADE_DAY.toString()).header("Authorization", bearerFor(owner)))
+        mvc.perform(get(path).param("asOf", TRADE_DAY.toString()).with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("CONFLICT"))
                 .andExpect(jsonPath("$.quantity").doesNotExist());
         assertThat(ledger.position(owner, account.accountId(), otherInstrument).quantity()).isEqualByComparingTo("2");
@@ -353,7 +353,7 @@ class ManualLedgerServiceIntegrationTest {
         var rawPath = "/api/ledger-accounts/" + account.accountId() + "/observations/" + observation;
         for (String method : List.of("POST", "PUT", "PATCH", "DELETE")) {
             mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.request(
-                    org.springframework.http.HttpMethod.valueOf(method), rawPath).header("Authorization", bearerFor(owner))
+                    org.springframework.http.HttpMethod.valueOf(method), rawPath).with(sessionFor(owner))
                     .contentType("application/json").content("{}"))
                     .andExpect(status().isMethodNotAllowed());
         }
@@ -419,14 +419,14 @@ class ManualLedgerServiceIntegrationTest {
                 List.of(new Origin(Component.CASH, observation, OriginMode.OBSERVED, "payment", null, null),
                         new Origin(Component.INSTRUMENT, observation, OriginMode.DERIVED, "lots", "lots-to-items:v1", "3")));
         var path = "/api/ledger-accounts/" + account.accountId() + "/positions/" + instrument;
-        mvc.perform(get(path).param("asOf", TRADE_DAY.toString()).header("Authorization", bearerFor(owner)))
+        mvc.perform(get(path).param("asOf", TRADE_DAY.toString()).with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.confirmedBasis.currency").value("RUB"))
                 .andExpect(jsonPath("$.quantityStatus").value("PARTIAL_HISTORY"))
                 .andExpect(jsonPath("$.quantity").doesNotExist());
         var dispute = evidenceObservation(account, scope, ref, Optional.of(new OriginalPayment("RUB", "-130")));
         brokerLedger.reviewComponentConflict(owner, account.accountId(),
                 new Evidence(UUID.randomUUID(), dispute, "Contradictory purchase settlement", List.of(ref)), operation, Component.CASH);
-        mvc.perform(get(path).param("asOf", TRADE_DAY.toString()).header("Authorization", bearerFor(owner)))
+        mvc.perform(get(path).param("asOf", TRADE_DAY.toString()).with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("BASIS_CONFLICT"))
                 .andExpect(jsonPath("$.confirmedQuantity").value("3"))
                 .andExpect(jsonPath("$.confirmedBasis").doesNotExist()).andExpect(jsonPath("$.quantity").doesNotExist());
@@ -666,7 +666,7 @@ class ManualLedgerServiceIntegrationTest {
     }
 
     @Test
-    void evidenceHttpReadUsesJwtOwnerAndExactStringsWithoutReturningRawPayload() throws Exception {
+    void evidenceHttpReadUsesSessionOwnerAndExactStringsWithoutReturningRawPayload() throws Exception {
         var scope = new Scope("fixture", Environment.SANDBOX, "http-account");
         var account = seedBoundBrokerAccount(scope);
         var ref = new ExternalRef("CASH_MOVEMENT", "deposit-ref");
@@ -677,30 +677,30 @@ class ManualLedgerServiceIntegrationTest {
                 new CashFact(CashKind.DEPOSIT, cash("RUB", "9007199254740993.123456789", CASH_DAY)),
                 List.of(new Origin(Component.CASH, observed, OriginMode.OBSERVED, "payment", null, null)));
         String base = "/api/ledger-accounts/" + account.accountId();
-        String token = bearerFor(owner);
-        mvc.perform(get(base + "/operations/" + operation + "/evidence").header("Authorization", token))
+        var browser = sessionFor(owner);
+        mvc.perform(get(base + "/operations/" + operation + "/evidence").with(browser))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.operationId").value(operation.toString()))
                 .andExpect(jsonPath("$.source").value("BROKER"))
                 .andExpect(jsonPath("$.origins[0].observationId").value(observed.toString()))
                 .andExpect(jsonPath("$.decisions[0].evidence.links[0].value").value("deposit-ref"));
-        mvc.perform(get(base + "/observations/" + observed).header("Authorization", token)).andExpect(status().isOk())
+        mvc.perform(get(base + "/observations/" + observed).with(browser)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.originalPayment.amountText").value("9007199254740993.123456789"))
                 .andExpect(jsonPath("$.sourceTimeText").value("2026-11-23T00:30:00.123456789+03:00"))
                 .andExpect(jsonPath("$.payload").doesNotExist());
-        mvc.perform(get(base + "/operations/" + operation + "/evidence").header("Authorization", bearerFor(newOwner())))
+        mvc.perform(get(base + "/operations/" + operation + "/evidence").with(sessionFor(newOwner())))
                 .andExpect(status().isNotFound());
-        mvc.perform(get(base + "/observations/" + observed).header("Authorization", bearerFor(newOwner())))
+        mvc.perform(get(base + "/observations/" + observed).with(sessionFor(newOwner())))
                 .andExpect(status().isNotFound());
-        mvc.perform(get(base + "/observations/" + observed).header("Authorization", "Bearer " + jwt.issueToken("wrong@example.invalid", owner)))
+        mvc.perform(get(base + "/observations/" + observed).with(TestBrowserSession.seeded(owner, "wrong@example.invalid")))
                 .andExpect(status().isUnauthorized());
-        mvc.perform(get(base + "/decisions/" + assessment.decisionId()).header("Authorization", token)).andExpect(status().isOk())
+        mvc.perform(get(base + "/decisions/" + assessment.decisionId()).with(browser)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("CONFIRMED"));
         mvc.perform(get(base + "/observations/" + observed)).andExpect(status().isUnauthorized());
     }
 
-    private String bearerFor(long user) {
+    private TestBrowserSession sessionFor(long user) {
         var email = jdbc.sql("SELECT email FROM users WHERE id = :id").param("id", user).query(String.class).single();
-        return "Bearer " + jwt.issueToken(email, user);
+        return TestBrowserSession.seeded(user, email);
     }
 
     @Test
@@ -784,13 +784,13 @@ class ManualLedgerServiceIntegrationTest {
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("conflict");
         assertThat(brokerLedger.confirmedCash(owner, account.accountId(), CASH_DAY.minusDays(1)).get("RUB")).isEqualByComparingTo("30");
         String url = "/api/ledger-accounts/" + account.accountId() + "/cash";
-        mvc.perform(get(url).param("asOf", CASH_DAY.toString()).header("Authorization", bearerFor(owner)))
+        mvc.perform(get(url).param("asOf", CASH_DAY.toString()).with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("CONFLICT"))
                 .andExpect(jsonPath("$.currencies.RUB.status").value("CONFLICT"))
                 .andExpect(jsonPath("$.currencies.RUB.confirmedSubtotal").value("30"))
                 .andExpect(jsonPath("$.currencies.RUB.confirmedTotal").doesNotExist())
                 .andExpect(jsonPath("$.currencies.USD.confirmedTotal").value("10"));
-        mvc.perform(get(url).param("asOf", CASH_DAY.toString()).header("Authorization", bearerFor(newOwner())))
+        mvc.perform(get(url).param("asOf", CASH_DAY.toString()).with(sessionFor(newOwner())))
                 .andExpect(status().isNotFound());
         assertThat(jdbc.sql("SELECT amount FROM ledger_cash_movement WHERE operation_id = :id")
                 .param("id", disputed).query(BigDecimal.class).single()).isEqualByComparingTo("100");
@@ -874,7 +874,7 @@ class ManualLedgerServiceIntegrationTest {
         var scope = new Scope("fixture", Environment.SANDBOX, "unsupported-scoped");
         var account = seedBoundBrokerAccount(scope);
         var base = "/api/ledger-accounts/" + account.accountId();
-        var auth = bearerFor(owner);
+        var auth = sessionFor(owner);
         var raw = new byte[]{(byte) 0xf3, 0, 0x7f};
         var ref = new ExternalRef("ORDER", "opaque-unsupported-id");
         var input = new Input("fixture", "private-fixture-context", "UNKNOWN_KIND_900", "unclassified-source-date",
@@ -896,28 +896,28 @@ class ManualLedgerServiceIntegrationTest {
         assertThat(jdbc.sql("SELECT count(*) FROM ledger_broker_decision WHERE observation_id = :id")
                 .param("id", observation).query(Long.class).single()).isOne();
         var decisionPath = base + "/decisions/" + assessed.decisionId();
-        mvc.perform(get(decisionPath).header("Authorization", auth))
+        mvc.perform(get(decisionPath).with(auth))
                 .andExpect(jsonPath("$.status").value("UNSUPPORTED"))
                 .andExpect(jsonPath("$.evidence.basis").value(assessed.basis()))
                 .andExpect(jsonPath("$.operationId").doesNotExist())
                 .andExpect(jsonPath("$.affectedScope.currency").value("RUB"))
                 .andExpect(jsonPath("$.affectedScope.affectedFrom").doesNotExist());
         var observationPath = base + "/observations/" + observation;
-        var visible = mvc.perform(get(observationPath).header("Authorization", auth))
+        var visible = mvc.perform(get(observationPath).with(auth))
                 .andExpect(jsonPath("$.sourceStatus").value("UNKNOWN_KIND_900"))
                 .andExpect(jsonPath("$.originalPayment.amountText").value("-99.0000"))
                 .andExpect(jsonPath("$.payload").doesNotExist())
                 .andExpect(jsonPath("$.requestContext").doesNotExist()).andReturn().getResponse().getContentAsString();
         assertThat(visible).doesNotContain("private-fixture-context", java.util.Base64.getEncoder().encodeToString(raw));
-        var outsider = bearerFor(newOwner());
+        var outsider = sessionFor(newOwner());
         for (var path : List.of(observationPath, decisionPath, base + "/cash")) {
-            var forbidden = mvc.perform(get(path).param("asOf", CASH_DAY.toString()).header("Authorization", outsider))
+            var forbidden = mvc.perform(get(path).param("asOf", CASH_DAY.toString()).with(outsider))
                     .andExpect(status().isNotFound()).andReturn().getResponse().getContentAsString();
             assertThat(forbidden).doesNotContain("UNKNOWN_KIND_900", ref.value(), assessed.basis());
         }
         // A missing date limits knowledge even before the first proven booking; it is not a zero or an invented date.
         for (var day : List.of(TRADE_DAY.minusDays(1), TRADE_DAY)) {
-            var cutoff = mvc.perform(get(base + "/cash").param("asOf", day.toString()).header("Authorization", auth))
+            var cutoff = mvc.perform(get(base + "/cash").param("asOf", day.toString()).with(auth))
                     .andExpect(jsonPath("$.currencies.RUB.status").value("PARTIAL"))
                     .andExpect(jsonPath("$.currencies.RUB.incompleteness[0].reason").value("UNSUPPORTED_ACTION"))
                     .andExpect(jsonPath("$.currencies.RUB.incompleteness[0].decisionId").value(assessed.decisionId().toString()))
@@ -941,7 +941,7 @@ class ManualLedgerServiceIntegrationTest {
         var account = seedBoundBrokerAccount(scope);
         var base = "/api/ledger-accounts/" + account.accountId();
         var position = base + "/positions/" + instrument;
-        var auth = bearerFor(owner);
+        var auth = sessionFor(owner);
         var first = confirmReplayTrade(account, scope, "candidate-A", true, "2", "10", TRADE_DAY);
         var second = confirmReplayTrade(account, scope, "candidate-B", true, "2", "10", TRADE_DAY);
         confirmObservedDeposit(account, scope, "independent-cash", "USD", "5", TRADE_DAY);
@@ -954,21 +954,21 @@ class ManualLedgerServiceIntegrationTest {
         assertThat(operationCount(account.ledgerId())).isEqualTo(3);
         assertThat(brokerLedger.operationEvidence(owner, account.accountId(), first).orElseThrow().status()).isEqualTo("CONFIRMED");
         assertThat(brokerLedger.operationEvidence(owner, account.accountId(), second).orElseThrow().status()).isEqualTo("CONFIRMED");
-        mvc.perform(get(base + "/decisions/" + uncertain.decisionId()).header("Authorization", auth))
+        mvc.perform(get(base + "/decisions/" + uncertain.decisionId()).with(auth))
                 .andExpect(jsonPath("$.status").value("CONFLICT")).andExpect(jsonPath("$.operationId").doesNotExist())
                 .andExpect(jsonPath("$.conflictingComponent").doesNotExist())
                 .andExpect(jsonPath("$.evidence.basis").value(uncertain.basis()))
                 .andExpect(jsonPath("$.affectedScope.candidateOperationIds", org.hamcrest.Matchers.containsInAnyOrder(first.toString(), second.toString())));
-        mvc.perform(get(position).param("asOf", TRADE_DAY.minusDays(1).toString()).header("Authorization", auth))
+        mvc.perform(get(position).param("asOf", TRADE_DAY.minusDays(1).toString()).with(auth))
                 .andExpect(jsonPath("$.incompleteness").doesNotExist());
-        mvc.perform(get(position).param("asOf", TRADE_DAY.toString()).header("Authorization", auth))
+        mvc.perform(get(position).param("asOf", TRADE_DAY.toString()).with(auth))
                 .andExpect(jsonPath("$.quantityStatus").value("PARTIAL_HISTORY"))
                 .andExpect(jsonPath("$.quantity").doesNotExist())
                 .andExpect(jsonPath("$.confirmedQuantity").value("4"))
                 .andExpect(jsonPath("$.confirmedBasis.totalCost.numerator").value("20"))
                 .andExpect(jsonPath("$.incompleteness[0].reason").value("AMBIGUOUS_LINK"))
                 .andExpect(jsonPath("$.incompleteness[0].decisionId").value(uncertain.decisionId().toString()));
-        mvc.perform(get(base + "/cash").param("asOf", CASH_DAY.toString()).header("Authorization", auth))
+        mvc.perform(get(base + "/cash").param("asOf", CASH_DAY.toString()).with(auth))
                 .andExpect(jsonPath("$.currencies.RUB.confirmedTotal").value("-20"))
                 .andExpect(jsonPath("$.currencies.USD.confirmedTotal").value("5"));
 
@@ -985,7 +985,7 @@ class ManualLedgerServiceIntegrationTest {
         }
         // An exact delivery retry of the original conflict cannot resurrect it.
         brokerLedger.reviewUnresolved(owner, account.accountId(), uncertain, Status.CONFLICT, null, instrument, TRADE_DAY, reversed);
-        mvc.perform(get(position).param("asOf", TRADE_DAY.toString()).header("Authorization", auth))
+        mvc.perform(get(position).param("asOf", TRADE_DAY.toString()).with(auth))
                 .andExpect(jsonPath("$.confirmedQuantity").value(separatelyProved ? "6" : "4"))
                 .andExpect(jsonPath("$.confirmedBasis.totalCost.numerator").value(separatelyProved ? "30" : "20"))
                 .andExpect(jsonPath("$.quantityStatus").value("PARTIAL_HISTORY"))
@@ -1056,26 +1056,26 @@ class ManualLedgerServiceIntegrationTest {
         var scope = new Scope("fixture", Environment.SANDBOX, "missing-predecessor");
         var account = seedBoundBrokerAccount(scope);
         var base = "/api/ledger-accounts/" + account.accountId();
-        var auth = bearerFor(owner);
+        var auth = sessionFor(owner);
         var saleDay = TRADE_DAY.plusDays(1);
         ledger.recordOpeningPosition(owner, account.accountId(), instrument, new ManualLedgerService.OpeningPosition(
                 UUID.randomUUID(), TRADE_DAY.minusDays(1), amount("0"), "zero on the opening day", null, false, null));
         var sale = confirmReplayTrade(account, scope, "known-sale", false, "1", "5", saleDay);
         mvc.perform(get(base + "/positions/" + instrument).param("asOf", TRADE_DAY.minusDays(1).toString())
-                        .header("Authorization", auth))
+                        .with(auth))
                 .andExpect(jsonPath("$.quantityStatus").value("ESTABLISHED")).andExpect(jsonPath("$.quantity").value("0"));
-        mvc.perform(get(base + "/positions/" + instrument).param("asOf", TRADE_DAY.toString()).header("Authorization", auth))
+        mvc.perform(get(base + "/positions/" + instrument).param("asOf", TRADE_DAY.toString()).with(auth))
                 .andExpect(jsonPath("$.quantityStatus").value("PARTIAL_HISTORY"))
                 .andExpect(jsonPath("$.incompletenessReason").doesNotExist());
-        mvc.perform(get(base + "/operations/" + sale + "/evidence").header("Authorization", auth))
+        mvc.perform(get(base + "/operations/" + sale + "/evidence").with(auth))
                 .andExpect(jsonPath("$.kind").value("SELL")).andExpect(jsonPath("$.origins.length()").value(2));
-        mvc.perform(get(base + "/cash").param("asOf", saleDay.toString()).header("Authorization", auth))
+        mvc.perform(get(base + "/cash").param("asOf", saleDay.toString()).with(auth))
                 .andExpect(jsonPath("$.currencies.RUB").doesNotExist());
-        mvc.perform(get(base + "/cash").param("asOf", CASH_DAY.toString()).header("Authorization", auth))
+        mvc.perform(get(base + "/cash").param("asOf", CASH_DAY.toString()).with(auth))
                 .andExpect(jsonPath("$.currencies.RUB.confirmedSubtotal").value("5"));
         assertThat(operationCount(account.ledgerId())).isOne();
         for (LocalDate day : List.of(saleDay, CASH_DAY.plusDays(30))) {
-            mvc.perform(get(base + "/positions/" + instrument).param("asOf", day.toString()).header("Authorization", auth))
+            mvc.perform(get(base + "/positions/" + instrument).param("asOf", day.toString()).with(auth))
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.quantityStatus").value("PARTIAL_HISTORY"))
                     .andExpect(jsonPath("$.incompletenessReason").value("INSUFFICIENT_HOLDING_HISTORY"))
@@ -1098,7 +1098,7 @@ class ManualLedgerServiceIntegrationTest {
             var positions = "/api/ledger-accounts/" + account.accountId() + "/positions/" + instrument;
             if (sellFirst) {
                 sell.run();
-                mvc.perform(get(positions).param("asOf", TRADE_DAY.plusDays(1).toString()).header("Authorization", bearerFor(owner)))
+                mvc.perform(get(positions).param("asOf", TRADE_DAY.plusDays(1).toString()).with(sessionFor(owner)))
                         .andExpect(jsonPath("$.incompletenessReason").value("INSUFFICIENT_HOLDING_HISTORY"))
                         .andExpect(jsonPath("$.confirmedQuantity").doesNotExist());
                 buy.run();
@@ -1106,9 +1106,9 @@ class ManualLedgerServiceIntegrationTest {
                 buy.run();
                 sell.run();
             }
-            mvc.perform(get(positions).param("asOf", TRADE_DAY.toString()).header("Authorization", bearerFor(owner)))
+            mvc.perform(get(positions).param("asOf", TRADE_DAY.toString()).with(sessionFor(owner)))
                     .andExpect(status().isOk()).andExpect(jsonPath("$.confirmedQuantity").value("3"));
-            mvc.perform(get(positions).param("asOf", TRADE_DAY.plusDays(1).toString()).header("Authorization", bearerFor(owner)))
+            mvc.perform(get(positions).param("asOf", TRADE_DAY.plusDays(1).toString()).with(sessionFor(owner)))
                     .andExpect(status().isOk()).andExpect(jsonPath("$.quantityStatus").value("PARTIAL_HISTORY"))
                     .andExpect(jsonPath("$.incompletenessReason").doesNotExist())
                     .andExpect(jsonPath("$.confirmedQuantity").value("2"))
@@ -1133,7 +1133,7 @@ class ManualLedgerServiceIntegrationTest {
                 UUID.randomUUID(), opening, amount("1"), amount("2"), "asserted opening quantity", "manual fixture proof"));
         ledger.recordSale(owner, account.accountId(), sale);
         var path = "/api/ledger-accounts/" + account.accountId() + "/positions/" + instrument;
-        var request = get(path).param("asOf", TRADE_DAY.toString()).header("Authorization", bearerFor(owner));
+        var request = get(path).param("asOf", TRADE_DAY.toString()).with(sessionFor(owner));
         mvc.perform(request).andExpect(jsonPath("$.quantityStatus").value("ESTABLISHED"))
                 .andExpect(jsonPath("$.quantity").value("0"));
         ledger.cancelPositionAdjustment(owner, account.accountId(), instrument, adjustment,
@@ -1157,7 +1157,7 @@ class ManualLedgerServiceIntegrationTest {
         confirmReplayTrade(account, scope, "same-date-sale", false, "1", "30", sameDay);
         confirmReplayTrade(account, scope, "same-date-buy", true, "2", differentBasis ? "25" : "20", sameDay);
         var path = "/api/ledger-accounts/" + account.accountId() + "/positions/" + instrument;
-        var read = mvc.perform(get(path).param("asOf", sameDay.toString()).header("Authorization", bearerFor(owner)))
+        var read = mvc.perform(get(path).param("asOf", sameDay.toString()).with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.quantityStatus").value("PARTIAL_HISTORY"))
                 .andExpect(jsonPath("$.confirmedQuantity").value("6"));
         if (differentBasis) {
@@ -1186,7 +1186,7 @@ class ManualLedgerServiceIntegrationTest {
             brokerLedger.reviewComponentConflict(owner, account.accountId(),
                     new Evidence(UUID.randomUUID(), dispute, "Contradictory purchase payment", List.of(ref)), disputed, Component.CASH);
             mvc.perform(get("/api/ledger-accounts/" + account.accountId() + "/positions/" + instrument)
-                            .param("asOf", TRADE_DAY.toString()).header("Authorization", bearerFor(owner)))
+                            .param("asOf", TRADE_DAY.toString()).with(sessionFor(owner)))
                     .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("BASIS_CONFLICT"))
                     .andExpect(jsonPath("$.confirmedQuantity").value("4"))
                     .andExpect(jsonPath("$.confirmedBasis.totalCost").doesNotExist())
@@ -1209,12 +1209,12 @@ class ManualLedgerServiceIntegrationTest {
         assertThat(brokerLedger.confirmedCash(owner, account.accountId(), utcDay.plusDays(1))).hasEntrySatisfying("RUB",
                 total -> assertThat(total).isEqualByComparingTo("3"));
         var base = "/api/ledger-accounts/" + account.accountId() + "/operations/";
-        mvc.perform(get(base + one + "/evidence").header("Authorization", bearerFor(owner))).andExpect(status().isOk())
+        mvc.perform(get(base + one + "/evidence").with(sessionFor(owner))).andExpect(status().isOk())
                 .andExpect(jsonPath("$.timing.CASH.time.original").value(last))
                 .andExpect(jsonPath("$.timing.CASH.time.role").value("CASH_BOOKING"))
                 .andExpect(jsonPath("$.timing.CASH.time.granularity").value("NANOSECOND"))
                 .andExpect(jsonPath("$.timing.CASH.effectDay").value(utcDay.toString()));
-        mvc.perform(get(base + two + "/evidence").header("Authorization", bearerFor(owner))).andExpect(status().isOk())
+        mvc.perform(get(base + two + "/evidence").with(sessionFor(owner))).andExpect(status().isOk())
                 .andExpect(jsonPath("$.timing.CASH.time.original").value(first))
                 .andExpect(jsonPath("$.timing.CASH.effectDay").value(utcDay.plusDays(1).toString()))
                 .andExpect(jsonPath("$.timing.CASH.reportZone").value("Europe/Moscow"))
@@ -1256,7 +1256,7 @@ class ManualLedgerServiceIntegrationTest {
                 "2026-11-22T21:00:00.123456700Z", "matching-clock", "synchronized execution clock");
         confirmTimedTrade(account, scope, "last-delivery", true, buyTime);
         var base = "/api/ledger-accounts/" + account.accountId();
-        var read = mvc.perform(get(base + "/positions/" + instrument).param("asOf", day.toString()).header("Authorization", bearerFor(owner)))
+        var read = mvc.perform(get(base + "/positions/" + instrument).param("asOf", day.toString()).with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.quantity").doesNotExist());
         if (scenario.equals("ordered")) {
             read.andExpect(jsonPath("$.quantityStatus").value("PARTIAL_HISTORY"))
@@ -1266,7 +1266,7 @@ class ManualLedgerServiceIntegrationTest {
                     .andExpect(jsonPath("$.confirmedQuantity").doesNotExist());
         }
         if (scenario.equals("date-only")) {
-            mvc.perform(get(base + "/operations/" + sale + "/evidence").header("Authorization", bearerFor(owner)))
+            mvc.perform(get(base + "/operations/" + sale + "/evidence").with(sessionFor(owner)))
                     .andExpect(status().isOk()).andExpect(jsonPath("$.timing.INSTRUMENT.time.original").value(day.toString()))
                     .andExpect(jsonPath("$.timing.INSTRUMENT.time.granularity").value("DATE_ONLY"))
                     .andExpect(jsonPath("$.timing.INSTRUMENT.time.clock").doesNotExist());
@@ -1325,14 +1325,14 @@ class ManualLedgerServiceIntegrationTest {
         var revision = """
                 {"commandId":"%s","expectedVersion":"%s","action":"CANCEL","reason":"not permitted"}
                 """.formatted(UUID.randomUUID(), bought);
-        mvc.perform(post(path + "/operations/" + bought + "/revisions").header("Authorization", bearerFor(owner))
+        mvc.perform(post(path + "/operations/" + bought + "/revisions").with(sessionFor(owner))
                 .contentType("application/json").content(revision)).andExpect(status().isNotFound());
 
         var similarRef = new ExternalRef("EXECUTION", "fill-1-similar");
         var uncertain = cancellationObservation(account, scope, similarRef);
         brokerLedger.review(owner, account.accountId(), new Evidence(UUID.randomUUID(), uncertain, "Target is unproved", List.of(similarRef)),
                 Status.PARTIAL, null);
-        var getPosition = get(positions).param("asOf", TRADE_DAY.plusDays(1).toString()).header("Authorization", bearerFor(owner));
+        var getPosition = get(positions).param("asOf", TRADE_DAY.plusDays(1).toString()).with(sessionFor(owner));
         mvc.perform(getPosition).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("MANUAL_ADJUSTMENT"))
                 .andExpect(jsonPath("$.confirmedQuantity").value("6"));
 
@@ -1361,10 +1361,10 @@ class ManualLedgerServiceIntegrationTest {
                 new ManualLedgerService.PositionCancellation(UUID.randomUUID(), "withdraw adjustment"));
         mvc.perform(getPosition).andExpect(status().isOk()).andExpect(jsonPath("$.confirmedQuantity").value("2"))
                 .andExpect(jsonPath("$.confirmedBasis.totalCost.numerator").value("70"));
-        mvc.perform(get(positions).param("asOf", TRADE_DAY.toString()).header("Authorization", bearerFor(owner)))
+        mvc.perform(get(positions).param("asOf", TRADE_DAY.toString()).with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.quantity").doesNotExist())
                 .andExpect(jsonPath("$.confirmedQuantity").doesNotExist());
-        mvc.perform(get(path + "/operations/" + bought + "/evidence").header("Authorization", bearerFor(owner)))
+        mvc.perform(get(path + "/operations/" + bought + "/evidence").with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.cancellations.length()").value(2))
                 .andExpect(jsonPath("$.origins.length()").value(3));
         assertThat(observations.find(owner, account.accountId(), original).orElseThrow().input().payment())
@@ -1399,7 +1399,7 @@ class ManualLedgerServiceIntegrationTest {
         brokerLedger.cancelConfirmedEffect(owner, account.accountId(), new Evidence(UUID.randomUUID(), cancel, "component-specific cancellation", List.of(ref)),
                 op, cancelFee ? Component.FEE : Component.CASH, original);
         var path = "/api/ledger-accounts/" + account.accountId();
-        var read = mvc.perform(get(path + "/positions/" + instrument).param("asOf", feeDay.toString()).header("Authorization", bearerFor(owner)))
+        var read = mvc.perform(get(path + "/positions/" + instrument).param("asOf", feeDay.toString()).with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.confirmedQuantity").value("3"));
         if (cancelFee) {
             read.andExpect(jsonPath("$.confirmedBasis.totalCost.numerator").value("120"));
@@ -1440,7 +1440,7 @@ class ManualLedgerServiceIntegrationTest {
             }
         }
         mvc.perform(get("/api/ledger-accounts/" + account.accountId() + "/positions/" + instrument)
-                        .param("asOf", TRADE_DAY.toString()).header("Authorization", bearerFor(owner)))
+                        .param("asOf", TRADE_DAY.toString()).with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("BASIS_CONFLICT"))
                 .andExpect(jsonPath("$.confirmedQuantity").value(Integer.toString(purchases)))
                 .andExpect(jsonPath("$.confirmedBasis.acquisitionCost.numerator").value(Integer.toString(purchases * 10)))
@@ -1462,7 +1462,7 @@ class ManualLedgerServiceIntegrationTest {
         for (int i = 0; i < 11; i++) confirmReplayTrade(account, scope, "unordered-" + i, true, "1", "30", day);
 
         var result = mvc.perform(get("/api/ledger-accounts/" + account.accountId() + "/positions/" + instrument)
-                        .param("asOf", day.toString()).header("Authorization", bearerFor(owner)))
+                        .param("asOf", day.toString()).with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.confirmedBasis.acquisitionCost").doesNotExist());
         if (comparable) {
             result.andExpect(jsonPath("$.status").value("ORDER_PARTIAL")).andExpect(jsonPath("$.confirmedQuantity").value("12"))
@@ -1479,12 +1479,12 @@ class ManualLedgerServiceIntegrationTest {
         var fixture = seedReopenedPosition(extraBuys, reverse, scenario);
         var path = "/api/ledger-accounts/" + fixture.account().accountId() + "/positions/" + instrument;
         if (scenario.equals("next") || scenario.equals("partial")) {
-            mvc.perform(get(path).param("asOf", fixture.day().minusDays(1).toString()).header("Authorization", bearerFor(owner)))
+            mvc.perform(get(path).param("asOf", fixture.day().minusDays(1).toString()).with(sessionFor(owner)))
                     .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("ORDER_PARTIAL"))
                     .andExpect(jsonPath("$.confirmedQuantity").value("21"))
                     .andExpect(jsonPath("$.confirmedBasis.acquisitionCost").doesNotExist());
         }
-        var result = mvc.perform(get(path).param("asOf", fixture.day().toString()).header("Authorization", bearerFor(owner)))
+        var result = mvc.perform(get(path).param("asOf", fixture.day().toString()).with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.quantityStatus").value("PARTIAL_HISTORY"))
                 .andExpect(jsonPath("$.confirmedQuantity").value(scenario.equals("partial") ? "3" : "2"));
         if (scenario.equals("partial") || scenario.equals("tied")) {
@@ -1513,7 +1513,7 @@ class ManualLedgerServiceIntegrationTest {
         assertThat(jdbc.sql("SELECT quantity FROM ledger_instrument_movement WHERE operation_id = :id")
                 .param("id", fixture.reopened()).query(BigDecimal.class).single()).isEqualByComparingTo("2");
         mvc.perform(get("/api/ledger-accounts/" + accountId + "/positions/" + instrument)
-                        .param("asOf", fixture.day().toString()).header("Authorization", bearerFor(owner)))
+                        .param("asOf", fixture.day().toString()).with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("MANUAL_ADJUSTMENT"))
                 .andExpect(jsonPath("$.confirmedQuantity").value("3"))
                 .andExpect(jsonPath("$.confirmedBasis.totalCost").doesNotExist());
@@ -1571,16 +1571,16 @@ class ManualLedgerServiceIntegrationTest {
         cancel.run();
         dispute.run();
         var base = "/api/ledger-accounts/" + account.accountId();
-        var header = bearerFor(owner);
-        mvc.perform(get(base + "/cash").param("asOf", CASH_DAY.toString()).header("Authorization", header))
+        var header = sessionFor(owner);
+        mvc.perform(get(base + "/cash").param("asOf", CASH_DAY.toString()).with(header))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.currencies.RUB.confirmedTotal").value("7"));
-        mvc.perform(get(base + "/cash").param("asOf", day.toString()).header("Authorization", header))
+        mvc.perform(get(base + "/cash").param("asOf", day.toString()).with(header))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("CONFLICT"))
                 .andExpect(jsonPath("$.currencies.RUB.status").value("CONFLICT"))
                 .andExpect(jsonPath("$.currencies.RUB.confirmedSubtotal").value("7"))
                 .andExpect(jsonPath("$.currencies.RUB.confirmedTotal").doesNotExist())
                 .andExpect(jsonPath("$.currencies.USD.confirmedTotal").value("3"));
-        mvc.perform(get(base + "/operations/" + subject + "/evidence").header("Authorization", header))
+        mvc.perform(get(base + "/operations/" + subject + "/evidence").with(header))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.status").value("CONFLICT"))
                 .andExpect(jsonPath("$.decisions.length()").value(3)).andExpect(jsonPath("$.cancellations.length()").value(1));
         assertThat(jdbc.sql("SELECT amount FROM ledger_cash_movement WHERE operation_id = :id")
@@ -1606,7 +1606,7 @@ class ManualLedgerServiceIntegrationTest {
                 List.of(new Origin(Component.CASH, origin, OriginMode.OBSERVED, "payment", null, null)), Map.of(Component.CASH, rawTime));
         var base = "/api/ledger-accounts/" + account.accountId();
         for (var day : List.of(CASH_DAY.minusDays(1), CASH_DAY, CASH_DAY.plusDays(1))) {
-            var read = mvc.perform(get(base + "/cash").param("asOf", day.toString()).header("Authorization", bearerFor(owner)))
+            var read = mvc.perform(get(base + "/cash").param("asOf", day.toString()).with(sessionFor(owner)))
                     .andExpect(status().isOk());
             if (provedMoscowDay) {
                 if (day.isBefore(CASH_DAY)) read.andExpect(jsonPath("$.currencies.RUB").doesNotExist());
@@ -1618,7 +1618,7 @@ class ManualLedgerServiceIntegrationTest {
             }
             if (!day.isBefore(CASH_DAY)) read.andExpect(jsonPath("$.currencies.USD.confirmedTotal").value("3"));
         }
-        var evidence = mvc.perform(get(base + "/operations/" + op + "/evidence").header("Authorization", bearerFor(owner)))
+        var evidence = mvc.perform(get(base + "/operations/" + op + "/evidence").with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.timing.CASH.time.original").value(dateText))
                 .andExpect(jsonPath("$.timing.CASH.time.granularity").value("DATE_ONLY"))
                 .andExpect(jsonPath("$.timing.CASH.time.role").value("CASH_BOOKING"))
@@ -1644,23 +1644,23 @@ class ManualLedgerServiceIntegrationTest {
                         new Origin(Component.INSTRUMENT, original, OriginMode.DERIVED, "quantity", "fixture:v1", "1")),
                 Map.of(Component.INSTRUMENT, LedgerEffectTime.sourceDate(Role.EXECUTION, sourceDay, "No calendar mapping")));
         var base = "/api/ledger-accounts/" + account.accountId();
-        var position = get(base + "/positions/" + instrument).param("asOf", CASH_DAY.toString()).header("Authorization", bearerFor(owner));
+        var position = get(base + "/positions/" + instrument).param("asOf", CASH_DAY.toString()).with(sessionFor(owner));
         mvc.perform(position).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("DATE_PARTIAL"))
                 .andExpect(jsonPath("$.confirmedQuantity").doesNotExist());
         confirmReplayTrade(account, scope, "independent-execution", true, "2", "20", TRADE_DAY);
         mvc.perform(position).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("DATE_PARTIAL"))
                 .andExpect(jsonPath("$.quantity").doesNotExist()).andExpect(jsonPath("$.confirmedQuantity").value("2"))
                 .andExpect(jsonPath("$.confirmedBasis").doesNotExist());
-        mvc.perform(get(base + "/cash").param("asOf", CASH_DAY.toString()).header("Authorization", bearerFor(owner)))
+        mvc.perform(get(base + "/cash").param("asOf", CASH_DAY.toString()).with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.currencies.RUB.confirmedTotal").value("-30"));
-        mvc.perform(get(base + "/operations/" + op + "/evidence").header("Authorization", bearerFor(owner)))
+        mvc.perform(get(base + "/operations/" + op + "/evidence").with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.timing.INSTRUMENT.time.original").value(sourceDay))
                 .andExpect(jsonPath("$.timing.INSTRUMENT.effectDay").doesNotExist());
 
         confirmReplayTrade(account, scope, "dependent-sale", false, "3", "33", TRADE_DAY.plusDays(1));
         mvc.perform(position).andExpect(status().isOk()).andExpect(jsonPath("$.status").value("DATE_PARTIAL"))
                 .andExpect(jsonPath("$.confirmedQuantity").doesNotExist());
-        mvc.perform(get(base + "/cash").param("asOf", CASH_DAY.toString()).header("Authorization", bearerFor(owner)))
+        mvc.perform(get(base + "/cash").param("asOf", CASH_DAY.toString()).with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.currencies.RUB.confirmedTotal").value("3"));
     }
 

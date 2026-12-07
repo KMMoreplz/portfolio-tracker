@@ -16,7 +16,7 @@ import java.time.OffsetDateTime;
 
 /**
  * Ответ 401 в формате {@link ApiError} вместо редиректа на страницу входа:
- * API защищено токенами, клиент должен увидеть ошибку, а не HTML логина.
+ * API использует серверную сессию, клиент должен увидеть ошибку, а не HTML логина.
  */
 @Component
 public class RestAuthenticationEntryPoint implements AuthenticationEntryPoint {
@@ -30,11 +30,20 @@ public class RestAuthenticationEntryPoint implements AuthenticationEntryPoint {
     @Override
     public void commence(HttpServletRequest request, HttpServletResponse response,
                          AuthenticationException authException) throws IOException {
+        respond(request, response, "Требуется вход через POST /api/auth/login");
+    }
+
+    void loginFailed(HttpServletRequest request, HttpServletResponse response,
+                     AuthenticationException exception) throws IOException {
+        respond(request, response, "Неверный email или пароль");
+    }
+
+    private void respond(HttpServletRequest request, HttpServletResponse response, String message) throws IOException {
         ApiError body = new ApiError(
                 OffsetDateTime.now(),
                 HttpServletResponse.SC_UNAUTHORIZED,
                 "Unauthorized",
-                "Требуется аутентификация: получите токен через POST /api/auth/login",
+                message,
                 request.getRequestURI(),
                 null);
         response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);

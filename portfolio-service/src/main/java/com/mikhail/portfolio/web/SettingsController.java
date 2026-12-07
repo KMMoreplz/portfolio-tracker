@@ -4,7 +4,7 @@ import com.mikhail.portfolio.service.SettingsService;
 import com.mikhail.portfolio.service.TelegramLinkService;
 import jakarta.validation.Valid;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
-import org.springframework.security.oauth2.jwt.Jwt;
+import com.mikhail.portfolio.security.SessionUser;
 import org.springframework.http.CacheControl;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -31,28 +31,28 @@ public class SettingsController {
     }
 
     @GetMapping
-    public SettingsDto get(@AuthenticationPrincipal Jwt jwt) {
-        return settingsService.get(settingsService.requireUser(PortfolioPrincipal.ownerIdentity(jwt)));
+    public SettingsDto get(@AuthenticationPrincipal SessionUser user) {
+        return settingsService.get(settingsService.requireUser(PortfolioPrincipal.ownerIdentity(user)));
     }
 
     @PutMapping
-    public SettingsDto update(@AuthenticationPrincipal Jwt jwt,
+    public SettingsDto update(@AuthenticationPrincipal SessionUser user,
                               @Valid @RequestBody UpdateSettingsRequestDto dto) {
-        return settingsService.update(settingsService.requireUser(PortfolioPrincipal.ownerIdentity(jwt)), dto);
+        return settingsService.update(settingsService.requireUser(PortfolioPrincipal.ownerIdentity(user)), dto);
     }
 
     /** Выдаёт одноразовый код: повторный вызов заменяет прежний код новым. */
     @PostMapping("/telegram/link-code")
-    public ResponseEntity<SettingsDto> generateLinkCode(@AuthenticationPrincipal Jwt jwt) {
-        var user = settingsService.requireUser(PortfolioPrincipal.ownerIdentity(jwt));
+    public ResponseEntity<SettingsDto> generateLinkCode(@AuthenticationPrincipal SessionUser principal) {
+        var user = settingsService.requireUser(PortfolioPrincipal.ownerIdentity(principal));
         var code = telegramLinks.issue(user.getId());
         var dto = new SettingsDto(settingsService.get(user).priceAlertThreshold(), code.code(), code.expiresAt());
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(dto);
     }
 
     @PostMapping("/telegram/confirm")
-    public ResponseEntity<Void> confirm(@AuthenticationPrincipal Jwt jwt, @Valid @RequestBody Confirmation dto) {
-        var user = settingsService.requireUser(PortfolioPrincipal.ownerIdentity(jwt));
+    public ResponseEntity<Void> confirm(@AuthenticationPrincipal SessionUser principal, @Valid @RequestBody Confirmation dto) {
+        var user = settingsService.requireUser(PortfolioPrincipal.ownerIdentity(principal));
         try {
             telegramLinks.confirm(user.getId(), dto.code());
         } catch (com.mikhail.portfolio.error.InvalidLinkCodeException ignored) {

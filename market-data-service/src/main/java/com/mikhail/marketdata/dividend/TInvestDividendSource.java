@@ -1,6 +1,8 @@
 package com.mikhail.marketdata.dividend;
 
 import com.mikhail.common.marketdata.Dividend;
+import com.mikhail.marketdata.cache.MarketCache;
+import com.mikhail.marketdata.cache.MarketCache.Region;
 import com.mikhail.marketdata.config.TInvestProperties;
 import com.mikhail.marketdata.provider.TInvestMarketDataProvider;
 import org.springframework.http.MediaType;
@@ -15,7 +17,7 @@ import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Optional;
+import java.util.Arrays;
 
 /**
  * Дивиденды из T-Invest API: {@code InstrumentsService/GetDividends} по uid
@@ -33,16 +35,18 @@ public class TInvestDividendSource implements DividendSource {
     private final ObjectMapper objectMapper;
     private final TInvestMarketDataProvider marketDataProvider;
     private final TInvestProperties properties;
+    private final MarketCache cache;
 
     public TInvestDividendSource(
             RestClient tInvestRestClient,
             ObjectMapper objectMapper,
             TInvestMarketDataProvider marketDataProvider,
-            TInvestProperties properties) {
+            TInvestProperties properties, MarketCache cache) {
         this.restClient = tInvestRestClient;
         this.objectMapper = objectMapper;
         this.marketDataProvider = marketDataProvider;
         this.properties = properties;
+        this.cache = cache;
     }
 
     @Override
@@ -57,13 +61,21 @@ public class TInvestDividendSource implements DividendSource {
 
     @Override
     public List<Dividend> findDividends(String ticker) {
-        Optional<String> uid = marketDataProvider.findInstrumentUid(ticker);
-        if (uid.isEmpty()) {
-            return List.of();
-        }
-        String requestBody = "{\"instrumentId\":\"" + uid.get() + "\","
+        var info = marketDataProvider.findInstrument(ticker).orElse(null);
+        if (info == null || info.identity().isBond()) return List.of();
+        var to = LocalDate.now(ZoneOffset.UTC).plusYears(1);
+        var key = MarketCache.digest(MarketCache.listing(SOURCE_NAME, info.identity()), ticker, FROM.toString(), to.toString());
+        var cached = cache.get(Region.DIVIDEND, key, cache.ttl(Region.DIVIDEND), Dividend[].class,
+                array -> array.length > 0 && Arrays.stream(array).allMatch(item -> item != null
+                        && ticker.equals(item.ticker()) && SOURCE_NAME.equals(item.source())),
+                () -> load(ticker, info.identity().instrumentUid(), to).toArray(Dividend[]::new));
+        return List.of(cached);
+    }
+
+    private List<Dividend> load(String ticker, String uid, LocalDate to) {
+        String requestBody = "{\"instrumentId\":\"" + uid + "\","
                 + "\"from\":\"" + FROM.atStartOfDay(ZoneOffset.UTC) + "\","
-                + "\"to\":\"" + LocalDate.now(ZoneOffset.UTC).plusYears(1).atStartOfDay(ZoneOffset.UTC) + "\"}";
+                + "\"to\":\"" + to.atStartOfDay(ZoneOffset.UTC) + "\"}";
         String response = restClient.post()
                 .uri(SERVICE_PREFIX + "InstrumentsService/GetDividends")
                 .contentType(MediaType.APPLICATION_JSON)

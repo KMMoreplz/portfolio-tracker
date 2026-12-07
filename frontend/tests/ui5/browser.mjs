@@ -325,7 +325,7 @@ await runBrowser({ routes, demo }, async ({ call, evaluate, save, reload, closed
   await reload("location.pathname === '/calendar' && document.querySelector('main .empty-state-title')?.textContent === 'Нет портфеля'", 'new calendar document with no portfolios')
   await settledFrames()
   const startup = api.slice(offsetReload)
-  assert.deepEqual([...new Set(startup.map(r => r.key))].sort(), ['GET /api/auth/me', 'GET /api/portfolios'])
+  assert.deepEqual([...new Set(startup.map(r => r.key))].sort(), ['GET /api/auth/csrf', 'GET /api/auth/me', 'GET /api/portfolios'])
   const reads = await calendarReads()
   assert.ok(startup.every(entry => reads.some(read => read.marker === entry.marker)), 'Only startup fixtures delivered in new document')
   await expectState('no-portfolio', calendarState(null, { empty: [noPortfolio] }))

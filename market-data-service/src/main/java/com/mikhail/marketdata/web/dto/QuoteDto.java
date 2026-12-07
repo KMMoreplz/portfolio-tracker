@@ -1,29 +1,29 @@
 package com.mikhail.marketdata.web.dto;
 
-import com.mikhail.common.marketdata.Quote;
+import com.mikhail.common.marketdata.BondPrice;
+import com.mikhail.common.marketdata.InstrumentIdentity;
+import com.mikhail.common.marketdata.QuoteFreshness;
+import com.mikhail.common.marketdata.QuoteObservation;
 
 import java.math.BigDecimal;
 import java.time.Instant;
 
-/**
- * Котировка в ответе API.
- *
- * @param cached true — внешние источники недоступны, отдана последняя сохранённая котировка
- */
+/** cached описывает путь доставки, freshness — пригодность рыночного наблюдения. */
 public record QuoteDto(
         String ticker,
         BigDecimal price,
         String currency,
         Instant quotedAt,
         String source,
-        boolean cached
+        boolean cached,
+        Instant capturedAt,
+        QuoteFreshness freshness,
+        InstrumentIdentity instrument,
+        BondPrice bondPrice
 ) {
-
-    public static QuoteDto live(Quote quote) {
-        return new QuoteDto(quote.ticker(), quote.price(), quote.currency(), quote.quotedAt(), quote.source(), false);
-    }
-
-    public static QuoteDto cached(Quote quote) {
-        return new QuoteDto(quote.ticker(), quote.price(), quote.currency(), quote.quotedAt(), quote.source(), true);
+    public static QuoteDto of(QuoteObservation observation, boolean cached, QuoteFreshness freshness) {
+        var quote = observation.quote();
+        return new QuoteDto(quote.ticker(), quote.price(), quote.currency(), quote.quotedAt(), quote.source(),
+                cached, observation.capturedAt(), freshness, quote.instrument(), quote.bondPrice());
     }
 }

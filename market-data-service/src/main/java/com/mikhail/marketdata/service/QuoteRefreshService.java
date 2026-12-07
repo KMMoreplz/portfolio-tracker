@@ -1,12 +1,14 @@
 package com.mikhail.marketdata.service;
 
 import com.mikhail.common.marketdata.Quote;
+import com.mikhail.common.marketdata.QuoteObservation;
+import com.mikhail.marketdata.config.QuoteFreshnessProperties;
 import com.mikhail.marketdata.config.MarketDataProperties;
 import com.mikhail.marketdata.event.PriceChangedEvent;
 import com.mikhail.marketdata.event.PriceEventPublisher;
-import com.mikhail.marketdata.repository.PortfolioPositionTickerRepository;
 import com.mikhail.marketdata.repository.PriceQuoteRepository;
 import com.mikhail.marketdata.repository.TrackedTickerRepository;
+import com.mikhail.marketdata.tracking.TrackedUniverseService;
 import com.mikhail.marketdata.web.dto.RefreshResultDto;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -15,10 +17,8 @@ import org.springframework.stereotype.Service;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.util.ArrayList;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
-import java.util.Set;
 
 /**
  * Плановое и ручное обновление котировок по всем отслеживаемым бумагам:
@@ -32,39 +32,68 @@ public class QuoteRefreshService {
     private static final Logger log = LoggerFactory.getLogger(QuoteRefreshService.class);
 
     private final MarketDataProperties properties;
+    private final QuoteFreshnessProperties freshness;
     private final QuoteService quoteService;
     private final PriceQuoteRepository priceQuoteRepository;
     private final TrackedTickerRepository trackedTickerRepository;
-    private final PortfolioPositionTickerRepository positionTickerRepository;
+    private final TrackedUniverseService trackedUniverse;
     private final PriceEventPublisher priceEventPublisher;
 
     public QuoteRefreshService(
             MarketDataProperties properties,
+            QuoteFreshnessProperties freshness,
             QuoteService quoteService,
             PriceQuoteRepository priceQuoteRepository,
             TrackedTickerRepository trackedTickerRepository,
-            PortfolioPositionTickerRepository positionTickerRepository,
+            TrackedUniverseService trackedUniverse,
             PriceEventPublisher priceEventPublisher) {
         this.properties = properties;
+        this.freshness = freshness;
         this.quoteService = quoteService;
         this.priceQuoteRepository = priceQuoteRepository;
         this.trackedTickerRepository = trackedTickerRepository;
-        this.positionTickerRepository = positionTickerRepository;
+        this.trackedUniverse = trackedUniverse;
         this.priceEventPublisher = priceEventPublisher;
     }
 
     public RefreshResultDto refreshAll() {
+        return refreshAll(trackedUniverse.select());
+    }
+
+    public RefreshResultDto refreshAll(TrackedUniverseService.Selection selection) {
+        var plain = refreshAll(selection.unqualified());
+        var refreshed = new ArrayList<>(plain.refreshed());
+        var failed = new ArrayList<>(plain.failed());
+        var routeResults = new ArrayList<RefreshResultDto.RouteResult>();
+        for (var route : selection.routes()) {
+            boolean observed = false;
+            try {
+                var obs = quoteService.fetchVerifiedQuote(route);
+                if (obs.isPresent() && route.matches(obs.get().quote().source(), obs.get().quote().currency(), obs.get().quote().instrument())) {
+                    store(obs.get(), false);
+                    observed = true;
+                }
+            } catch (RuntimeException unavailable) {
+                log.warn("Не удалось обновить {} через {}: {}", route.ticker(), route.source(), unavailable.getMessage());
+            }
+            (observed ? refreshed : failed).add(route.ticker());
+            routeResults.add(new RefreshResultDto.RouteResult(route, observed));
+        }
+        return new RefreshResultDto(refreshed.stream().distinct().toList(), failed.stream().distinct().toList(), routeResults);
+    }
+
+    public RefreshResultDto refreshAll(List<String> tickers) {
         List<String> refreshed = new ArrayList<>();
         List<String> failed = new ArrayList<>();
-        for (String ticker : trackedTickers()) {
+        for (String ticker : tickers) {
             try {
-                Optional<Quote> quote = quoteService.fetchLiveQuote(ticker);
+                Optional<QuoteObservation> quote = quoteService.fetchLiveQuote(ticker);
                 if (quote.isEmpty()) {
                     failed.add(ticker);
                     log.debug("Котировка {} не получена ни одним источником", ticker);
                     continue;
                 }
-                store(quote.get());
+                store(quote.get(), true);
                 refreshed.add(ticker);
             } catch (RuntimeException exception) {
                 failed.add(ticker);
@@ -75,15 +104,8 @@ public class QuoteRefreshService {
         return new RefreshResultDto(refreshed, failed);
     }
 
-    /** Объединение списка из конфигурации, таблицы отслеживаемых тикеров и позиций портфеля. */
-    public List<String> trackedTickers() {
-        Set<String> tickers = new LinkedHashSet<>();
-        if (properties.tickers() != null) {
-            properties.tickers().forEach(ticker -> tickers.add(ticker.trim().toUpperCase()));
-        }
-        tickers.addAll(trackedTickerRepository.findAll());
-        tickers.addAll(positionTickerRepository.findTickers());
-        return tickers.stream().filter(ticker -> !ticker.isBlank()).sorted().toList();
+    public TrackedUniverseService.Selection trackedSelection() {
+        return trackedUniverse.select();
     }
 
     /** Добавить тикер в отслеживаемые (идемпотентно). */
@@ -96,10 +118,17 @@ public class QuoteRefreshService {
         trackedTickerRepository.delete(ticker);
     }
 
-    private void store(Quote quote) {
-        Optional<Quote> previous = priceQuoteRepository.findLatest(quote.ticker());
-        priceQuoteRepository.insert(quote);
-        previous.filter(last -> last.price().signum() > 0)
+    private void store(QuoteObservation observation, boolean allowVerifiedAliases) {
+        Quote quote = observation.quote();
+        var capturedAt = observation.capturedAt();
+        // Чтение API сохраняет fallback, но не сдвигает базу сравнения оповещений.
+        var previous = priceQuoteRepository.findLatestObservation(quote.ticker(),
+                capturedAt.minus(freshness.maxAge()), capturedAt, true, null, quote, allowVerifiedAliases).map(QuoteObservation::quote);
+        if (previous.filter(last -> last.quotedAt().isAfter(quote.quotedAt())).isPresent()
+                || !priceQuoteRepository.insertObservation(observation, true)) return;
+        quoteService.invalidateQuote(quote.ticker());
+        if (quote.quotedAt().isBefore(capturedAt.minus(freshness.freshFor()))) return;
+        previous.filter(last -> last.currency().equals(quote.currency()))
                 .ifPresent(last -> publishIfSignificant(last, quote));
     }
 

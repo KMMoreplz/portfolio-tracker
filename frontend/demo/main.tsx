@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
+import { request, restoreBrowserSession, signInBrowser, UNAUTHORIZED_EVENT } from '../src/api/client'
 import './style.css'
 
 type Operation = { id: string; kind: string; date: string; quantity: string | null }
@@ -15,7 +16,7 @@ type Position = {
 type Revision = { versionId: string; action: 'CANCEL' | 'REPLACE'; reason: string }
 type History = { originalVersionId: string; revisions: Revision[] }
 type Snapshot = { position: Position; history: History | null; cash: Record<string, string> | null }
-type Session = { token: string; catalog: Catalog }
+type Session = { catalog: Catalog }
 
 const kinds: Record<string, string> = { DEPOSIT: 'Пополнение', BUY: 'Покупка', SELL: 'Продажа' }
 const gaps: Record<string, string> = {
@@ -25,27 +26,18 @@ const gaps: Record<string, string> = {
   INSUFFICIENT_HOLDING_HISTORY: 'Недостаточно истории владения',
 }
 
-async function json<T>(path: string, token?: string, init?: RequestInit): Promise<T> {
-  const headers = new Headers(init?.headers)
-  if (token) headers.set('Authorization', `Bearer ${token}`)
-  if (init?.body) headers.set('Content-Type', 'application/json')
-  const response = await fetch(path, { ...init, headers, cache: 'no-store', credentials: 'omit', redirect: 'error' })
-  if (!response.ok) throw new Error(`Демо-сервис недоступен или отклонил запрос (HTTP ${response.status}).`)
-  return response.json() as Promise<T>
-}
-
 function accountLabel(account: Account) {
   return account.mode === 'MANUAL' ? 'Ручной счёт' : 'Брокерский (синтетический)'
 }
 
 function AccountView({ session, account }: { session: Session; account: Account }) {
-  const { token, catalog } = session
+  const { catalog } = session
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null)
-  const [command, setCommand] = useState<string | null>(null)
+  const [command, setCommand] = useState<{ commandId: string; expectedVersion: string; action: string; reason: string } | null>(null)
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
-  const base = `/api/ledger-accounts/${account.id}`
+  const base = `/ledger-accounts/${account.id}`
   const sale = account.operations.find(op => op.kind === 'SELL')
   const revisionsPath = sale ? `${base}/operations/${sale.id}/revisions` : null
 
@@ -64,9 +56,9 @@ function AccountView({ session, account }: { session: Session; account: Account 
   async function read(signal?: AbortSignal): Promise<Snapshot> {
     const init = { signal }
     const [position, history, cash] = await Promise.all([
-      json<Position>(`${base}/positions/${catalog.instrument!.id}?asOf=${catalog.asOf}`, token, init),
-      revisionsPath ? json<History>(revisionsPath, token, init) : null,
-      account.mode === 'MANUAL' ? json<Record<string, string>>(`/api/ledger-demo/accounts/${account.id}/cash`, token, init) : null,
+      request<Position>(`${base}/positions/${catalog.instrument!.id}?asOf=${catalog.asOf}`, init),
+      revisionsPath ? request<History>(revisionsPath, init) : null,
+      account.mode === 'MANUAL' ? request<Record<string, string>>(`/ledger-demo/accounts/${account.id}/cash`, init) : null,
     ])
     return { position, history, cash }
   }
@@ -74,16 +66,16 @@ function AccountView({ session, account }: { session: Session; account: Account 
   async function cancel() {
     if (!revisionsPath || !snapshot?.history || busy) return
     const retry = command !== null && snapshot.history.revisions.length > 0
-    const body = command ?? JSON.stringify({
+    const body = command ?? {
       commandId: crypto.randomUUID(), expectedVersion: snapshot.history.originalVersionId,
       action: 'CANCEL', reason: 'Учебная отмена продажи',
-    })
+    }
     setCommand(body)
     setBusy(true)
     setError('')
     setMessage('')
     try {
-      const saved = await json<{ versionId: string }>(revisionsPath, token, { method: 'POST', body })
+      const saved = await request<{ versionId: string }>(revisionsPath, { method: 'POST', body })
       const updated = await read()
       setSnapshot(updated)
       if (updated.history?.revisions.some(revision => revision.versionId === saved.versionId)) {
@@ -145,18 +137,30 @@ function App() {
   const [error, setError] = useState('')
   useEffect(() => {
     const abort = new AbortController()
-    async function signIn() {
-      const { accessToken } = await json<{ accessToken: string }>('/api/auth/login', undefined, {
-        method: 'POST', signal: abort.signal,
-        body: JSON.stringify({ email: 'owner@ledger-demo.invalid', password: 'ledger-demo-only' }),
-      })
-      const catalog = await json<Catalog>('/api/ledger-demo', accessToken, { signal: abort.signal })
+    const invalidate = () => {
+      setSession(null)
+      setError('Сессия изменилась или истекла.')
+    }
+    window.addEventListener(UNAUTHORIZED_EVENT, invalidate)
+    async function bootstrap() {
+      if (!await restoreBrowserSession(abort.signal)) {
+        await signInBrowser('owner@ledger-demo.invalid', 'ledger-demo-only', { signal: abort.signal })
+      }
+    }
+    async function load() {
+      // Opening another demo tab must not rotate an already established session.
+      if (navigator.locks) await navigator.locks.request('ledger-demo-sign-in', { signal: abort.signal }, bootstrap)
+      else await bootstrap()
+      const catalog = await request<Catalog>('/ledger-demo', { signal: abort.signal })
       if (abort.signal.aborted) return
       setSelected(catalog.accounts.find(account => account.mode === 'MANUAL')?.id ?? catalog.accounts[0]?.id ?? '')
-      setSession({ token: accessToken, catalog })
+      setSession({ catalog })
     }
-    signIn().catch((failure: Error) => { if (!abort.signal.aborted) setError(failure.message) })
-    return () => abort.abort()
+    load().catch((failure: Error) => { if (!abort.signal.aborted) setError(failure.message) })
+    return () => {
+      abort.abort()
+      window.removeEventListener(UNAUTHORIZED_EVENT, invalidate)
+    }
   }, [])
   const account = session?.catalog.accounts.find(item => item.id === selected)
   return <main>

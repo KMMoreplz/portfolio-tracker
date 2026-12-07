@@ -71,11 +71,11 @@ class MessageFormatterTest {
                 new BigDecimal("55.00"), new BigDecimal("1.80"),
                 new BigDecimal("150.00"),
                 List.of(new PositionValue("SBER", "Сбербанк", new BigDecimal("2000"), "RUB",
-                        new BigDecimal("2.5"), new BigDecimal("64.41"))));
+                        new BigDecimal("2.5"), new BigDecimal("64.41"))), "FRESH");
         PortfolioMetrics second = new PortfolioMetrics(2L, "Второй", "RUB",
                 new BigDecimal("1000.00"), new BigDecimal("900.00"),
                 new BigDecimal("100.00"), new BigDecimal("11.11"),
-                BigDecimal.ZERO, List.of());
+                BigDecimal.ZERO, List.of(), "FRESH");
 
         String text = MessageFormatter.portfolioSummary(List.of(first, second));
 
@@ -85,6 +85,17 @@ class MessageFormatterTest {
                 .contains("«Основной»")
                 .contains("«Второй»")
                 .contains("• SBER — Сбербанк: 2000 RUB (64.41% портфеля)");
+    }
+
+    @Test
+    void portfolioSummaryDoesNotLabelPartialSumsAsTheTotal() {
+        var known = new PortfolioMetrics(1L, "Оценён", "RUB", BigDecimal.TEN, BigDecimal.ONE,
+                BigDecimal.ONE, BigDecimal.TEN, BigDecimal.ZERO, List.of(), "FRESH");
+        var missing = new PortfolioMetrics(2L, "Нет цены", "RUB", null, BigDecimal.ONE,
+                null, null, BigDecimal.ZERO, List.of(), "UNAVAILABLE");
+        assertThat(MessageFormatter.portfolioSummary(List.of(known, missing)))
+                .contains("Стоимость: —", "Результат (P&L): —", "неполная оценка")
+                .doesNotContain("Стоимость: 10 RUB");
     }
 
     @Test

@@ -35,8 +35,8 @@ public class PositionRepository {
     public Position insert(Long portfolioId, String ticker, String instrumentName,
                            BigDecimal quantity, BigDecimal averagePrice, String currency) {
         return jdbcClient.sql("""
-                INSERT INTO position (portfolio_id, ticker, instrument_name, quantity, average_price, currency)
-                VALUES (:portfolioId, :ticker, :instrumentName, :quantity, :averagePrice, :currency)
+                INSERT INTO position (portfolio_id, ticker, instrument_name, quantity, average_price, currency,market_membership_declared)
+                VALUES (:portfolioId, :ticker, :instrumentName, :quantity, :averagePrice, :currency,true)
                 RETURNING %s
                 """.formatted(COLUMNS))
                 .param("portfolioId", portfolioId)
@@ -47,6 +47,14 @@ public class PositionRepository {
                 .param("currency", currency)
                 .query(ROW_MAPPER)
                 .single();
+    }
+
+    public boolean bindListing(long positionId, long listingId) {
+        return jdbcClient.sql("""
+                UPDATE position p SET market_listing_id=l.id, market_membership_declared=true
+                FROM position_market_listing l WHERE p.id=:position AND l.id=:listing
+                AND l.ticker=p.ticker AND l.currency=p.currency
+                """).param("position",positionId).param("listing",listingId).update()==1;
     }
 
     public List<Position> findByPortfolioId(Long portfolioId) {
@@ -89,6 +97,7 @@ public class PositionRepository {
                 SET instrument_name = :instrumentName,
                     quantity = :quantity,
                     average_price = :averagePrice,
+                    market_listing_id = CASE WHEN currency = :currency THEN market_listing_id END,
                     currency = :currency,
                     updated_at = now()
                 WHERE id = :positionId AND portfolio_id = :portfolioId

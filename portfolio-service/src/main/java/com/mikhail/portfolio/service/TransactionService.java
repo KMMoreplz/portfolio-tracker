@@ -24,6 +24,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.OffsetDateTime;
+import java.time.Instant;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -48,31 +49,44 @@ public class TransactionService {
     private final TransactionRepository transactionRepository;
     private final SecurityRepository securityRepository;
     private final DividendEventRepository dividendEventRepository;
-    private final MarketDataProvider marketDataProvider;
+    private final Optional<MarketDataProvider> testMarketDataProvider;
 
     public TransactionService(PortfolioService portfolioService,
                               PositionRepository positionRepository,
                               TransactionRepository transactionRepository,
                               SecurityRepository securityRepository,
                               DividendEventRepository dividendEventRepository,
-                              MarketDataProvider marketDataProvider) {
+                              Optional<MarketDataProvider> testMarketDataProvider) {
         this.portfolioService = portfolioService;
         this.positionRepository = positionRepository;
         this.transactionRepository = transactionRepository;
         this.securityRepository = securityRepository;
         this.dividendEventRepository = dividendEventRepository;
-        this.marketDataProvider = marketDataProvider;
+        this.testMarketDataProvider = testMarketDataProvider;
     }
 
     @Transactional
     public Transaction create(OwnerIdentity owner, Long portfolioId, CreateTransactionRequestDto dto) {
         Portfolio portfolio = portfolioService.lockOwnedPortfolio(owner, portfolioId);
         Resolved resolved = resolve(dto, portfolio);
+        Long listingId = dto.marketListingId();
+        if (listingId != null && (resolved.type() != TransactionType.BUY
+                || resolved.executedAt().toInstant().isAfter(Instant.now())
+                || positionRepository.findByPortfolioIdAndTicker(portfolioId, resolved.ticker()).isPresent())) {
+            throw new InvalidTransactionException("ID листинга допускается только при открытии позиции исполненной покупкой");
+        }
         Transaction transaction = transactionRepository.insert(
                 portfolioId, resolved.type(), resolved.ticker(), resolved.quantity(),
                 resolved.price(), resolved.commission(), resolved.currency(), resolved.executedAt());
         upsertSecurity(transaction, resolved.instrumentName());
         applyEffect(transaction);
+        if (listingId != null) {
+            var position = positionRepository.findByPortfolioIdAndTicker(portfolioId, transaction.ticker()).orElseThrow();
+            if (!positionRepository.bindListing(position.getId(), listingId)) {
+                throw new InvalidTransactionException("Листинг не подтверждён для указанного тикера и валюты");
+            }
+            securityRepository.recordTradeListing(position.getId(), transaction);
+        }
         return transaction;
     }
 
@@ -80,14 +94,25 @@ public class TransactionService {
     @Transactional
     public Transaction update(OwnerIdentity owner, Long portfolioId, Long id, CreateTransactionRequestDto dto) {
         Portfolio portfolio = portfolioService.lockOwnedPortfolio(owner, portfolioId);
+        if (dto.marketListingId() != null) {
+            throw new InvalidTransactionException("ID листинга указывается при создании покупки, не при редактировании");
+        }
         Transaction previous = requireTransaction(portfolioId, id);
-        undoEffect(previous);
         Resolved resolved = resolve(dto, portfolio);
+        boolean sameIdentity = previous.type() == resolved.type() && previous.ticker().equals(resolved.ticker())
+                && previous.currency() == resolved.currency() && previous.executedAt().isEqual(resolved.executedAt());
+        if (!sameIdentity) securityRepository.forgetTradeListing(previous.id());
+        // A price/fee edit can temporarily delete the only position during undo/reapply.
+        var previousListing = sameIdentity && previous.type() == TransactionType.BUY
+                ? securityRepository.currentListingId(portfolioId, previous.ticker()) : Optional.<Long>empty();
+        undoEffect(previous);
         Transaction updated = transactionRepository.update(
                 previous.id(), portfolioId, resolved.type(), resolved.ticker(), resolved.quantity(),
                 resolved.price(), resolved.commission(), resolved.currency(), resolved.executedAt());
         upsertSecurity(updated, resolved.instrumentName());
         applyEffect(updated);
+        previousListing.ifPresent(listing -> positionRepository.findByPortfolioIdAndTicker(portfolioId, updated.ticker())
+                .ifPresent(position -> positionRepository.bindListing(position.getId(), listing)));
         return updated;
     }
 
@@ -231,7 +256,8 @@ public class TransactionService {
 
     /** Тикер попадает в справочник securities при каждой операции; имя берётся из провайдера. */
     private void upsertSecurity(Transaction transaction, String requestedName) {
-        Optional<InstrumentInfo> instrument = marketDataProvider.findInstrument(transaction.ticker());
+        Optional<InstrumentInfo> instrument = testMarketDataProvider.flatMap(
+                provider -> provider.findInstrument(transaction.ticker()));
         String name = instrument.map(InstrumentInfo::name)
                 .orElse(requestedName == null || requestedName.isBlank()
                         ? transaction.ticker()
@@ -241,7 +267,8 @@ public class TransactionService {
     }
 
     private String instrumentName(String ticker) {
-        return marketDataProvider.findInstrument(ticker).map(InstrumentInfo::name).orElse(null);
+        return testMarketDataProvider.flatMap(provider -> provider.findInstrument(ticker))
+                .map(InstrumentInfo::name).orElse(null);
     }
 
     private void requireSameCurrency(Position position, Transaction transaction) {

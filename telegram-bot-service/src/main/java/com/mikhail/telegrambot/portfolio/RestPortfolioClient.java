@@ -196,7 +196,7 @@ public class RestPortfolioClient implements PortfolioClient {
                 nullableDecimal(node, "profit"),
                 nullableDecimal(node, "profitPercent"),
                 nullableDecimal(node, "dividendsReceived"),
-                positions));
+                positions, node.path("valuationStatus").asText(null)));
     }
 
     @Override

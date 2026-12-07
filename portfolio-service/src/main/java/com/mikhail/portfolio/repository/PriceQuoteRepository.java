@@ -8,10 +8,9 @@ import org.springframework.stereotype.Repository;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
-import java.util.Optional;
 
 /**
- * Локальный кэш котировок: хранит цены, по которым считалась оценка портфеля.
+ * Аудит котировок: хранит рыночные цены, по которым считалась оценка портфеля.
  * Ключ (ticker, quoted_at) делает запись идемпотентной при повторных расчётах.
  */
 @Repository
@@ -44,26 +43,12 @@ public class PriceQuoteRepository {
                 .update();
     }
 
-    /** Последняя сохранённая котировка по тикеру. */
-    public Optional<Quote> findLatestByTicker(String ticker) {
+    /** A valuation from an old synthetic profile is never promoted to historical market data. */
+    public List<Quote> findMarketHistoryByTicker(String ticker) {
         return jdbcClient.sql("""
                 SELECT ticker, price, currency, quoted_at, source
                 FROM price_quotes
-                WHERE ticker = :ticker
-                ORDER BY quoted_at DESC
-                LIMIT 1
-                """)
-                .param("ticker", ticker)
-                .query(ROW_MAPPER)
-                .optional();
-    }
-
-    /** Все сохранённые котировки тикера по возрастанию времени — для графика стоимости. */
-    public List<Quote> findByTicker(String ticker) {
-        return jdbcClient.sql("""
-                SELECT ticker, price, currency, quoted_at, source
-                FROM price_quotes
-                WHERE ticker = :ticker
+                WHERE ticker = :ticker AND source <> 'in-memory-stub'
                 ORDER BY quoted_at ASC
                 """)
                 .param("ticker", ticker)

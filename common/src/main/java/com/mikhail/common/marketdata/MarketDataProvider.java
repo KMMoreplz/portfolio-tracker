@@ -18,6 +18,15 @@ public interface MarketDataProvider {
     /** Последняя цена по тикеру; {@link Optional#empty()}, если тикер не найден у источника. */
     Optional<Quote> findQuote(String ticker);
 
+    default Optional<Quote> findQuote(String ticker, String expectedIsin) {
+        return findQuote(ticker).filter(quote -> expectedIsin == null
+                || quote.instrument() != null && expectedIsin.equals(quote.instrument().isin()));
+    }
+
+    default Optional<Quote> findVerifiedQuote(VerifiedListing route) {
+        return findQuote(route.ticker(), route.isin()).filter(q -> route.matches(q.source(),q.currency(),q.instrument()));
+    }
+
     /** Справка по инструменту (наименование, ISIN, валюта, лот); пусто, если не найден. */
     Optional<InstrumentInfo> findInstrument(String ticker);
 
@@ -27,8 +36,13 @@ public interface MarketDataProvider {
     }
 
     /** Исторические дневные свечи за период [from, to] включительно. */
-    default List<QuoteCandle> findDailyCandles(String ticker, LocalDate from, LocalDate to) {
+    default List<QuoteCandle> findDailyCandles(String ticker, String expectedIsin, LocalDate from, LocalDate to) {
         return List.of();
+    }
+
+    default List<QuoteCandle> findVerifiedCandles(VerifiedListing route, LocalDate from, LocalDate to) {
+        return findDailyCandles(route.ticker(),route.isin(),from,to).stream()
+                .filter(p -> route.matches(p.source(),p.currency(),p.instrument())).toList();
     }
 
     /** Котировки для нескольких тикеров; тикеры без данных просто отсутствуют в результате. */

@@ -8,7 +8,7 @@ import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
-import org.springframework.security.oauth2.jwt.Jwt;
+import com.mikhail.portfolio.security.SessionUser;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -39,16 +39,16 @@ public class PositionController {
     }
 
     @GetMapping
-    public List<PositionDto> list(@AuthenticationPrincipal Jwt jwt, @PathVariable Long portfolioId) {
-        return positionService.listByPortfolio(ownerIdentity(jwt), portfolioId).stream().map(PositionDto::from).toList();
+    public List<PositionDto> list(@AuthenticationPrincipal SessionUser user, @PathVariable Long portfolioId) {
+        return positionService.listByPortfolio(ownerIdentity(user), portfolioId).stream().map(PositionDto::from).toList();
     }
 
     @PostMapping
-    public ResponseEntity<PositionDto> add(@AuthenticationPrincipal Jwt jwt, @PathVariable Long portfolioId,
+    public ResponseEntity<PositionDto> add(@AuthenticationPrincipal SessionUser user, @PathVariable Long portfolioId,
                                            @Valid @RequestBody CreatePositionRequestDto dto,
                                            UriComponentsBuilder uriBuilder) {
-        Position created = positionService.add(ownerIdentity(jwt), portfolioId, dto);
-        eventPublisher.publish(NotificationEvent.positionCreated(created, ownerIdentity(jwt).userId()));
+        Position created = positionService.add(ownerIdentity(user), portfolioId, dto);
+        eventPublisher.publish(NotificationEvent.positionCreated(created, ownerIdentity(user).userId()));
         URI location = uriBuilder
                 .path("/api/portfolios/{portfolioId}/positions/{positionId}")
                 .buildAndExpand(portfolioId, created.getId())
@@ -57,22 +57,22 @@ public class PositionController {
     }
 
     @GetMapping("/{positionId}")
-    public PositionDto get(@AuthenticationPrincipal Jwt jwt, @PathVariable Long portfolioId, @PathVariable Long positionId) {
-        return PositionDto.from(positionService.get(ownerIdentity(jwt), portfolioId, positionId));
+    public PositionDto get(@AuthenticationPrincipal SessionUser user, @PathVariable Long portfolioId, @PathVariable Long positionId) {
+        return PositionDto.from(positionService.get(ownerIdentity(user), portfolioId, positionId));
     }
 
     @PutMapping("/{positionId}")
-    public PositionDto update(@AuthenticationPrincipal Jwt jwt, @PathVariable Long portfolioId, @PathVariable Long positionId,
+    public PositionDto update(@AuthenticationPrincipal SessionUser user, @PathVariable Long portfolioId, @PathVariable Long positionId,
                               @Valid @RequestBody UpdatePositionRequestDto dto) {
-        Position updated = positionService.update(ownerIdentity(jwt), portfolioId, positionId, dto);
-        eventPublisher.publish(NotificationEvent.positionUpdated(updated, ownerIdentity(jwt).userId()));
+        Position updated = positionService.update(ownerIdentity(user), portfolioId, positionId, dto);
+        eventPublisher.publish(NotificationEvent.positionUpdated(updated, ownerIdentity(user).userId()));
         return PositionDto.from(updated);
     }
 
     @DeleteMapping("/{positionId}")
     @ResponseStatus(HttpStatus.NO_CONTENT)
-    public void delete(@AuthenticationPrincipal Jwt jwt, @PathVariable Long portfolioId, @PathVariable Long positionId) {
-        Position deleted = positionService.delete(ownerIdentity(jwt), portfolioId, positionId);
-        eventPublisher.publish(NotificationEvent.positionDeleted(deleted, ownerIdentity(jwt).userId()));
+    public void delete(@AuthenticationPrincipal SessionUser user, @PathVariable Long portfolioId, @PathVariable Long positionId) {
+        Position deleted = positionService.delete(ownerIdentity(user), portfolioId, positionId);
+        eventPublisher.publish(NotificationEvent.positionDeleted(deleted, ownerIdentity(user).userId()));
     }
 }
