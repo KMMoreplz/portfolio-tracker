@@ -10,6 +10,12 @@ notifications:
 # market-data-service: котировки, дивиденды и новости для страниц бумаги,
 # дивидендного календаря и графика стоимости. Пустое значение — интеграция выключена.
 app:
+  events:
+    enabled: ${EVENTS_ENABLED:false}
+    bootstrap: ${EVENTS_BOOTSTRAP:}
+    protocol: ${EVENTS_SECURITY_PROTOCOL:PLAINTEXT}
+    mechanism: ${EVENTS_SASL_MECHANISM:}
+    jaas: ${EVENTS_SASL_JAAS:}
   market-data:
     base-url: ${MARKET_DATA_BASE_URL:}
   security:

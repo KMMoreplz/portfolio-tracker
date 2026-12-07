@@ -1,0 +1,16 @@
+# E4 Kafka workload permissions
+
+The bundled `compose.kafka.yml` is an isolated plaintext single-node dev broker, not HA and not a production listener. Production uses an externally provisioned Kafka cluster over `SASL_SSL`; all four apps fail startup if event transport is enabled with another protocol. Provision explicit topics, disable auto-creation and use distinct authenticated principals. Provision topic `DESCRIBE` with the operations shown below and `IdempotentWrite` on Cluster for these idempotent producers. Group permissions are scoped by the exact group. No wildcard Write/Read. See [Kafka 4.1 authorization](https://kafka.apache.org/41/security/authorization-and-acls/). Deny anonymous access. The exact SASL plugin/trust setup belongs to the actual deployment. The standard prod overlay leaves events off until `PORTFOLIO_EVENTS_ENABLED`, `MARKET_EVENTS_ENABLED` and `BOT_EVENTS_ENABLED` are enabled with their own `*_EVENTS_BOOTSTRAP`, `*_EVENTS_SASL_MECHANISM` and `*_EVENTS_SASL_JAAS`. The dedicated broker service uses `docker-compose.kafka-prod.yml`, profile `events-prod` and a separately provisioned database; see `broker-db-bootstrap.sql`. For market refresh, obtain a valid complete snapshot under the approved map before moving from `legacy` to `snapshot`; `PORTFOLIO_TRACKING_*` and `MARKET_TRACKING_*` configure the existing snapshot route.
+
+| Principal | Kafka read / consumer group | Kafka write |
+| --- | --- | --- |
+| broker-sync | `broker-import-ack.v1` / `broker-sync-ack-v1` | `broker-operation-observed.v1`, `broker-import-progress.v1`, `broker-import-conflict.v1`, `broker-import-ack.v1.dlq` |
+| portfolio | `broker-operation-observed.v1`, `broker-import-progress.v1`, `broker-import-conflict.v1` / `portfolio-import-v1` | `tracked-instruments-changed.v1`, `broker-import-ack.v1`, `broker-operation-observed.v1.dlq`, `broker-import-progress.v1.dlq`, `broker-import-conflict.v1.dlq`, `payout-candidate.v1` |
+| market | `tracked-instruments-changed.v1` / `market-tracking-v1` | `tracked-instruments-changed.v1.dlq` |
+| telegram | `payout-candidate.v1` / `telegram-payout-v1` | `payout-candidate.v1.dlq` |
+
+`portfolio-changed.v1` and `price-changed.v1` were roadmap suggestions, not activated routes: accepted policy has no trade or price Telegram notifications.
+
+`configure-acls.sh --plan` prints the exact literal grants without connecting; `--apply` requires a separately approved administrative client config. Apply only to a cluster with authorization enabled and no broader pre-existing grants; the script adds grants but does not revoke or validate existing ones.
+
+DLQ records only identify a source topic/partition/offset, avoiding disclosure of original payload. A restricted service operator can review the original and decide whether to restart the fenced run or replay a verified event with exactly its original event ID. A parked publisher row is a barrier for the same topic/key. After diagnosing and correcting the cause, reset only its attempt metadata in a transaction, never change event ID/key/digest. Do not mark a parked event published to unblock a key. Configure metrics on pending/dead row counts and oldest age; Kafka offsets report delivery, not reconciled accounting.

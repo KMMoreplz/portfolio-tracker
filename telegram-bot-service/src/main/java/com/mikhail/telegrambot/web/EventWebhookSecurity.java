@@ -30,7 +30,7 @@ class EventWebhookSecurity implements WebMvcConfigurer {
 
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
-        registry.addInterceptor(requireKey(portfolioKey)).addPathPatterns("/api/events");
+        registry.addInterceptor(requireKey(portfolioKey)).addPathPatterns("/api/events", "/api/events/payout");
         registry.addInterceptor(requireKey(marketKey)).addPathPatterns("/api/events/price");
     }
 

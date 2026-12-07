@@ -36,6 +36,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.time.Duration;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
@@ -78,6 +79,8 @@ class PortfolioTrackingCutoverIntegrationTest {
     private static final HttpServer STUB = stub();
     private static final String ORIGIN = "http://127.0.0.1:" + STUB.getAddress().getPort();
 
+    @Container static final org.testcontainers.kafka.KafkaContainer KAFKA = new org.testcontainers.kafka.KafkaContainer("apache/kafka:4.1.2");
+
     @Container static final PostgreSQLContainer<?> POSTGRES = new PostgreSQLContainer<>("postgres:17-alpine")
             .withInitScript("portfolio-cutover-roles.sql");
 
@@ -99,6 +102,7 @@ class PortfolioTrackingCutoverIntegrationTest {
     @Autowired JdbcClient jdbc;
     @Autowired TransactionTemplate tx;
     @Autowired PortfolioTrackingShadowPoller poller;
+    @Autowired TrackingKafkaInbox inbox;
     @Autowired TrackedUniverseService trackedUniverse;
     @Autowired ObjectMapper json;
     @Autowired MarketDataProperties marketProperties;
@@ -163,7 +167,7 @@ class PortfolioTrackingCutoverIntegrationTest {
         });
 
         // The coverage belongs to the stored routes, including when another poller publishes them.
-        var peer = new PortfolioTrackingShadowPoller(json, new PortfolioTrackingStore(jdbc, json),
+        var peer = new PortfolioTrackingShadowPoller(json, new PortfolioTrackingStore(jdbc, json), inbox,
                 ORIGIN, KEY, EPOCH, "PT1M", "fixture-r1");
         PAGE.set(page(7, Instant.now().minusSeconds(1), key("17"), key("18"))
                 .replace("\"unboundCount\":0", "\"unboundCount\":2"));
@@ -190,7 +194,7 @@ class PortfolioTrackingCutoverIntegrationTest {
         asRuntime(poller::poll);
         asRuntime(() -> universe("stale", "CFG", "MANUAL", "MAPPED"));
         PAGE.set(null);
-        var restarted = new PortfolioTrackingShadowPoller(json, new PortfolioTrackingStore(jdbc, json),
+        var restarted = new PortfolioTrackingShadowPoller(json, new PortfolioTrackingStore(jdbc, json), inbox,
                 ORIGIN, KEY, EPOCH, "PT1M", "fixture-r1");
         asRuntime(restarted::poll);
         asRuntime(() -> {
@@ -205,6 +209,34 @@ class PortfolioTrackingCutoverIntegrationTest {
         PAGE.set(page(8, Instant.now().minusSeconds(1)));
         asRuntime(poller::poll);
         asRuntime(() -> universe("fresh", "CFG", "MANUAL"));
+
+        var eventId = UUID.randomUUID();
+        var event = new com.mikhail.common.events.TrackedInstrumentsChangedV1(1,eventId,NS,EPOCH,9,UUID.randomUUID(),
+                "live",Instant.now(),"a".repeat(64));
+        var entry=new org.apache.kafka.clients.consumer.ConsumerRecord<>(com.mikhail.common.events.TrackedInstrumentsChangedV1.TOPIC,
+                0,0L,event.partitionKey(),json.writeValueAsString(event));
+        entry.headers().add("event-id",eventId.toString().getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        var topic=com.mikhail.common.events.TrackedInstrumentsChangedV1.TOPIC;
+        var bootstrap=KAFKA.getBootstrapServers();
+        try (var admin=org.apache.kafka.clients.admin.Admin.create(java.util.Map.of("bootstrap.servers",bootstrap))) {
+            admin.createTopics(List.of(new org.apache.kafka.clients.admin.NewTopic(topic,1,(short) 1)))
+                    .all().get(15,java.util.concurrent.TimeUnit.SECONDS);
+        }
+        var connection=new com.mikhail.events.KafkaConnection(bootstrap,"PLAINTEXT","","",false);
+        try (var sender=connection.producer();
+             var receiver=new com.mikhail.events.KafkaInboxPoller(connection,"market-integration-fixture",List.of(topic),sender,inbox::record)) {
+            sender.send(new com.mikhail.events.Outbox.Event(eventId,topic,event.partitionKey(),9,entry.value()));
+            long deadline=System.nanoTime()+Duration.ofSeconds(18).toNanos();
+            while (inbox.required(EPOCH)<9 && System.nanoTime()<deadline) receiver.once();
+        }
+        asRuntime(() -> {
+            assertEquals(com.mikhail.events.KafkaInboxPoller.Disposition.APPLIED,inbox.record(entry));
+            assertEquals(9,inbox.required(EPOCH));
+            universe("stale", "CFG", "MANUAL");
+        });
+        PAGE.set(page(9, Instant.now().minusMillis(10), key("17")));
+        asRuntime(poller::reconcileIfBehind);
+        asRuntime(() -> universe("fresh", "CFG", "MANUAL", "MAPPED"));
     }
 
     private String key(String id) {

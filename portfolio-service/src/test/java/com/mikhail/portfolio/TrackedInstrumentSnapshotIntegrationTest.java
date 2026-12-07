@@ -1,10 +1,13 @@
 package com.mikhail.portfolio;
 
+import jakarta.servlet.ServletException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.postgresql.util.PSQLException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.dao.DataAccessException;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.ActiveProfiles;
@@ -12,6 +15,7 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.context.WebApplicationContext;
 import org.testcontainers.containers.PostgreSQLContainer;
@@ -26,6 +30,7 @@ import java.security.MessageDigest;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -212,6 +217,164 @@ class TrackedInstrumentSnapshotIntegrationTest {
             return result;
         }));
         assertEquals("42501", assertInstanceOf(SQLException.class, denied.getMostSpecificCause()).getSQLState());
+    }
+
+    @Test
+    void committedRevisionProducesOneVersionedSignalWithoutPrivateData() throws Exception {
+        var baseline = read();
+        long portfolio = portfolio();
+        security("OUTBOXONE", "RUB");
+        position(portfolio, "OUTBOXONE", "RUB");
+
+        var snapshot = transaction.execute(status -> {
+            jdbc.sql("SET LOCAL ROLE portfolio_runtime").update();
+            assertEquals("portfolio_runtime", jdbc.sql("SELECT current_user").query(String.class).single());
+            return readUnchecked();
+        });
+        long sequence = snapshot.path("throughSeq").longValue();
+        assertEquals(baseline.path("throughSeq").longValue() + 1, sequence);
+        var events = outbox(sequence);
+        assertEquals(1, events.size(), "a committed revision must have exactly one durable signal");
+        var signal = events.getFirst();
+        assertEquals("tracked-instruments-changed.v1", signal.topic());
+        assertEquals("portfolio-verified-listings-v2:" + snapshot.path("epoch").asText(), signal.key());
+        var payload = json.readTree(signal.payload());
+        assertEquals(9, payload.size());
+        assertEquals(1, payload.path("schemaVersion").intValue());
+        assertEquals(signal.id().toString(), payload.path("eventId").asText());
+        assertEquals(snapshot.path("namespace"), payload.path("namespace"));
+        assertEquals(snapshot.path("epoch"), payload.path("epoch"));
+        assertEquals(snapshot.path("throughSeq"), payload.path("throughSeq"));
+        assertEquals(snapshot.path("snapshotId"), payload.path("correlationId"));
+        assertEquals("live", payload.path("mode").asText());
+        assertEquals(Instant.parse(snapshot.path("confirmedAsOf").asText()),
+                Instant.parse(payload.path("confirmedAsOf").asText()));
+        assertEquals(snapshot.path("setDigest"), payload.path("setDigest"));
+
+        assertEquals(sequence, read().path("throughSeq").longValue());
+        assertEquals(List.of(signal), outbox(sequence));
+
+        long unresolved = portfolio();
+        position(unresolved, "OUTBOXUNKNOWN", "RUB");
+        http.perform(get(PATH).header(HEADER, KEY)).andExpect(status().isServiceUnavailable());
+        assertEquals(sequence, persistedSequence());
+        assertTrue(outbox(sequence + 1).isEmpty());
+    }
+
+    @Test
+    void rollingBackConfirmedRevisionAlsoRollsBackItsOutboxSignal() throws Exception {
+        long prior = read().path("throughSeq").longValue();
+        long portfolio = portfolio();
+        security("OUTBOXROLLBACK", "RUB");
+        position(portfolio, "OUTBOXROLLBACK", "RUB");
+        var independent = new TransactionTemplate(transaction.getTransactionManager());
+        independent.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+
+        transaction.executeWithoutResult(status -> {
+            var snapshot = readUnchecked();
+            assertEquals(prior + 1, snapshot.path("throughSeq").longValue());
+            assertEquals(prior + 1, persistedSequence());
+            assertEquals(1, outbox(prior + 1).size());
+            independent.executeWithoutResult(reader -> {
+                assertEquals(prior, persistedSequence());
+                assertTrue(outbox(prior + 1).isEmpty());
+            });
+            status.setRollbackOnly();
+        });
+        assertEquals(prior, persistedSequence());
+        assertTrue(outbox(prior + 1).isEmpty());
+        assertEquals(prior + 1, read().path("throughSeq").longValue());
+        assertEquals(1, outbox(prior + 1).size());
+    }
+
+    @Test
+    void failedInsertDoesNotAdvanceTheCommittedVersion() throws Exception {
+        var baseline = read();
+        long prior = baseline.path("throughSeq").longValue();
+        long portfolio = portfolio();
+        security("OUTBOXCOLLISION", "RUB");
+        position(portfolio, "OUTBOXCOLLISION", "RUB");
+
+        // The uniqueness constraint fails only at the outbox insert, after the version update.
+        var previous = outbox(prior).getFirst();
+        UUID collision = UUID.randomUUID();
+        jdbc.sql("""
+                INSERT INTO portfolio_outbox (event_id, topic, partition_key, aggregate_sequence, payload)
+                VALUES (:id, :topic, :key, :sequence, 'fixture')
+                """).param("id", collision).param("topic", previous.topic()).param("key", previous.key())
+                .param("sequence", prior + 1).update();
+        var failure = assertThrows(ServletException.class, this::read);
+        var duplicate = assertInstanceOf(DuplicateKeyException.class, failure.getCause());
+        var sql = assertInstanceOf(PSQLException.class, duplicate.getMostSpecificCause());
+        assertEquals("23505", sql.getSQLState());
+        assertEquals("portfolio_outbox_topic_key_sequence", sql.getServerErrorMessage().getConstraint());
+        assertEquals(prior, persistedSequence());
+        assertEquals(collision, outbox(prior + 1).getFirst().id());
+
+        jdbc.sql("DELETE FROM portfolio_outbox WHERE event_id = :id").param("id", collision).update();
+        assertEquals(prior + 1, read().path("throughSeq").longValue());
+        var events = outbox(prior + 1);
+        assertEquals(1, events.size());
+        assertNotEquals(collision, events.getFirst().id());
+    }
+
+    @Test
+    void firstSnapshotIsBootstrapAndOutboxPermissionsProtectTheSignal() throws Exception {
+        // Reset only the proof fixture, to exercise first confirmation independently of test order.
+        jdbc.sql("DELETE FROM portfolio_outbox").update();
+        jdbc.sql("""
+                UPDATE legacy_tracked_snapshot_version
+                SET epoch = NULL, through_seq = 0, set_digest = NULL, last_confirmed_at = NULL
+                """).update();
+
+        var empty = read();
+        assertEquals(0, empty.path("totalCount").intValue());
+        assertEquals(1, empty.path("throughSeq").longValue());
+        var signals = outbox(1);
+        assertEquals(1, signals.size());
+        assertEquals("bootstrap", json.readTree(signals.getFirst().payload()).path("mode").asText());
+
+        assertDenied("SET LOCAL ROLE market_runtime", "market_runtime",
+                () -> jdbc.sql("SELECT event_id FROM portfolio_outbox").query(UUID.class).list());
+        assertDenied("SET LOCAL ROLE portfolio_runtime", "portfolio_runtime",
+                () -> jdbc.sql("UPDATE portfolio_outbox SET payload = '{}'").update());
+        assertEquals(signals, outbox(1));
+    }
+
+    private void assertDenied(String setRoleSql, String role, Runnable attempt) {
+        var denied = assertThrows(DataAccessException.class, () -> transaction.executeWithoutResult(status -> {
+            jdbc.sql(setRoleSql).update();
+            assertEquals(role, jdbc.sql("SELECT current_user").query(String.class).single());
+            try {
+                attempt.run();
+            } finally {
+                status.setRollbackOnly();
+            }
+        }));
+        assertEquals("42501", assertInstanceOf(SQLException.class, denied.getMostSpecificCause()).getSQLState());
+    }
+
+    private record OutboxRow(UUID id, String topic, String key, String payload) {}
+
+    private List<OutboxRow> outbox(long sequence) {
+        assertTrue(jdbc.sql("SELECT to_regclass('public.portfolio_outbox') IS NOT NULL").query(Boolean.class).single(),
+                "confirmed tracked revisions need a durable portfolio_outbox");
+        return jdbc.sql("SELECT event_id, topic, partition_key, payload FROM portfolio_outbox WHERE aggregate_sequence = :sequence")
+                .param("sequence", sequence)
+                .query((rs, row) -> new OutboxRow(rs.getObject("event_id", UUID.class), rs.getString("topic"),
+                        rs.getString("partition_key"), rs.getString("payload"))).list();
+    }
+
+    private long persistedSequence() {
+        return jdbc.sql("SELECT through_seq FROM legacy_tracked_snapshot_version").query(Long.class).single();
+    }
+
+    private JsonNode readUnchecked() {
+        try {
+            return read();
+        } catch (Exception e) {
+            throw new AssertionError("snapshot request failed", e);
+        }
     }
 
     private JsonNode read() throws Exception {

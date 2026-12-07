@@ -1,0 +1,10 @@
+spring:
+  datasource:
+    url: ${BROKER_DB_URL}
+    username: broker_runtime
+    password: ${BROKER_DB_RUNTIME_PASSWORD}
+  flyway:
+    user: broker_migrator
+    password: ${BROKER_DB_MIGRATOR_PASSWORD}
+    locations: classpath:db/broker/migration,classpath:db/broker/roles
+    create-schemas: false

@@ -6,3 +6,9 @@ frontend/dist
 *.log
 NOTES.md
 .env
+.env.*
+!.env.example
+.hermes
+stuff
+scratch
+AGENTS.md

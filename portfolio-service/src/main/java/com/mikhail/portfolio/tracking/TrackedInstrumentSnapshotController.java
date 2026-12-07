@@ -58,7 +58,7 @@ public class TrackedInstrumentSnapshotController {
         return ResponseEntity.status(status).cacheControl(CacheControl.noStore()).build();
     }
 
-    private static UUID parseEpoch(String value) {
+    static UUID parseEpoch(String value) {
         try {
             var id = UUID.fromString(value);
             return id.toString().equals(value) ? id : null;

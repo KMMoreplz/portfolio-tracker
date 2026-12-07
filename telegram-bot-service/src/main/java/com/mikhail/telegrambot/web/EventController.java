@@ -11,6 +11,15 @@ import org.springframework.web.bind.annotation.RestController;
 @RestController
 @RequestMapping("/api/events")
 public class EventController {
+    private final com.mikhail.telegrambot.notification.PayoutCandidateInbox payouts;
+
+    public EventController(com.mikhail.telegrambot.notification.PayoutCandidateInbox payouts) { this.payouts=payouts; }
+
+    @PostMapping("/payout")
+    public ResponseEntity<DeliveryResultDto> receivePayout(@RequestBody com.mikhail.common.events.PayoutCandidateV1 candidate) {
+        return payouts.accept(candidate)==com.mikhail.events.KafkaInboxPoller.Disposition.APPLIED
+                ? acceptedWithoutDelivery() : ResponseEntity.status(422).build();
+    }
     @PostMapping
     public ResponseEntity<DeliveryResultDto> receive(@Valid @RequestBody EventRequestDto dto) {
         return acceptedWithoutDelivery();

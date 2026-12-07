@@ -31,7 +31,12 @@ final class PortfolioTrackingShadowReader {
 
     PortfolioTrackingShadowReader(RestClient.Builder builder, ObjectMapper json, URI origin, String key,
                                   PortfolioInstrumentProjection projection, Clock clock) {
-        requireOrigin(origin);
+        this(builder,json,origin,key,projection,clock,false);
+    }
+
+    PortfolioTrackingShadowReader(RestClient.Builder builder,ObjectMapper json,URI origin,String key,
+                                 PortfolioInstrumentProjection projection,Clock clock,boolean localCompose) {
+        requireOrigin(origin,localCompose);
         if (key == null || !key.matches("pt-market-tracked-[A-Za-z0-9_-]{32,}")) {
             throw new IllegalArgumentException("Invalid tracked:read workload key configuration");
         }
@@ -102,10 +107,12 @@ final class PortfolioTrackingShadowReader {
         return id;
     }
 
-    private static void requireOrigin(URI uri) {
+    private static void requireOrigin(URI uri, boolean localCompose) {
         boolean secure = "https".equalsIgnoreCase(uri.getScheme());
         boolean loopback = "http".equalsIgnoreCase(uri.getScheme()) && "127.0.0.1".equals(uri.getHost());
-        if (!(secure || loopback) || uri.getHost() == null || uri.getUserInfo() != null || uri.getQuery() != null
+        boolean localService = localCompose && "http".equalsIgnoreCase(uri.getScheme())
+                && "portfolio-service".equals(uri.getHost()) && uri.getPort()==8080;
+        if (!(secure || loopback || localService) || uri.getHost() == null || uri.getUserInfo() != null || uri.getQuery() != null
                 || uri.getFragment() != null || !(uri.getPath().isEmpty() || "/".equals(uri.getPath()))) {
             throw new IllegalArgumentException("Tracked snapshot origin must be HTTPS or test-only IPv4 loopback HTTP");
         }

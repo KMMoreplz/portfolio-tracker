@@ -1413,6 +1413,50 @@ class ManualLedgerServiceIntegrationTest {
         verifyNoInteractions(publisher);
     }
 
+    @Test
+    void deliveredEvidenceRequiresLocalAdjudicationAndBootstrapCannotQueuePayout() {
+        verifyDeliveredDividend("bootstrap", false);
+        verifyDeliveredDividend("live", true);
+    }
+
+    @Autowired private com.mikhail.portfolio.events.BrokerImportInbox importInbox;
+
+    private void verifyDeliveredDividend(String mode, boolean expectedNotice) {
+        var scope = new Scope("fixture", Environment.SANDBOX, "delivery-" + mode);
+        var account = seedBoundBrokerAccount(scope);
+        jdbc.sql("""
+                INSERT INTO telegram_binding(user_id,chat_id,proof_fingerprint,generation,grant_fingerprint,expires_at)
+                VALUES (:owner,:owner,'fixture',:generation,:grant,statement_timestamp()+interval '1 hour')
+                ON CONFLICT (user_id) DO NOTHING
+                """).param("owner",owner).param("generation",UUID.randomUUID()).param("grant",UUID.randomUUID().toString()).update();
+        var ref=new ExternalRef("CASH_MOVEMENT","notice-"+mode);
+        var raw=evidenceObservation(account,scope,ref,Optional.of(new OriginalPayment("USD","5")));
+        var evidence=new Evidence(UUID.randomUUID(),raw,"fixture confirmed dividend",List.of(ref));
+        var fact=new BrokerLedgerService.Dividend(cash("USD","5",CASH_DAY),Optional.empty());
+        var origins=List.of(new Origin(Component.CASH,raw,OriginMode.OBSERVED,"payment",null,null));
+        var run=UUID.randomUUID();
+        var context=com.mikhail.events.Inbox.hash("fixture-"+mode);
+        assertThat(importInbox.authorize(owner,account.accountId(),run,1,context,mode)).isTrue();
+        assertThat(importInbox.confirmDelivered(owner,account.accountId(),run,1,evidence,fact,origins,java.util.Map.of(),true,true)).isEmpty();
+        var digest=jdbc.sql("SELECT encode(sha256(payload),'hex') FROM ledger_broker_observation WHERE id=:id")
+                .param("id",raw).query(String.class).single();
+        var refs=List.of(new com.mikhail.common.events.BrokerImportV1.Observation(raw,digest));
+        var page=new com.mikhail.common.events.BrokerImportV1(1,UUID.randomUUID(),account.accountId(),run,1,run,context,mode,
+                1,null,com.mikhail.events.ImportDigests.page(context,1,null,true,refs),refs,true,false,List.of());
+        var entry=new org.apache.kafka.clients.consumer.ConsumerRecord<>(com.mikhail.common.events.BrokerImportV1.PAGE,
+                0,0L,page.key(),new tools.jackson.databind.ObjectMapper().writeValueAsString(page));
+        entry.headers().add("event-id",page.eventId().toString().getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+        assertThat(importInbox.record(entry)).isEqualTo(com.mikhail.events.KafkaInboxPoller.Disposition.APPLIED);
+        assertThat(operationCount(account.ledgerId())).isZero();
+        var operation=importInbox.confirmDelivered(owner,account.accountId(),run,1,evidence,fact,origins,java.util.Map.of(),true,true).orElseThrow();
+        assertThat(importInbox.confirmDelivered(owner,account.accountId(),run,1,evidence,fact,origins,java.util.Map.of(),true,true)).contains(operation);
+        assertThat(operationCount(account.ledgerId())).isEqualTo(1);
+        assertThat(jdbc.sql("SELECT count(*) FROM payout_notification_candidate WHERE effect_id=:id")
+                .param("id",operation).query(Integer.class).single()).isEqualTo(expectedNotice ? 1 : 0);
+        assertThat(brokerLedger.confirmedCash(owner,account.accountId(),CASH_DAY)).hasEntrySatisfying("USD",
+                balance -> assertThat(balance).isEqualByComparingTo("5"));
+    }
+
     private UUID cancellationObservation(ManualLedgerService.Account account, Scope scope, ExternalRef ref) {
         return observations.append(owner, account.accountId(), scope, new Input("fixture", "statement", "CANCELED",
                 "2026-11-28", "fixture-binary", new byte[]{9}, Optional.empty(), java.util.Set.of(ref)));

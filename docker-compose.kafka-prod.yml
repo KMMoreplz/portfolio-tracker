@@ -1,0 +1,18 @@
+# Opt-in external Kafka and separately provisioned PostgreSQL for broker-sync.
+services:
+  broker-sync-service:
+    profiles: [events-prod]
+    build:
+      context: .
+      dockerfile: broker-sync-service/Dockerfile
+    networks: [backend]
+    environment:
+      SPRING_PROFILES_ACTIVE: prod
+      BROKER_DB_URL: ${BROKER_DB_URL:?dedicated broker database required}
+      BROKER_DB_RUNTIME_PASSWORD: ${BROKER_DB_RUNTIME_PASSWORD:?broker runtime password required}
+      BROKER_DB_MIGRATOR_PASSWORD: ${BROKER_DB_MIGRATOR_PASSWORD:?broker migrator password required}
+      EVENTS_ENABLED: 'true'
+      EVENTS_BOOTSTRAP: ${BROKER_EVENTS_BOOTSTRAP:?authenticated Kafka required}
+      EVENTS_SECURITY_PROTOCOL: SASL_SSL
+      EVENTS_SASL_MECHANISM: ${BROKER_EVENTS_SASL_MECHANISM:-SCRAM-SHA-512}
+      EVENTS_SASL_JAAS: ${BROKER_EVENTS_SASL_JAAS:?broker workload identity required}

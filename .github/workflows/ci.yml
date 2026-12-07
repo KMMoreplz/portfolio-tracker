@@ -53,11 +53,15 @@ jobs:
           # The PostgreSQL suites are named *Test, so they currently run in Surefire.
           required = {
               'common': (),
+              'event-transport': (),
+              'broker-sync-service': ('com.mikhail.brokersync.BrokerStagingRecoveryTest',),
               'portfolio-service': (
                   'com.mikhail.portfolio.AuthApiIntegrationTest',
                   'com.mikhail.portfolio.BotAuthorizationIntegrationTest',
                   'com.mikhail.portfolio.MarketDataIntegrationTest',
                   'com.mikhail.portfolio.TrackedInstrumentSnapshotIntegrationTest',
+                  'com.mikhail.portfolio.events.KafkaDeliveryIntegrationTest',
+                  'com.mikhail.portfolio.TrackedInstrumentsRecoveryTest',
                   'com.mikhail.portfolio.MetricsApiIntegrationTest',
                   'com.mikhail.portfolio.OwnershipApiIntegrationTest',
                   'com.mikhail.portfolio.PortfolioApiIntegrationTest',
