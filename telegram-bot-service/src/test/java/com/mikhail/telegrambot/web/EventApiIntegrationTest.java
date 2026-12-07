@@ -70,6 +70,58 @@ class EventApiIntegrationTest {
     @Autowired
     private RecordingTelegramGateway gateway;
 
+    @Autowired private com.mikhail.telegrambot.notification.PayoutCandidateInbox payouts;
+    @Autowired private org.springframework.jdbc.core.simple.JdbcClient jdbc;
+    @Autowired private tools.jackson.databind.ObjectMapper json;
+    @Autowired private com.mikhail.telegrambot.notification.PayoutDelivery delivery;
+
+    @Test
+    void payoutDispatchRechecksAuthorityAndNeverRepeatsAnExternalAttempt() {
+        var link = link();
+        bindingService.bind(100L,link);
+        var owner=link.userId();
+        var expired=new com.mikhail.common.events.PayoutCandidateV1(1,java.util.UUID.randomUUID(),owner,java.util.UUID.randomUUID(),"dividend","live");
+        var live=new com.mikhail.common.events.PayoutCandidateV1(1,java.util.UUID.randomUUID(),owner,java.util.UUID.randomUUID(),"coupon","live");
+        payouts.accept(expired);
+        portfolioClient.tokenExpired=true;
+        delivery.tick();
+        assertThat(payoutOutcome(expired.effectId())).isEqualTo("suppressed");
+        portfolioClient.tokenExpired=false;
+        payouts.accept(live);
+        portfolioClient.unavailable=true;
+        delivery.tick();
+        assertThat(payoutOutcome(live.effectId())).isEmpty();
+        portfolioClient.unavailable=false;
+        delivery.tick();
+        delivery.tick();
+        assertThat(payoutOutcome(live.effectId())).isEqualTo("accepted");
+        assertThat(gateway.messages()).hasSize(1);
+    }
+
+    private String payoutOutcome(java.util.UUID effect) {
+        return jdbc.sql("SELECT outcome FROM payout_delivery_result WHERE effect_id=:id").param("id",effect)
+                .query(String.class).optional().orElse("");
+    }
+
+    @Test
+    void payoutRoutesShareDeduplicationAndNeverQueueBootstrapOrReplay() throws Exception {
+        var owner=901L;
+        var live=new com.mikhail.common.events.PayoutCandidateV1(1,java.util.UUID.randomUUID(),owner,java.util.UUID.randomUUID(),"coupon","live");
+        var history=new com.mikhail.common.events.PayoutCandidateV1(1,java.util.UUID.randomUUID(),owner,java.util.UUID.randomUUID(),"dividend","bootstrap");
+        var replay=new com.mikhail.common.events.PayoutCandidateV1(1,java.util.UUID.randomUUID(),owner,java.util.UUID.randomUUID(),"dividend","replay");
+        for (var candidate:java.util.List.of(history,replay,live,live)) {
+            var entry=new org.apache.kafka.clients.consumer.ConsumerRecord<>(com.mikhail.common.events.PayoutCandidateV1.TOPIC,
+                    0,0L,candidate.key(),json.writeValueAsString(candidate));
+            entry.headers().add("event-id",candidate.eventId().toString().getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            assertThat(payouts.kafka(entry)).isEqualTo(com.mikhail.events.KafkaInboxPoller.Disposition.APPLIED);
+            mockMvc.perform(post("/api/events/payout").header("X-Service-Key",PORTFOLIO_KEY)
+                    .contentType(MediaType.APPLICATION_JSON).content(json.writeValueAsString(candidate))).andExpect(status().isAccepted());
+        }
+        assertThat(jdbc.sql("SELECT effect_id FROM payout_candidates WHERE owner_id=:owner").param("owner",owner)
+                .query(java.util.UUID.class).list()).containsExactly(live.effectId());
+        assertThat(gateway.messages()).isEmpty();
+    }
+
     @BeforeEach
     void setUp() {
         gateway.clear();

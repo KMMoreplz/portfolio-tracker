@@ -1,6 +1,7 @@
 package com.mikhail.portfolio.ledger;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.mikhail.portfolio.events.PayoutCandidateOutbox;
 import com.mikhail.portfolio.ledger.BrokerLedgerObservationStore.ExternalRef;
 import com.mikhail.portfolio.ledger.ManualLedgerService.BondTrade;
 import com.mikhail.portfolio.ledger.ManualLedgerService.Cash;
@@ -41,15 +42,18 @@ public class BrokerLedgerService {
     private final LedgerReplayRepository replay;
     private final LedgerHistoryGaps historyGaps;
     private final ObjectMapper json;
+    private final PayoutCandidateOutbox payouts;
 
     public BrokerLedgerService(JdbcClient jdbc, ManualLedgerRepository repository, ManualLedgerService postings,
-                               LedgerReplayRepository replay, LedgerHistoryGaps historyGaps, ObjectMapper json) {
+                               LedgerReplayRepository replay, LedgerHistoryGaps historyGaps, ObjectMapper json,
+                               PayoutCandidateOutbox payouts) {
         this.jdbc = jdbc;
         this.repository = repository;
         this.postings = postings;
         this.replay = replay;
         this.historyGaps = historyGaps;
         this.json = json;
+        this.payouts = payouts;
     }
 
     public enum Status { CONFIRMED, PARTIAL, CONFLICT, UNSUPPORTED }
@@ -140,6 +144,20 @@ public class BrokerLedgerService {
     @Transactional
     public UUID confirm(long ownerId, UUID accountId, Evidence evidence, Fact fact, List<Origin> origins,
                         Map<Component, LedgerEffectTime> proof) {
+        return confirmInternal(ownerId, accountId, evidence, fact, origins, proof, null);
+    }
+
+    /** Notice evidence comes from the trusted adjudicator, never from a transport envelope. */
+    public record NoticeEvidence(String mode, boolean economicNoveltyProved, boolean subscribed) {}
+
+    @Transactional
+    public UUID confirmWithPayoutPolicy(long ownerId, UUID accountId, Evidence evidence, Fact fact, List<Origin> origins,
+                                       Map<Component, LedgerEffectTime> proof, NoticeEvidence notice) {
+        return confirmInternal(ownerId, accountId, evidence, fact, origins, proof, Objects.requireNonNull(notice));
+    }
+
+    private UUID confirmInternal(long ownerId, UUID accountId, Evidence evidence, Fact fact, List<Origin> origins,
+                                 Map<Component, LedgerEffectTime> proof, NoticeEvidence notice) {
         UUID ledgerId = requireBrokerJournal(ownerId, accountId);
         var ordered = origins.stream().sorted(Comparator.comparing(Origin::component)).toList();
         var times = Map.copyOf(proof);
@@ -179,6 +197,12 @@ public class BrokerLedgerService {
                     .param("rule", origin.ruleVersion()).param("inputs", origin.inputs()).update();
         }
         times.forEach((component, time) -> replay.insertTime(operation, component, time));
+        if (notice != null) {
+            String kind = dated instanceof Dividend ? "dividend"
+                    : dated instanceof CashFact cash && cash.kind() == CashKind.COUPON ? "coupon" : null;
+            if (kind != null) payouts.firstConfirmed(ownerId,operation,kind,notice.mode(),
+                    notice.economicNoveltyProved(),notice.subscribed());
+        }
         return operation;
     }
 

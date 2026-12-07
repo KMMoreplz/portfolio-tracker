@@ -58,6 +58,19 @@ public class TelegramApiGateway implements TelegramGateway {
         log.warn("Telegram не принял сообщение для чата {} после {} попыток", chatId, MAX_SEND_ATTEMPTS);
     }
 
+    @Override public boolean sendPayoutOnce(long chatId,String text) {
+        if (!properties.tokenConfigured()) return false;
+        try {
+            var response=restClient.post().uri(sendMessageUri()).contentType(MediaType.APPLICATION_JSON)
+                    .body(objectMapper.writeValueAsString(Map.of("chat_id",chatId,"text",text)))
+                    .retrieve().body(String.class);
+            return response!=null && objectMapper.readTree(response).path("ok").booleanValue();
+        } catch (RestClientException | JacksonException unavailable) {
+            log.warn("Telegram payout delivery was not confirmed ({})",unavailable.getClass().getSimpleName());
+            return false;
+        }
+    }
+
     private boolean trySend(long chatId, String text) {
         try {
             String body = objectMapper.writeValueAsString(Map.of("chat_id", chatId, "text", text));

@@ -1,0 +1,65 @@
+# Overlay for the existing dev stack; combine with compose.kafka.yml and the normal dev overlay.
+services:
+  portfolio-service:
+    networks: [database, backend, events]
+    environment:
+      EVENTS_ENABLED: 'true'
+      EVENTS_BOOTSTRAP: 'kafka:9092'
+      APP_MARKET_TRACKED_EPOCH: ${DEV_TRACKING_EPOCH:-17c1ee97-25c8-41dd-915a-1715357dddf6}
+      APP_MARKET_TRACKED_READ_KEY: ${DEV_TRACKING_READ_KEY:-pt-market-tracked-kafka-dev-fixture-not-a-production-key}
+    depends_on:
+      kafka-topics: {condition: service_completed_successfully}
+  market-data-service:
+    networks: [database, backend, market-cache, events]
+    environment:
+      EVENTS_ENABLED: 'true'
+      EVENTS_BOOTSTRAP: 'kafka:9092'
+      MARKET_DATA_PORTFOLIO_CUTOVER_MODE: snapshot
+      MARKET_DATA_PORTFOLIO_SHADOW_ENABLED: 'true'
+      MARKET_DATA_PORTFOLIO_SHADOW_ORIGIN: http://portfolio-service:8080
+      MARKET_DATA_PORTFOLIO_SHADOW_READ_KEY: ${DEV_TRACKING_READ_KEY:-pt-market-tracked-kafka-dev-fixture-not-a-production-key}
+      MARKET_DATA_PORTFOLIO_SHADOW_EPOCH: ${DEV_TRACKING_EPOCH:-17c1ee97-25c8-41dd-915a-1715357dddf6}
+      MARKET_DATA_PORTFOLIO_SHADOW_MAX_AGE: PT5M
+      MARKET_DATA_PORTFOLIO_SHADOW_MAPPING_REVISION: kafka-dev
+    depends_on:
+      kafka-topics: {condition: service_completed_successfully}
+  telegram-bot-service:
+    networks: [backend, events]
+    environment:
+      EVENTS_ENABLED: 'true'
+      EVENTS_BOOTSTRAP: 'kafka:9092'
+    depends_on:
+      kafka-topics: {condition: service_completed_successfully}
+  broker-sync-service:
+    profiles: [dev]
+    build:
+      context: .
+      dockerfile: broker-sync-service/Dockerfile
+    networks: [events, broker-database]
+    environment:
+      SPRING_DATASOURCE_URL: 'jdbc:postgresql://broker-db:5432/broker_dev'
+      SPRING_DATASOURCE_USERNAME: broker_dev_fixture
+      SPRING_DATASOURCE_PASSWORD: ${BROKER_DEV_DB_PASSWORD:-broker-local-fixture}
+      EVENTS_ENABLED: 'true'
+      EVENTS_BOOTSTRAP: 'kafka:9092'
+    depends_on:
+      kafka-topics: {condition: service_completed_successfully}
+      broker-db: {condition: service_healthy}
+  broker-db:
+    profiles: [dev]
+    image: postgres:17-alpine
+    networks: [broker-database]
+    environment:
+      POSTGRES_DB: broker_dev
+      POSTGRES_USER: broker_dev_fixture
+      POSTGRES_PASSWORD: ${BROKER_DEV_DB_PASSWORD:-broker-local-fixture}
+    volumes: ['broker-data:/var/lib/postgresql/data']
+    healthcheck:
+      test: [CMD, pg_isready, -h, '127.0.0.1', -U, broker_dev_fixture, -d, broker_dev]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+networks:
+  broker-database: {internal: true}
+volumes:
+  broker-data:

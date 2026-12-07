@@ -1,5 +1,6 @@
 package com.mikhail.portfolio.tracking;
 
+import com.mikhail.common.events.TrackedInstrumentsChangedV1;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
@@ -23,9 +24,12 @@ class TrackedInstrumentSnapshotService {
                            boolean complete, long unboundCount) {}
 
     private final TrackedInstrumentSnapshotRepository repository;
+    private final TrackedSnapshotOutboxRepository outbox;
 
-    TrackedInstrumentSnapshotService(TrackedInstrumentSnapshotRepository repository) {
+    TrackedInstrumentSnapshotService(TrackedInstrumentSnapshotRepository repository,
+                                     TrackedSnapshotOutboxRepository outbox) {
         this.repository = repository;
+        this.outbox = outbox;
     }
 
     static final class LegacyBindingRequired extends RuntimeException {
@@ -35,6 +39,15 @@ class TrackedInstrumentSnapshotService {
 
     @Transactional(isolation = Isolation.READ_COMMITTED)
     public Optional<Snapshot> reconcile(UUID epoch) {
+        return reconcile(epoch, true);
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public void publishChangedRevision(UUID epoch) {
+        reconcile(epoch, false);
+    }
+
+    private Optional<Snapshot> reconcile(UUID epoch, boolean refreshUnchanged) {
         // Acquire the serialization lock before the read statement, so a waiter cannot publish its old DB snapshot.
         var previous = repository.lockVersion();
         if (previous.epoch() != null && !previous.epoch().equals(epoch)) return Optional.empty();
@@ -44,10 +57,17 @@ class TrackedInstrumentSnapshotService {
             return Optional.empty();
         }
         var digest = digest(observed.ids());
-        long sequence = digest.equals(previous.setDigest()) ? previous.throughSeq()
-                : Math.incrementExact(previous.throughSeq());
+        boolean membershipChanged = !digest.equals(previous.setDigest());
+        if (!membershipChanged && !refreshUnchanged) return Optional.empty();
+        long sequence = membershipChanged ? Math.incrementExact(previous.throughSeq()) : previous.throughSeq();
+        var snapshotId = UUID.randomUUID();
         repository.confirm(epoch, sequence, digest, observed.confirmedAt());
-        return Optional.of(new Snapshot(2, NAMESPACE, epoch, UUID.randomUUID(), sequence, observed.confirmedAt(),
+        if (membershipChanged) {
+            var mode = previous.throughSeq() == 0 ? "bootstrap" : "live";
+            outbox.append(new TrackedInstrumentsChangedV1(TrackedInstrumentsChangedV1.SCHEMA_VERSION,
+                    UUID.randomUUID(), NAMESPACE, epoch, sequence, snapshotId, mode, observed.confirmedAt(), digest));
+        }
+        return Optional.of(new Snapshot(2, NAMESPACE, epoch, snapshotId, sequence, observed.confirmedAt(),
                 0, observed.ids(), observed.ids().size(), digest, true, observed.unbound()));
     }
 

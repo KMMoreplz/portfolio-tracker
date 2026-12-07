@@ -20,6 +20,8 @@
 
     <modules>
         <module>common</module>
+        <module>event-transport</module>
+        <module>broker-sync-service</module>
         <module>portfolio-service</module>
         <module>market-data-service</module>
         <module>telegram-bot-service</module>

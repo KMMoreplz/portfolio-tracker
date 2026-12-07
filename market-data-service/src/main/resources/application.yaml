@@ -1,3 +1,11 @@
+app:
+  events:
+    enabled: ${EVENTS_ENABLED:false}
+    bootstrap: ${EVENTS_BOOTSTRAP:}
+    protocol: ${EVENTS_SECURITY_PROTOCOL:PLAINTEXT}
+    mechanism: ${EVENTS_SASL_MECHANISM:}
+    jaas: ${EVENTS_SASL_JAAS:}
+
 spring:
   application:
     name: market-data-service
