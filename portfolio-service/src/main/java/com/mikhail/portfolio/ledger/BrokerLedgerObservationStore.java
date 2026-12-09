@@ -72,6 +72,12 @@ public class BrokerLedgerObservationStore {
 
     @Transactional
     public UUID append(long ownerId, UUID accountId, Scope scope, Input input) {
+        return append(ownerId,accountId,scope,input,UUID.randomUUID());
+    }
+
+    /** The trusted receiver preserves the delivered evidence identifier. Ordinary callers allocate it locally. */
+    public UUID append(long ownerId, UUID accountId, Scope scope, Input input, UUID id) {
+        Objects.requireNonNull(id);
         var ledgerId = jdbc.sql("""
                 SELECT s.ledger_id FROM ledger_broker_scope s
                 JOIN account_ledger l ON l.id = s.ledger_id
@@ -82,7 +88,6 @@ public class BrokerLedgerObservationStore {
                 """).param("account", accountId).param("owner", ownerId).param("broker", scope.broker())
                 .param("environment", scope.environment().name()).param("externalRef", scope.externalAccountRef())
                 .query(UUID.class).optional().orElseThrow(() -> new NoSuchElementException("Verified broker scope not found"));
-        var id = UUID.randomUUID();
         jdbc.sql("""
                 INSERT INTO ledger_broker_observation (id, ledger_id, external_account_ref, source_method,
                     request_context, source_status, source_time_text, payload_format, payload,

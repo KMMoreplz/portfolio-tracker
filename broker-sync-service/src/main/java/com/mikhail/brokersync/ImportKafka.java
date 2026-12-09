@@ -1,5 +1,7 @@
 package com.mikhail.brokersync;
 
+import com.mikhail.brokersync.credentials.BrokerCredentialRuntime;
+import org.springframework.beans.factory.ObjectProvider;
 import com.mikhail.common.events.BrokerImportV1;
 import com.mikhail.events.KafkaConnection;
 import com.mikhail.events.KafkaInboxPoller;
@@ -21,7 +23,7 @@ import java.util.List;
 @Configuration(proxyBeanMethods=false)
 @EnableScheduling
 @ConditionalOnProperty(name="app.events.enabled",havingValue="true")
-class ImportKafka {
+public class ImportKafka {
     @Bean KafkaConnection brokerConnection(Environment env,@Value("${app.events.bootstrap}") String bootstrap,
             @Value("${app.events.protocol:PLAINTEXT}") String protocol,@Value("${app.events.mechanism:}") String mechanism,
             @Value("${app.events.jaas:}") String jaas) {
@@ -31,8 +33,16 @@ class ImportKafka {
     @Bean(destroyMethod="close") KafkaInboxPoller brokerAckReader(KafkaConnection connection,KafkaConnection.Sender sender,ImportAckInbox inbox) {
         return new KafkaInboxPoller(connection,"broker-sync-ack-v1",List.of(BrokerImportV1.ACK),sender,inbox::record);
     }
-    @Bean Tick brokerKafkaTick(JdbcClient jdbc,TransactionTemplate tx,KafkaConnection.Sender sender,KafkaInboxPoller reader) {
-        return new Tick(new PollingRelay(new Outbox(jdbc,"broker_sync.outbox"),tx,sender,8),reader);
+    @Bean Tick brokerKafkaTick(JdbcClient jdbc,TransactionTemplate tx,KafkaConnection.Sender sender,KafkaInboxPoller reader,
+                              ImportAcquisition imports,ObjectProvider<BrokerCredentialRuntime> credentials) {
+        return new Tick(relay(jdbc,tx,sender,imports,credentials::getIfAvailable),reader);
+    }
+    public static PollingRelay relay(JdbcClient jdbc,TransactionTemplate tx,PollingRelay.Sender sender,ImportAcquisition imports,
+                             java.util.function.Supplier<BrokerCredentialRuntime> credentials) {
+        return new PollingRelay(Outbox.suppressible(jdbc,"broker_sync.outbox"),tx,sender,8,event -> {
+            var runtime=credentials.get();
+            return imports.publication(event,runtime==null ? null : runtime.vault()::requireImport);
+        });
     }
     record Tick(PollingRelay relay,KafkaInboxPoller reader) {
         @Scheduled(fixedDelayString="${app.events.diagnostics-interval:PT1M}")

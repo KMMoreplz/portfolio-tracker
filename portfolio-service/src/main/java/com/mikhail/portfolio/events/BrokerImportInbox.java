@@ -1,11 +1,20 @@
 package com.mikhail.portfolio.events;
 
+import com.mikhail.common.broker.BrokerAcquisition;
+import com.mikhail.portfolio.broker.BrokerAuthority;
+import com.mikhail.portfolio.broker.BrokerConnectionRuntime;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import com.mikhail.common.events.BrokerImportV1;
 import com.mikhail.events.ImportDigests;
 import com.mikhail.events.Inbox;
 import com.mikhail.events.KafkaInboxPoller;
 import com.mikhail.events.Outbox;
 import com.mikhail.portfolio.ledger.BrokerLedgerService;
+import com.mikhail.portfolio.ledger.BrokerLedgerObservationStore;
+import java.util.HexFormat;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import com.mikhail.portfolio.ledger.LedgerEffectTime;
 import java.util.Map;
 import java.util.List;
@@ -35,9 +44,25 @@ public class BrokerImportInbox {
     private final ObjectReader parser;
     private final TransactionTemplate tx;
     private final BrokerLedgerService ledger;
+    private final BrokerLedgerObservationStore evidenceStore;
+    private final java.util.function.Supplier<BrokerAuthority> connectorAuthority;
 
     public BrokerImportInbox(JdbcClient jdbc,ObjectMapper json,TransactionTemplate tx,BrokerLedgerService ledger) {
-        this.jdbc=jdbc; this.json=json; this.tx=tx; this.ledger=ledger;
+        this(jdbc,json,tx,ledger,() -> null);
+    }
+
+    @Autowired public BrokerImportInbox(JdbcClient jdbc,ObjectMapper json,TransactionTemplate tx,BrokerLedgerService ledger,
+                                        ObjectProvider<BrokerConnectionRuntime> connector) {
+        this(jdbc,json,tx,ledger,() -> {
+            var runtime=connector.getIfAvailable();
+            return runtime==null ? null : runtime.authority();
+        });
+    }
+
+    public BrokerImportInbox(JdbcClient jdbc,ObjectMapper json,TransactionTemplate tx,BrokerLedgerService ledger,
+                             java.util.function.Supplier<BrokerAuthority> connectorAuthority) {
+        this.jdbc=jdbc; this.json=json; this.tx=tx; this.ledger=ledger; this.connectorAuthority=connectorAuthority;
+        this.evidenceStore=new BrokerLedgerObservationStore(jdbc);
         this.inbox=new Inbox(jdbc,"broker_import_inbox"); this.outbox=new Outbox(jdbc,"portfolio_outbox");
         this.parser=json.readerFor(BrokerImportV1.class).with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
                 DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES)
@@ -47,6 +72,16 @@ public class BrokerImportInbox {
     /** Local trusted coordinator only. No broker or HTTP payload can grant itself authority. */
     @Transactional(isolation=Isolation.READ_COMMITTED)
     public boolean authorize(long owner,UUID account,UUID run,long generation,String context,String mode) {
+        return authorize(owner,account,run,generation,context,mode,false);
+    }
+
+    @Transactional(isolation=Isolation.READ_COMMITTED)
+    public boolean authorizeAcquisition(BrokerAcquisition command) {
+        return authorize(command.scope().ownerId(),command.scope().accountId(),command.runId(),command.attempt(),
+                command.digest(),BrokerAcquisition.MODE,true);
+    }
+
+    private boolean authorize(long owner,UUID account,UUID run,long generation,String context,String mode,boolean acquisition) {
         if (owner<=0 || account==null || run==null || generation<1 || generation>BrokerImportV1.MAX_GENERATION || !BrokerImportV1.hex(context)
                 || mode==null || !java.util.Set.of("bootstrap","live","replay").contains(mode)) throw new IllegalArgumentException("Invalid scope");
         var eligible=jdbc.sql("""
@@ -59,7 +94,13 @@ public class BrokerImportInbox {
                 .param("key","portfolio:import-account:"+account).query((r,i) -> true).single();
         var current=jdbc.sql("SELECT generation FROM broker_import_authority WHERE account_id=:account FOR UPDATE")
                 .param("account",account).query(Long.class).optional();
-        if (current.isPresent() && generation<=current.get()) return false;
+        if (current.isPresent() && generation<=current.get()) {
+            return acquisition && generation==current.get() && acquisition(run) && jdbc.sql("""
+                    SELECT EXISTS(SELECT FROM broker_import_authority WHERE account_id=:account AND run_id=:run
+                        AND context_digest=:context AND mode=:mode AND active)
+                    """).param("account",account).param("run",run).param("context",context).param("mode",mode)
+                    .query(Boolean.class).single();
+        }
         // The global unique constraint arbitrates the same run ID across distinct accounts.
         if (jdbc.sql("""
                 INSERT INTO broker_import_run_identity(run_id,account_id,generation) VALUES(:run,:account,:gen)
@@ -72,6 +113,7 @@ public class BrokerImportInbox {
                  WHERE EXCLUDED.generation>prior.generation AND EXCLUDED.run_id<>prior.run_id
                 """).param("account",account).param("run",run).param("gen",generation).param("context",context).param("mode",mode).update();
         if (changed!=1) throw new IllegalStateException("Import authority did not advance after reserving identity");
+        if (acquisition) jdbc.sql("INSERT INTO broker_acquisition_ingress(run_id) VALUES (:run)").param("run",run).update();
         return true;
     }
 
@@ -98,7 +140,105 @@ public class BrokerImportInbox {
                         : ImportDigests.conflict(event.contextDigest());
             if (!digest.equals(event.digest())) return rejected;
         } catch (JacksonException | IllegalArgumentException invalid) { return rejected; }
-        return tx.execute(status -> persist(entry,event));
+        if (!acquisition(event.runId())) return tx.execute(status -> persist(entry,event,false));
+        var live=connectorAuthority.get();
+        if (live==null) throw new IllegalStateException("Connector authority is unavailable");
+        return live.withinImport(event.accountId(),event.runId(),event.generation(),event.contextDigest(),rejected,
+                () -> tx.execute(status -> persist(entry,event,true)));
+    }
+
+    public long generationFloor(long owner, UUID account) {
+        return jdbc.sql("""
+                SELECT coalesce(a.generation,0) FROM ledger_account l LEFT JOIN broker_import_authority a ON a.account_id=l.id
+                WHERE l.id=:account AND l.owner_id=:owner AND l.mode='BROKER'
+                """).param("account",account).param("owner",owner).query(Long.class).optional().orElse(-1L);
+    }
+
+    public boolean registerOwnerJob(BrokerAcquisition command) {
+        return Boolean.TRUE.equals(tx.execute(status -> {
+            if (!authorize(command.scope().ownerId(),command.scope().accountId(),command.runId(),command.attempt(),
+                    command.digest(),BrokerAcquisition.MODE,true)) return false;
+            jdbc.sql("INSERT INTO broker_import_job(run_id,account_id) VALUES (:run,:account) ON CONFLICT DO NOTHING")
+                    .param("run",command.runId()).param("account",command.scope().accountId()).update();
+            return true;
+        }));
+    }
+
+    public record OwnerRun(UUID runId,String sourceStep,int reviewed,int reviewPending,int conflicts,int retries,boolean waiting,
+                           long received,long observed,long applied,Integer terminalPages,boolean transportConflict) {
+        public boolean completeScan() { return terminalPages!=null && received==terminalPages && reviewed==terminalPages; }
+    }
+
+    public Optional<OwnerRun> ownerRun(long owner,UUID account,UUID run) {
+        return jdbc.sql("""
+                SELECT j.run_id,j.source_step,j.reviewed_through,j.reviewed_pending,j.reviewed_conflicts,j.retry_count,j.retry_at>clock_timestamp(),
+                       p.received,p.observed,applied.c,CASE WHEN r.terminal_payload IS NULL THEN NULL
+                           ELSE (CAST(r.terminal_payload AS jsonb)->>'sequence')::int END,r.status='conflict'
+                FROM broker_import_job j JOIN ledger_account a ON a.id=j.account_id
+                LEFT JOIN broker_import_run r USING(run_id)
+                CROSS JOIN LATERAL (SELECT count(*) received,
+                    coalesce(sum(jsonb_array_length(CAST(payload AS jsonb)->'observations')),0) observed
+                    FROM broker_import_page p WHERE p.run_id=j.run_id) p
+                CROSS JOIN LATERAL (SELECT count(*) c FROM broker_import_application f WHERE f.run_id=j.run_id) applied
+                WHERE j.account_id=:account AND a.owner_id=:owner AND (CAST(:run AS uuid) IS NULL OR j.run_id=:run)
+                ORDER BY j.created_at DESC,j.run_id DESC LIMIT 1
+                """).param("run",run,java.sql.Types.OTHER).param("account",account).param("owner",owner)
+                .query((row,i) -> new OwnerRun(row.getObject(1,UUID.class),row.getString(2),row.getInt(3),row.getInt(4),row.getInt(5),
+                        row.getInt(6),row.getBoolean(7),row.getLong(8),row.getLong(9),row.getLong(10),row.getObject(11,Integer.class),row.getBoolean(12))).optional();
+    }
+
+    public Optional<BrokerReconciliation> reconcile(BrokerAcquisition command,OwnerRun job) {
+        var live=connectorAuthority.get();
+        if (live==null || ledger==null) return Optional.empty();
+        return live.withinImport(command.scope().accountId(),command.runId(),command.attempt(),command.digest(),Optional.empty(),
+                () -> {
+                    var compareTx=new TransactionTemplate(tx.getTransactionManager());
+                    compareTx.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_REPEATABLE_READ);
+                    return compareTx.execute(st -> {
+                        var fence=jdbc.sql("SELECT run_id FROM broker_import_authority WHERE account_id=:account FOR UPDATE")
+                                .param("account",command.scope().accountId()).query(UUID.class).optional();
+                        if (fence.isEmpty() || !fence.orElseThrow().equals(command.runId())) return Optional.empty();
+                        var fresh=ownerRun(command.scope().ownerId(),command.scope().accountId(),job.runId()).orElseThrow();
+                        var result=BrokerReconciliation.compare(jdbc,json,ledger,command,fresh);
+                        return Optional.of(jdbc.sql("""
+                                INSERT INTO broker_import_reconciliation AS prev(run_id,status,reason,compared,mismatches,last_success)
+                                VALUES (:run,:status,:reason,:compared,:mismatches,CASE WHEN :status='success' THEN clock_timestamp() END)
+                                ON CONFLICT (run_id) DO UPDATE SET status=EXCLUDED.status,reason=EXCLUDED.reason,
+                                  compared=EXCLUDED.compared,mismatches=EXCLUDED.mismatches,checked_at=clock_timestamp(),
+                                  last_success=coalesce(EXCLUDED.last_success,prev.last_success)
+                                RETURNING status,reason,compared,mismatches,last_success
+                                """).param("run",job.runId()).param("status",result.status()).param("reason",result.reason())
+                                .param("compared",result.compared()).param("mismatches",result.mismatches())
+                                .query((r,i) -> new BrokerReconciliation(r.getString(1),r.getString(2),r.getInt(3),r.getInt(4),
+                                        r.getObject(5,java.time.OffsetDateTime.class))).single());
+                    });
+                });
+    }
+
+    public Optional<BrokerReconciliation> savedReconciliation(UUID run) {
+        return jdbc.sql("SELECT status,reason,compared,mismatches,last_success FROM broker_import_reconciliation WHERE run_id=:run")
+                .param("run",run).query((r,i) -> new BrokerReconciliation(r.getString(1),r.getString(2),r.getInt(3),r.getInt(4),
+                        r.getObject(5,java.time.OffsetDateTime.class))).optional();
+    }
+
+    public void ownerStep(UUID run,String step,boolean retry) {
+        jdbc.sql("""
+                UPDATE broker_import_job SET source_step=:step,
+                    retry_at=CASE WHEN :retry THEN clock_timestamp()+make_interval(secs=> (1 << retry_count)) ELSE '-infinity' END,
+                    retry_count=CASE WHEN :retry THEN least(retry_count+1,6) ELSE 0 END WHERE run_id=:run
+                """).param("run",run).param("step",step).param("retry",retry).update();
+    }
+
+    public void ownerReview(UUID run,int sequence,PageReview result) {
+        jdbc.sql("""
+                UPDATE broker_import_job SET reviewed_through=:seq,reviewed_pending=reviewed_pending+:pending,
+                    reviewed_conflicts=reviewed_conflicts+:conflicts WHERE run_id=:run AND reviewed_through=:seq-1
+                """).param("run",run).param("seq",sequence).param("pending",result.pending()).param("conflicts",result.conflicts()).update();
+    }
+
+    private boolean acquisition(UUID run) {
+        return jdbc.sql("SELECT EXISTS (SELECT FROM broker_acquisition_ingress WHERE run_id=:run)")
+                .param("run",run).query(Boolean.class).single();
     }
 
     private static String terminalDigest(BrokerImportV1 event) {
@@ -116,7 +256,7 @@ public class BrokerImportInbox {
                 """).param("run",run).param("account",account).param("owner",owner).query(String.class).optional();
     }
 
-    private KafkaInboxPoller.Disposition persist(ConsumerRecord<String,String> entry,BrokerImportV1 event) {
+    private KafkaInboxPoller.Disposition persist(ConsumerRecord<String,String> entry,BrokerImportV1 event,boolean guarded) {
         var rejected=KafkaInboxPoller.Disposition.REJECTED;
         var applied=KafkaInboxPoller.Disposition.APPLIED;
         var authority=jdbc.sql("SELECT run_id,generation,context_digest,mode,active FROM broker_import_authority WHERE account_id=:account FOR UPDATE")
@@ -125,6 +265,7 @@ public class BrokerImportInbox {
         var a=authority.get();
         if (!a.active() || !a.run().equals(event.runId()) || a.generation()!=event.generation()
                 || !a.context().equals(event.contextDigest()) || !a.mode().equals(event.mode())) return rejected;
+        if (!guarded && acquisition(event.runId())) throw new IllegalStateException("Acquisition registration changed during delivery");
         var seen=inbox.observe(event.eventId(),entry.key(),entry.topic()+"\n"+entry.value());
 
         jdbc.sql("""
@@ -186,6 +327,132 @@ public class BrokerImportInbox {
         return applied;
     }
 
+    /** Resolve pointers already received in a private, bounded pull; then recheck both fences before the local commit. */
+    public boolean transferEvidence(BrokerAcquisition command,int sequence,java.util.function.Function<UUID,byte[]> fetch) {
+        var page=deliveredForTransfer(command,sequence);
+        if (page.isEmpty()) return false;
+        for (var pointer:page.orElseThrow().observations()) {
+            if (evidenceStored(command,sequence,pointer)) continue;
+            var bytes=fetch.apply(pointer.observationId());
+            if (bytes==null || !matchesDigest(bytes,pointer.evidenceDigest())) return false;
+            var node=json.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                    .with(tools.jackson.core.StreamReadFeature.STRICT_DUPLICATE_DETECTION).readTree(bytes);
+            if (!node.isObject()) return false;
+            var ref=node.path("brokerAccountId");
+            if (!ref.isMissingNode() && !ref.isNull() && (!ref.isString()
+                    || !ref.asText().isEmpty() && !command.externalRef().equals(ref.asText()))) return false;
+            var refs=new java.util.HashSet<BrokerLedgerObservationStore.ExternalRef>();
+            for (var field:List.of("id","parentOperationId")) {
+                var value=node.path(field);
+                if (value.isString() && !value.asText().isBlank() && value.asText().indexOf(0)<0) refs.add(new BrokerLedgerObservationStore.ExternalRef(field,value.asText()));
+            }
+            var scope=new BrokerLedgerObservationStore.Scope("T_INVEST",
+                    BrokerLedgerObservationStore.Environment.valueOf(command.scope().environment()), command.externalRef());
+            var input=new BrokerLedgerObservationStore.Input("SANDBOX".equals(scope.environment().name())
+                    ? "GetSandboxOperationsByCursor" : "GetOperationsByCursor",command.digest(),
+                    sourceText(node,"state"),sourceText(node,"date"),"rest-json",bytes,BrokerCashReview.payment(node),refs);
+            var live=connectorAuthority.get();
+            if (live==null || !live.withinImport(command.scope().accountId(),command.runId(),command.attempt(),command.digest(),false,
+                    () -> tx.execute(st -> storeEvidence(command,sequence,pointer,scope,input)))) return false;
+        }
+        return true;
+    }
+
+    private boolean storeEvidence(BrokerAcquisition command,int sequence,BrokerImportV1.Observation pointer,
+                                  BrokerLedgerObservationStore.Scope scope,BrokerLedgerObservationStore.Input input) {
+        var current=jdbc.sql("SELECT run_id FROM broker_import_authority WHERE account_id=:account FOR UPDATE")
+                .param("account",command.scope().accountId()).query(UUID.class).optional();
+        if (current.isEmpty() || !current.orElseThrow().equals(command.runId()) || deliveredForTransfer(command,sequence).stream()
+                .noneMatch(page -> page.observations().contains(pointer))) return false;
+        if (evidenceStored(command,sequence,pointer)) return true;
+        evidenceStore.append(command.scope().ownerId(),command.scope().accountId(),scope,input,pointer.observationId());
+        jdbc.sql("""
+                INSERT INTO broker_import_evidence(run_id,sequence,source_observation_id,observation_id)
+                VALUES(:run,:sequence,:observation,:observation)
+                """).param("run",command.runId()).param("sequence",sequence).param("observation",pointer.observationId()).update();
+        return true;
+    }
+
+    private boolean evidenceStored(BrokerAcquisition command,int sequence,BrokerImportV1.Observation pointer) {
+        return jdbc.sql("""
+                SELECT EXISTS(SELECT FROM broker_import_evidence e JOIN ledger_broker_observation o ON o.id=e.observation_id
+                    WHERE e.run_id=:run AND e.sequence=:sequence AND e.source_observation_id=:observation
+                      AND encode(sha256(o.payload),'hex')=:digest)
+                """).param("run",command.runId()).param("sequence",sequence).param("observation",pointer.observationId())
+                .param("digest",pointer.evidenceDigest()).query(Boolean.class).single();
+    }
+
+    private Optional<BrokerImportV1> deliveredForTransfer(BrokerAcquisition command,int sequence) {
+        return jdbc.sql("""
+                SELECT p.payload FROM broker_import_page p JOIN broker_acquisition_ingress k USING(run_id)
+                JOIN broker_import_run r USING(run_id) JOIN broker_import_authority a ON a.run_id=r.run_id AND a.account_id=r.account_id
+                JOIN ledger_account l ON l.id=r.account_id
+                WHERE p.run_id=:run AND p.sequence=:sequence AND r.account_id=:account AND l.owner_id=:owner
+                  AND r.status<>'conflict' AND a.active AND a.generation=:attempt AND a.context_digest=:digest
+                """).param("run",command.runId()).param("sequence",sequence).param("account",command.scope().accountId())
+                .param("owner",command.scope().ownerId()).param("attempt",command.attempt()).param("digest",command.digest())
+                .query(String.class).optional().map(this::decodeSaved);
+    }
+
+    private static String sourceText(tools.jackson.databind.JsonNode node,String key) {
+        var value=node.path(key);
+        return value.isString() && value.asText().indexOf(0)<0 ? value.asText() : null;
+    }
+
+    private static boolean matchesDigest(byte[] bytes,String digest) {
+        try { return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)).equals(digest); }
+        catch (NoSuchAlgorithmException impossible) { throw new IllegalStateException("Missing SHA-256"); }
+    }
+
+    public record PageReview(int applied,int pending,int conflicts) {
+        public boolean complete() { return pending==0 && conflicts==0; }
+    }
+
+    /** Independently proved booking/revision. Authority and the local fence protect the transaction, not just the fetch. */
+    public Optional<PageReview> adjudicate(BrokerAcquisition command,int sequence) {
+        var live=connectorAuthority.get();
+        if (live==null || ledger==null) return Optional.empty();
+        return live.withinImport(command.scope().accountId(),command.runId(),command.attempt(),command.digest(),Optional.empty(),
+                () -> tx.execute(st -> adjudicatePage(command,sequence)));
+    }
+
+    private Optional<PageReview> adjudicatePage(BrokerAcquisition command,int sequence) {
+        UUID account=command.scope().accountId(); UUID run=command.runId();
+        var current=jdbc.sql("SELECT run_id FROM broker_import_authority WHERE account_id=:account FOR UPDATE")
+                .param("account",account).query(UUID.class).optional();
+        if (current.isEmpty() || !current.orElseThrow().equals(run)) return Optional.empty();
+        var page=deliveredForTransfer(command,sequence);
+        if (page.isEmpty()) return Optional.empty();
+        var cash=new BrokerCashReview(jdbc,ledger);
+        int applied=0,pending=0,conflicts=0; boolean changed=false;
+        for (var pointer:page.orElseThrow().observations()) {
+            UUID id=pointer.observationId();
+            if (jdbc.sql("SELECT EXISTS(SELECT FROM broker_import_application WHERE run_id=:run AND sequence=:seq AND observation_id=:id)")
+                    .param("run",run).param("seq",sequence).param("id",id).query(Boolean.class).single()) { applied++; continue; }
+            var source=jdbc.sql("""
+                    SELECT o.payload FROM broker_import_evidence e JOIN ledger_broker_observation o ON o.id=e.observation_id
+                    JOIN account_ledger l ON l.id=o.ledger_id
+                    WHERE e.run_id=:run AND e.sequence=:seq AND e.source_observation_id=:id AND l.account_id=:account
+                    """).param("run",run).param("seq",sequence).param("id",id).param("account",account).query(byte[].class).optional();
+            if (source.isEmpty()) { pending++; continue; }
+            if (!matchesDigest(source.orElseThrow(),pointer.evidenceDigest())) { conflicts++; continue; }
+            var result=cash.apply(command,id,pointer.evidenceDigest(),json.readTree(source.orElseThrow()));
+            switch (result.outcome()) {
+                case PENDING -> pending++;
+                case CONFLICT -> conflicts++;
+                case APPLIED -> {
+                    jdbc.sql("""
+                            INSERT INTO broker_import_application(run_id,sequence,observation_id,operation_id) VALUES (:run,:seq,:id,:op)
+                            """).param("run",run).param("seq",sequence).param("id",id).param("op",result.operation()).update();
+                    applied++; changed=true;
+                }
+            }
+        }
+        if (changed && pending==0 && conflicts==0) appendAck(page.orElseThrow(),"applied");
+        if (conflicts>0) setStatus(run,"partial","statement_conflict");
+        return Optional.of(new PageReview(applied,pending,conflicts));
+    }
+
     /** Local adjudication, after transport. A transported observation never grants posting authority. */
     @Transactional
     public Optional<UUID> confirmDelivered(long owner,UUID account,UUID run,int sequence,BrokerLedgerService.Evidence evidence,
@@ -197,6 +464,9 @@ public class BrokerImportInbox {
                 """).param("account",account).param("owner",owner)
                 .query((r,i) -> new Authority(r.getObject(1,UUID.class),r.getLong(2),r.getString(3),r.getString(4),r.getBoolean(5))).optional();
         if (authority.isEmpty() || !authority.get().active() || !authority.get().run().equals(run)) return Optional.empty();
+        // Check the marker after locking the same E4 authority row as registration.
+        // E5.3 observes and transports only; no adjudication/posting route is enabled.
+        if (acquisition(run)) return Optional.empty();
         var persisted=jdbc.sql("SELECT status,terminal_payload FROM broker_import_run WHERE run_id=:run")
                 .param("run",run).query((r,i)->new Run(r.getString(1),r.getString(2))).optional();
         if (persisted.isEmpty() || persisted.get().status().equals("conflict")) return Optional.empty();

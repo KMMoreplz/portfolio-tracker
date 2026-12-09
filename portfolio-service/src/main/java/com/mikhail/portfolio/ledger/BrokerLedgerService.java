@@ -387,6 +387,13 @@ public class BrokerLedgerService {
 
     /** Strict internal reader: consumers that can represent incomplete values should use cashSnapshot. */
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+    /** Use the coverage-aware position projector, never the legacy summary. */
+    public Optional<BigDecimal> reconciliationQuantity(long owner,UUID account,long instrument,LocalDate day) {
+        var snapshot=postings.positionSnapshot(owner,account,instrument,day);
+        if (snapshot.quantityStatus()!=ManualLedgerService.QuantityStatus.ESTABLISHED || snapshot.position()==null) return Optional.empty();
+        return Optional.of(snapshot.position().quantity());
+    }
+
     public Map<String, BigDecimal> confirmedCash(long ownerId, UUID accountId, LocalDate asOf) {
         var snapshot = cashSnapshot(ownerId, accountId, asOf);
         if (snapshot.status() == CashStatus.CONFLICT) {

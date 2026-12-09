@@ -1,0 +1,301 @@
+package com.mikhail.brokersync.tinvest;
+
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.ObjectNode;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+@Timeout(8)
+class TInvestOperationsClientTest {
+    private static final JsonMapper JSON = JsonMapper.builder().build();
+    private static final String TOKEN = "synthetic-only-e51-fixture";
+    private static final String PROD = "/rest/tinkoff.public.invest.api.contract.v1.OperationsService/GetOperationsByCursor";
+    private static final String SANDBOX = "/rest/tinkoff.public.invest.api.contract.v1.SandboxService/GetSandboxOperationsByCursor";
+    private static final String NEXT = "{\"hasNext\":true,\"nextCursor\":\"A\",\"items\":[{\"id\":\"fixture-op\"}]}";
+    private static final String END = "{\"hasNext\":false,\"items\":[]}";
+    private static final String FROM = "2026-02-01T00:00:00.123456789Z";
+    private static final String TO = "2026-02-02T00:00:00Z";
+    private static final String QUERY = """
+            {"accountId":"fixture-account","from":"2026-02-01T00:00:00.123456789Z","to":"2026-02-02T00:00:00Z",
+             "instrumentId":"fixture-instrument","limit":3,"state":"OPERATION_STATE_EXECUTED",
+             "operationTypes":["OPERATION_TYPE_SELL","OPERATION_TYPE_BUY"],
+             "withoutCommissions":false,"withoutTrades":false,"withoutOvernights":true}
+            """;
+
+    private final List<Seen> seen = new CopyOnWriteArrayList<>();
+    private final List<Reply> script = new CopyOnWriteArrayList<>();
+    private final AtomicInteger hits = new AtomicInteger();
+    private HttpServer server;
+    private ExecutorService workers;
+    private URI base;
+
+    @BeforeEach
+    void start() throws IOException {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        base = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/rest/");
+        workers = Executors.newVirtualThreadPerTaskExecutor();
+        server.setExecutor(workers);
+        server.createContext("/", this::respond);
+        server.start();
+    }
+
+    @AfterEach
+    void stop() {
+        server.stop(0);
+        workers.shutdownNow();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"PRODUCTION", "SANDBOX"})
+    void readsAllPagesOnTheSameRouteWithOnlyTheOpaqueCursorChanging(String environment) {
+        script.addAll(List.of(ok(NEXT), ok("{\"hasNext\":true,\"nextCursor\":\" B/+?= \",\"items\":[]}"), ok(END)));
+        var result = read(environment, true, Duration.ofSeconds(2));
+        assertEquals(1, result.operations().size());
+        assertEquals("fixture-op", result.operations().getFirst().source().get("id").asText());
+        assertTrace(environment.equals("PRODUCTION") ? PROD : SANDBOX, true, null, "A", " B/+?= ");
+    }
+
+    @Test
+    void oneConfirmedPageDoesNotRequestItsContinuation() throws Exception {
+        script.addAll(List.of(ok(NEXT), ok("{\"hasNext\":false}")));
+        try (var client = new TInvestOperationsClient(endpoint("PRODUCTION", base, Duration.ofSeconds(2), Duration.ofSeconds(5)))) {
+            var query = query("fixture-account", false);
+            client.readPage(query, null, TOKEN, () -> {});
+            assertTrace(PROD, false, (String) null);
+        }
+    }
+
+    @Test
+    void preservesSourceValuesPresenceAndAdditiveFieldsWithoutAccountingInterpretation() {
+        script.add(ok("""
+                {"hasNext":false,"items":[
+                  {"id":"fixture-op","brokerAccountId":"fixture-account","state":"OPERATION_STATE_CANCELED",
+                   "date":"2026-02-01T01:02:03.123456789Z","payment":{"currency":"rub","units":"-9007199254740993","nano":-345678901},
+                   "quantityDone":"0","price":{"currency":"","units":"0","nano":0},"clientInfo":"fixture-metadata",
+                   "tradesInfo":{"trades":[{"num":"fixture-trade","date":"2026-02-01T01:02:04.000000001Z"}]},
+                   "childOperations":[{"instrumentUid":"fixture-child","payment":{"currency":"usd","units":"0","nano":-9}}]},
+                  {"id":"fixture-positive","payment":{"currency":"usd","units":"1","nano":7},"commission":null}]}
+                """));
+        var result = read("PRODUCTION", false, Duration.ofSeconds(2));
+        assertTrace(PROD, false, (String) null);
+        var items = result.operations();
+        assertEquals(2, items.size());
+        JsonNode negative = items.get(0).source();
+        assertEquals("OPERATION_STATE_CANCELED", negative.get("state").asText());
+        assertEquals("-9007199254740993", negative.at("/payment/units").asText());
+        assertTrue(negative.at("/payment/units").isString());
+        assertEquals(-345678901, negative.at("/payment/nano").intValue());
+        assertEquals("rub", negative.at("/payment/currency").asText());
+        assertEquals("2026-02-01T01:02:03.123456789Z", negative.get("date").asText());
+        assertEquals("2026-02-01T01:02:04.000000001Z", negative.at("/tradesInfo/trades/0/date").asText());
+        assertEquals(-9, negative.at("/childOperations/0/payment/nano").intValue());
+        assertEquals("0", negative.get("quantityDone").asText());
+        assertFalse(negative.has("quantity"));
+        assertFalse(negative.has("commission"));
+        assertFalse(negative.has("cancelDateTime"));
+        assertEquals("", negative.at("/price/currency").asText());
+        assertEquals("fixture-metadata", negative.get("clientInfo").asText());
+        assertEquals("usd", items.get(1).source().at("/payment/currency").asText());
+        assertEquals(7, items.get(1).source().at("/payment/nano").intValue());
+        assertTrue(items.get(1).source().get("commission").isNull());
+        assertFalse(result.toString().contains("fixture-op"));
+        assertFalse(items.getFirst().toString().contains("fixture-metadata"));
+    }
+
+    @Test
+    void explicitFalseAllowsAnEmptyRepeatedFieldOmittedByTheSerializer() {
+        script.add(ok("{\"hasNext\":false}"));
+        assertTrue(read("PRODUCTION", false, Duration.ofSeconds(2)).operations().isEmpty());
+        assertTrace(PROD, false, (String) null);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "{\"items\":[]}", "{\"hasNext\":null,\"items\":[]}", "{\"hasNext\":\"false\",\"items\":[]}",
+            "{\"hasNext\":true,\"items\":[]}", "{\"hasNext\":true,\"nextCursor\":\" \",\"items\":[]}",
+            "{\"hasNext\":true,\"nextCursor\":3,\"items\":[]}", "{\"hasNext\":false,\"items\":{}}",
+            "{\"hasNext\":false,\"items\":[null]}", "{\"hasNext\":true,\"hasNext\":false,\"items\":[]}",
+            "{\"hasNext\":false} {}", "{", "{\"hasNext\":false,\"items\":[{\"brokerAccountId\":\"wrong-fixture-account\"}]}"
+    })
+    void malformedLaterPageCannotReturnTheAcceptedPrefixAsACompleteRead(String badPage) {
+        script.addAll(List.of(ok(NEXT), ok(badPage)));
+        assertFailure("INVALID_RESPONSE", null, Duration.ofSeconds(2));
+        assertTrace(PROD, false, null, "A");
+    }
+
+    @Test
+    void immediatelyRepeatedCursorFailsWithoutAnExtraRequest() {
+        script.addAll(List.of(ok(NEXT), ok(NEXT)));
+        assertFailure("CURSOR_CYCLE", null, Duration.ofSeconds(2));
+        assertTrace(PROD, false, null, "A");
+    }
+
+    @Test
+    void longerCursorCycleFailsWithoutAnExtraRequest() {
+        script.addAll(List.of(ok(NEXT), ok(NEXT.replace("\"A\"", "\"B\"")), ok(NEXT)));
+        assertFailure("CURSOR_CYCLE", null, Duration.ofSeconds(2));
+        assertTrace(PROD, false, null, "A", "B");
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {401, 403, 429, 503})
+    void sourceErrorsAreNotEmptySuccessOrAutomaticallyRetried(int status) {
+        script.addAll(List.of(ok(NEXT), new Reply(status, TOKEN + " fixture-private-payload", null, Mode.NORMAL)));
+        assertFailure("HTTP_STATUS", status, Duration.ofSeconds(2));
+        assertTrace(PROD, false, null, "A");
+    }
+
+    @Test
+    void responseTruncatedAfterHeadersFails() {
+        script.addAll(List.of(ok(NEXT), new Reply(200, END, null, Mode.TRUNCATED)));
+        assertFailure("TRANSPORT", null, Duration.ofSeconds(2));
+        assertTrace(PROD, false, null, "A");
+    }
+
+    @Test
+    void responseThatStallsAfterHeadersTimesOut() {
+        script.addAll(List.of(ok(NEXT), new Reply(200, END, null, Mode.STALLED)));
+        assertFailure("TIMEOUT", null, Duration.ofSeconds(1));
+        assertTrace(PROD, false, null, "A");
+    }
+
+    @Test
+    void callerDeadlineStopsEvenAnEndlessSequenceOfDistinctCursors() {
+        script.add(ok(NEXT));
+        script.add(new Reply(200, "", null, Mode.GENERATED));
+        assertFailure("TIMEOUT", null, Duration.ofSeconds(3), Duration.ofSeconds(1));
+        assertTrue(hits.get() >= 2, "Fixture must serve a prefix before the caller deadline");
+    }
+
+    @Test
+    void redirectDoesNotSendARequestToTheTarget() {
+        script.add(new Reply(307, "", base.resolve("redirect-target").toString(), Mode.NORMAL));
+        assertFailure("HTTP_STATUS", 307, Duration.ofSeconds(2));
+        assertTrace(PROD, false, (String) null);
+    }
+
+    @Test
+    void loopbackEndpointCannotBeSubstitutedByAnExternalAddress() {
+        var error = assertThrows(IllegalArgumentException.class,
+                () -> endpoint("SANDBOX", URI.create("https://example.invalid/rest/"), Duration.ofSeconds(1)));
+        assertFalse(error.toString().contains("example.invalid"));
+        assertTrue(seen.isEmpty());
+    }
+
+    @Test
+    void absentAccountIsRejectedBeforeTransport() {
+        assertThrows(IllegalArgumentException.class, () -> query("", false));
+        assertTrue(seen.isEmpty());
+    }
+
+    private void assertFailure(String kind, Integer status, Duration timeout) {
+        assertFailure(kind, status, timeout, Duration.ofSeconds(6));
+    }
+
+    private void assertFailure(String kind, Integer status, Duration timeout, Duration deadline) {
+        var ex = assertThrows(TInvestOperationsClient.ReadFailure.class, () -> read("PRODUCTION", false, timeout, deadline));
+        assertEquals(kind, ex.kind().name());
+        assertEquals(status, ex.httpStatus());
+        assertNull(ex.getCause(), "Must not retain diagnostics supplied by the source or HTTP library");
+        for (String secret : List.of(TOKEN, "fixture-private-payload", "fixture-account", "wrong-fixture-account")) {
+            assertFalse(ex.toString().contains(secret), "Diagnostic contains sensitive fixture data");
+        }
+    }
+
+    private void assertTrace(String path, boolean filtered, String... cursors) {
+        assertEquals(cursors.length, seen.size(), "Unexpected request count");
+        for (int i = 0; i < cursors.length; i++) {
+            Seen attempt = seen.get(i);
+            assertEquals(path, attempt.path());
+            assertEquals("POST", attempt.method());
+            assertTrue(attempt.authorized(), "Fixture authorization mismatch");
+            assertTrue(attempt.json(), "Incorrect request media type");
+            var expected = (ObjectNode) JSON.readTree(filtered ? QUERY : """
+                    {"accountId":"fixture-account","from":"2026-02-01T00:00:00.123456789Z","to":"2026-02-02T00:00:00Z"}
+                    """);
+            if (cursors[i] != null) expected.put("cursor", cursors[i]);
+            assertTrue(expected.equals(attempt.body()), "HTTP request differs from the fixture contract at page " + (i + 1));
+        }
+    }
+
+    private void respond(HttpExchange exchange) throws IOException {
+        try (exchange) {
+            int i = hits.getAndIncrement();
+            seen.add(new Seen(exchange.getRequestURI().toString(), exchange.getRequestMethod(),
+                    ("Bearer " + TOKEN).equals(exchange.getRequestHeaders().getFirst("Authorization")),
+                    "application/json".equals(exchange.getRequestHeaders().getFirst("Content-Type")),
+                    JSON.readTree(exchange.getRequestBody())));
+            Reply reply;
+            if (i < script.size()) reply = script.get(i);
+            else if (!script.isEmpty() && script.getLast().mode() == Mode.GENERATED) reply = script.getLast();
+            else reply = new Reply(500, "", null, Mode.NORMAL);
+            if (reply.mode() == Mode.GENERATED) {
+                try { Thread.sleep(Duration.ofMillis(70)); }
+                catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return; }
+                reply = ok("{\"hasNext\":true,\"nextCursor\":\"generated-" + i + "\",\"items\":[]}");
+            }
+            if (reply.location() != null) exchange.getResponseHeaders().set("Location", reply.location());
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            byte[] data = reply.body().getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(reply.status(), reply.mode() == Mode.TRUNCATED ? data.length + 10L : data.length);
+            if (reply.mode() == Mode.STALLED) {
+                exchange.getResponseBody().write(data, 0, 1);
+                exchange.getResponseBody().flush();
+                try { Thread.sleep(Duration.ofSeconds(4)); }
+                catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return; }
+            } else {
+                exchange.getResponseBody().write(data);
+            }
+        }
+    }
+
+    private static Reply ok(String body) { return new Reply(200, body, null, Mode.NORMAL); }
+    private enum Mode { NORMAL, TRUNCATED, STALLED, GENERATED }
+    private record Reply(int status, String body, String location, Mode mode) {}
+    private record Seen(String path, String method, boolean authorized, boolean json, JsonNode body) {}
+
+    private TInvestOperationsClient.CursorRead read(String environment, boolean filtered, Duration timeout) {
+        return read(environment, filtered, timeout, Duration.ofSeconds(6));
+    }
+
+    private TInvestOperationsClient.CursorRead read(String environment, boolean filtered, Duration timeout, Duration deadline) {
+        try (var client = new TInvestOperationsClient(endpoint(environment, base, timeout, deadline))) {
+            return client.readAll(query("fixture-account", filtered), TOKEN);
+        }
+    }
+
+    private TInvestOperationsConfig endpoint(String environment, URI uri, Duration timeout) {
+        return endpoint(environment, uri, timeout, Duration.ofSeconds(6));
+    }
+
+    private TInvestOperationsConfig endpoint(String environment, URI uri, Duration timeout, Duration deadline) {
+        return TInvestOperationsConfig.loopback(TInvestOperationsConfig.Environment.valueOf(environment), uri, timeout, deadline);
+    }
+
+    private TInvestOperationsClient.Query query(String account, boolean filtered) {
+        var filters = filtered ? new TInvestOperationsClient.Filters("fixture-instrument", List.of("OPERATION_TYPE_SELL", "OPERATION_TYPE_BUY"),
+                "OPERATION_STATE_EXECUTED", false, false, true) : null;
+        return new TInvestOperationsClient.Query(account, Instant.parse(FROM), Instant.parse(TO), filtered ? 3 : null, filters);
+    }
+}

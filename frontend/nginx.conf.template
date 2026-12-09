@@ -8,6 +8,12 @@ map "$request_method:$uri" $web_backend {
     ~^(GET|OPTIONS):/api/(auth/(csrf|me)|securities|settings)$ portfolio_backend;
     ~^PUT:/api/settings$ portfolio_backend;
     ~^(POST|OPTIONS):/api/settings/telegram/(link-code|confirm)$ portfolio_backend;
+    ~^GET:/api/broker-connections(/status)?$ portfolio_backend;
+    ~^POST:/api/broker-connections/drafts$ portfolio_backend;
+    "~^GET:/api/broker-connections/drafts/[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$" portfolio_backend;
+    "~^POST:/api/broker-connections/drafts/[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}/(accounts|choose)$" portfolio_backend;
+    "~^DELETE:/api/broker-connections/[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$" portfolio_backend;
+    "~^POST:/api/broker-connections/[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}/(read-check|rotate-key)$" portfolio_backend;
     ~^(GET|POST|OPTIONS):/api/portfolios$ portfolio_backend;
     ~^(GET|PUT|DELETE|OPTIONS):/api/portfolios/[0-9]+$ portfolio_backend;
     ~^(GET|OPTIONS):/api/portfolios/[0-9]+/(metrics|value-history|dividend-calendar)$ portfolio_backend;
@@ -62,6 +68,7 @@ server {
     }
 
     location ~ ^/(actuator|internal|swagger-ui|v3/api-docs)(/|$) { return 404; }
+    location ~ ^/(credential-deposit|broker-peer)(/|$) { return 404; }
 
     location / {
         try_files $uri $uri/ /index.html;
