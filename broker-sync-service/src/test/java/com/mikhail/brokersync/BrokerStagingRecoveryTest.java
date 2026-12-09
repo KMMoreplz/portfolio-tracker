@@ -106,6 +106,14 @@ class BrokerStagingRecoveryTest {
         assertEquals(ImportStaging.Result.STORED,staging.stage(valid,1,null,true,List.of()));
     }
 
+    @Test void databaseCanKeepCursorAndExactWireEvidenceWithTheConfirmedPage() {
+        var columns = jdbc.sql("""
+                SELECT column_name FROM information_schema.columns
+                WHERE table_schema='broker_sync' AND table_name='import_acquired_page' AND data_type='bytea'
+                """).query(String.class).list();
+        assertTrue(columns.containsAll(List.of("next_cursor", "raw_page")), "Durable cursor and raw page storage is absent");
+    }
+
     private int checkpoint(UUID run) {
         return jdbc.sql("SELECT checkpoint FROM broker_sync.import_run WHERE run_id=:run").param("run",run).query(Integer.class).single();
     }

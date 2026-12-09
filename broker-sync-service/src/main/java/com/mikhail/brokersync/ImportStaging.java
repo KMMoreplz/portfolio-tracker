@@ -13,7 +13,7 @@ import tools.jackson.databind.ObjectMapper;
 import java.util.List;
 import java.util.UUID;
 
-/** Internal staging API. The authorized acquisition client is not part of this module yet. */
+/** Internal staging API. Legacy E4 entry points and the in-transaction primitives for acquisition. */
 @Service
 public class ImportStaging {
     public record Raw(UUID observationId,String evidence) {}
@@ -55,12 +55,17 @@ public class ImportStaging {
     @Transactional
     public Result stage(UUID runId,int seq,String previous,boolean last,List<Raw> records) {
         var run=current(runId);
-        if (run==null) return Result.FENCED;
+        if (run==null || acquisition(runId)) return Result.FENCED;
+        return stage(run,seq,previous,last,records,false);
+    }
+
+    Result stage(Run run,int seq,String previous,boolean last,List<Raw> records,boolean acquired) {
+        var runId=run.id();
         if (run.conflict()) return Result.CONFLICT;
         if (records==null || records.size()>BrokerImportV1.MAX_OBSERVATIONS || seq<1
                 || (seq==1 ? previous!=null : !BrokerImportV1.hex(previous))) throw new IllegalArgumentException("Invalid page shape");
         for (var raw:records) if (raw==null || raw.observationId()==null || raw.evidence()==null || raw.evidence().isEmpty()
-                || raw.evidence().length()>65536) throw new IllegalArgumentException("Invalid observation evidence");
+                || (!acquired && raw.evidence().length()>65536)) throw new IllegalArgumentException("Invalid observation evidence");
         var normalized=records.stream().map(r -> new BrokerImportV1.Observation(r.observationId(),Inbox.hash(r.evidence()))).toList();
         if (normalized.stream().map(BrokerImportV1.Observation::observationId).distinct().count()!=records.size()) {
             throw new IllegalArgumentException("Duplicate observation reference in page");
@@ -85,7 +90,12 @@ public class ImportStaging {
     @Transactional
     public Result seal(UUID runId,boolean coverageProved) {
         var run=current(runId);
-        if (run==null) return Result.FENCED;
+        if (run==null || acquisition(runId)) return Result.FENCED;
+        return seal(run,coverageProved);
+    }
+
+    Result seal(Run run,boolean coverageProved) {
+        var runId=run.id();
         if (run.conflict()) return Result.CONFLICT;
         if (!run.exhausted()) return Result.FENCED;
         var pages=jdbc.sql("""
@@ -121,7 +131,7 @@ public class ImportStaging {
         outbox.append(new Outbox.Event(payload.eventId(),topic,payload.key(),ordered,wire));
     }
 
-    private Result conflict(UUID run) {
+    Result conflict(UUID run) {
         var state=find(run);
         if (jdbc.sql("UPDATE broker_sync.import_run SET conflict=true WHERE run_id=:run AND NOT conflict").param("run",run).update()==1) {
             append(state,BrokerImportV1.CONFLICT,new BrokerImportV1(1,UUID.randomUUID(),state.account(),run,state.generation(),run,
@@ -130,7 +140,7 @@ public class ImportStaging {
         return Result.CONFLICT;
     }
 
-    private Run current(UUID runId) {
+    Run current(UUID runId) {
         var before=find(runId);
         if (before==null || before.generation()!=lockAccount(before.account())) return null;
         return find(runId);
@@ -141,7 +151,12 @@ public class ImportStaging {
                 .param("account",account).query(Long.class).single();
     }
 
-    private Run find(UUID run) {
+    private boolean acquisition(UUID run) {
+        return jdbc.sql("SELECT EXISTS(SELECT FROM broker_sync.import_acquisition WHERE run_id=:run)")
+                .param("run",run).query(Boolean.class).single();
+    }
+
+    Run find(UUID run) {
         return jdbc.sql("SELECT run_id,account_id,generation,context_digest,mode,checkpoint,last_digest,exhausted,terminal_digest,conflict FROM broker_sync.import_run WHERE run_id=:run")
                 .param("run",run).query((r,i) -> new Run(r.getObject(1,UUID.class),r.getObject(2,UUID.class),r.getLong(3),
                         r.getString(4),r.getString(5),r.getInt(6),r.getString(7),r.getBoolean(8),r.getString(9),r.getBoolean(10))).optional().orElse(null);

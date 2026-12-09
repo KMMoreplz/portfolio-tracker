@@ -1,0 +1,124 @@
+package com.mikhail.portfolio.broker;
+
+import com.mikhail.portfolio.security.SessionUser;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpSession;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.http.CacheControl;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
+
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.function.Supplier;
+
+@RestController
+@RequestMapping("/api/broker-connections")
+public class BrokerConnectionsController {
+    private final ObjectProvider<BrokerConnections> provider;
+    public BrokerConnectionsController(ObjectProvider<BrokerConnections> provider) { this.provider = provider; }
+
+    @GetMapping("/status") ResponseEntity<Map<String, Boolean>> status() {
+        return safe(Map.of("enabled", provider.getIfAvailable() != null));
+    }
+
+    @GetMapping ResponseEntity<List<BrokerAuthority.Account>> list(@AuthenticationPrincipal SessionUser user) {
+        return safe(attempt(() -> required().connections(user.userId())));
+    }
+
+    @PostMapping("/drafts") ResponseEntity<BrokerConnections.Draft> begin(@AuthenticationPrincipal SessionUser user,
+            HttpServletRequest request, @RequestBody Start input) {
+        var connections = required();
+        if (!"SANDBOX".equals(input.environment()) && !"PRODUCTION".equals(input.environment())) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        }
+        var session = BrokerSessions.bind(request, user.userId());
+        return safe(found(attempt(() -> connections.begin(user.userId(), session, input.environment(), input.accountId()))));
+    }
+
+    @GetMapping("/drafts/{id}") ResponseEntity<Map<String, String>> draft(@AuthenticationPrincipal SessionUser user,
+            HttpServletRequest request, @PathVariable UUID id) {
+        return safe(Map.of("state", found(attempt(() -> required().status(user.userId(), session(request), id)))));
+    }
+
+    @PostMapping("/drafts/{id}/accounts") ResponseEntity<List<String>> accounts(@AuthenticationPrincipal SessionUser user,
+            HttpServletRequest request, @PathVariable UUID id) {
+        return safe(found(attempt(() -> required().accounts(user.userId(), session(request), id))));
+    }
+
+    @PostMapping("/drafts/{id}/choose") ResponseEntity<Map<String, String>> choose(@AuthenticationPrincipal SessionUser user,
+            HttpServletRequest request, @PathVariable UUID id, @RequestBody Choose input) {
+        return safe(Map.of("state", found(attempt(() -> required().select(user.userId(), session(request), id, input.externalRef())))));
+    }
+
+    @DeleteMapping("/{account}") ResponseEntity<Void> revoke(@AuthenticationPrincipal SessionUser user, @PathVariable UUID account) {
+        if (!attempt(() -> required().revoke(user.userId(), account))) throw new ResponseStatusException(HttpStatus.NOT_FOUND);
+        return ResponseEntity.noContent().cacheControl(CacheControl.noStore()).build();
+    }
+
+    @PostMapping("/{account}/read-check") ResponseEntity<Void> read(@AuthenticationPrincipal SessionUser user, @PathVariable UUID account) {
+        if (!attempt(() -> required().checkRead(user.userId(), account))) throw new ResponseStatusException(HttpStatus.NOT_FOUND);
+        return ResponseEntity.noContent().cacheControl(CacheControl.noStore()).build();
+    }
+
+    @PostMapping("/{account}/rotate-key") ResponseEntity<Void> rotate(@AuthenticationPrincipal SessionUser user, @PathVariable UUID account) {
+        if (!attempt(() -> required().rotate(user.userId(), account))) throw new ResponseStatusException(HttpStatus.NOT_FOUND);
+        return ResponseEntity.noContent().cacheControl(CacheControl.noStore()).build();
+    }
+
+    @GetMapping("/{account}/imports") ResponseEntity<BrokerConnections.ImportView> importStatus(@AuthenticationPrincipal SessionUser user,
+            @PathVariable UUID account) {
+        return safe(found(attempt(() -> required().ownerImport(user.userId(),account,null))));
+    }
+
+    @PostMapping("/{account}/imports") ResponseEntity<BrokerConnections.ImportView> startImport(@AuthenticationPrincipal SessionUser user,
+            @PathVariable UUID account,@RequestBody ImportStart request) {
+        final com.mikhail.common.broker.BrokerAcquisition.Query query;
+        try {
+            var from=java.time.Instant.parse(request.from()); var to=java.time.Instant.parse(request.to());
+            if (!from.isBefore(to)) throw new IllegalArgumentException();
+            query=new com.mikhail.common.broker.BrokerAcquisition.Query(from,to,100,null,null,null,false,false,false);
+        } catch (RuntimeException invalid) { throw new ResponseStatusException(HttpStatus.BAD_REQUEST); }
+        return safe(found(attempt(() -> required().requestOwnerImport(user.userId(),account,query))));
+    }
+
+    @PostMapping("/{account}/imports/{run}/advance") ResponseEntity<BrokerConnections.ImportView> advanceImport(@AuthenticationPrincipal SessionUser user,
+            @PathVariable UUID account,@PathVariable UUID run) {
+        return safe(found(attempt(() -> required().advanceOwnerImport(user.userId(),account,run))));
+    }
+
+    @PostMapping("/{account}/imports/{run}/reconcile") ResponseEntity<BrokerConnections.ImportView> reconcileImport(@AuthenticationPrincipal SessionUser user,
+            @PathVariable UUID account,@PathVariable UUID run) {
+        return safe(found(attempt(() -> required().reconcileImport(user.userId(),account,run))));
+    }
+
+    private BrokerConnections required() {
+        var operations = provider.getIfAvailable();
+        if (operations == null) throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
+        return operations;
+    }
+    private static UUID session(HttpServletRequest request) {
+        HttpSession session = request.getSession(false);
+        if (session == null || !(session.getAttribute(BrokerSessions.KEY) instanceof BrokerSessions.Binding bound)) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND);
+        }
+        return bound.ref();
+    }
+    private static <T> T found(T value) {
+        if (value == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND);
+        return value;
+    }
+    private static <T> T attempt(Supplier<T> command) {
+        try { return command.get(); }
+        catch (ResponseStatusException denied) { throw denied; }
+        catch (RuntimeException unavailable) { throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE); }
+    }
+    private static <T> ResponseEntity<T> safe(T value) { return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(value); }
+    record ImportStart(String from,String to) {}
+    record Start(String environment, UUID accountId) {}
+    record Choose(String externalRef) {}
+}
