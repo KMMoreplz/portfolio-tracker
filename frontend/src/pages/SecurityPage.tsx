@@ -13,6 +13,7 @@ import { request } from '../api/client'
 import { formatDate, formatDateTime, formatMoney } from '../api/format'
 import type { Dividends, NewsItem, Quote, QuoteCandle } from '../api/types'
 import ErrorBanner from '../components/ErrorBanner'
+import LedgerAnalyticsPanel from './LedgerAnalyticsPanel'
 
 function historyWithGaps(candles: QuoteCandle[]) {
   const byDay = new Map(candles.map(point => [point.date, point]))
@@ -106,6 +107,7 @@ export default function SecurityPage() {
         </Link>
       </div>
 
+      <LedgerAnalyticsPanel view="security" ticker={ticker} />
       {loading && <div className="page-loading">Загрузка данных по бумаге…</div>}
 
       {!loading && (
