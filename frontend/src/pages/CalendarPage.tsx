@@ -5,6 +5,7 @@ import { formatDate, formatMoney, formatQuantity } from '../api/format'
 import type { DividendCalendar } from '../api/types'
 import EmptyState from '../components/EmptyState'
 import ErrorBanner from '../components/ErrorBanner'
+import LedgerAnalyticsPanel from './LedgerAnalyticsPanel'
 import { usePortfolios } from '../portfolios/PortfoliosContext'
 
 /** Дивидендный календарь: предстоящие выплаты по бумагам из портфеля. */
@@ -33,6 +34,7 @@ export default function CalendarPage() {
         )}
       </div>
 
+      <LedgerAnalyticsPanel view="calendar" />
       {selected ? (
         // Keep the selector mounted, but never reuse a previous selection's calendar state.
         <PortfolioCalendar key={selected.id} portfolioId={selected.id} />

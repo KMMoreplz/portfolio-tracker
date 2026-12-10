@@ -6,6 +6,7 @@ map "$request_method:$uri" $web_backend {
     default "";
     ~^(POST|OPTIONS):/api/auth/(register|login|logout)$ portfolio_backend;
     ~^(GET|OPTIONS):/api/(auth/(csrf|me)|securities|settings)$ portfolio_backend;
+    ~^GET:/api/market-reference/mcftr$ portfolio_backend;
     ~^PUT:/api/settings$ portfolio_backend;
     ~^(POST|OPTIONS):/api/settings/telegram/(link-code|confirm)$ portfolio_backend;
     ~^GET:/api/broker-connections(/status)?$ portfolio_backend;

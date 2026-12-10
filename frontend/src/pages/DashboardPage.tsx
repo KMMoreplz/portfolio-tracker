@@ -22,6 +22,8 @@ import type { HistoryGapReason, Metrics, ValueHistory } from '../api/types'
 import CreatePortfolioForm from '../components/CreatePortfolioForm'
 import EmptyState from '../components/EmptyState'
 import ErrorBanner from '../components/ErrorBanner'
+import LedgerAnalyticsPanel from './LedgerAnalyticsPanel'
+import McftrReferenceCard from './McftrReferenceCard'
 import { usePortfolios } from '../portfolios/PortfoliosContext'
 
 const HISTORY_DAYS = 30
@@ -110,11 +112,13 @@ export default function DashboardPage() {
     return (
       <section className="page">
         <h1 className="page-title">Дашборд</h1>
+        <McftrReferenceCard />
         <div className="card">
           <h2 className="card-title">Портфелей пока нет</h2>
           <p className="muted">Создайте первый портфель, чтобы добавлять сделки и смотреть аналитику.</p>
           <CreatePortfolioForm />
         </div>
+        <LedgerAnalyticsPanel view="dashboard" />
       </section>
     )
   }
@@ -143,6 +147,8 @@ export default function DashboardPage() {
         )}
       </div>
 
+      <McftrReferenceCard />
+      <LedgerAnalyticsPanel view="dashboard" />
       {pageLoading && <div className="page-loading">Загрузка показателей…</div>}
       {pageError && <ErrorBanner message={pageError} />}
 

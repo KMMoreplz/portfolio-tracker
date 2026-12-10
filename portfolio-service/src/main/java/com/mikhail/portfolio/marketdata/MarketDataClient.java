@@ -37,24 +37,49 @@ public class MarketDataClient {
 
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(3);
     private static final Duration READ_TIMEOUT = Duration.ofSeconds(8);
+    private static final Duration MCFTR_READ_TIMEOUT = Duration.ofSeconds(15);
     private static final BigDecimal MAX_AUDIT_PRICE = new BigDecimal("999999999999.99999999");
     private static final BigDecimal MIN_AUDIT_PRICE = new BigDecimal("0.00000001");
     private static final Instant MIN_AUDIT_INSTANT = Instant.parse("0001-01-01T00:00:00Z");
     private static final Instant MAX_AUDIT_INSTANT = Instant.parse("9999-12-31T23:59:59Z");
 
     private final RestClient restClient;
+    private final RestClient mcftrRestClient;
     private final boolean configured;
 
     public MarketDataClient(RestClient.Builder restClientBuilder,
                             @Value("${app.market-data.base-url:}") String baseUrl) {
         this.configured = baseUrl != null && !baseUrl.isBlank();
+        String targetUrl = configured ? baseUrl : "http://localhost";
         SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
         requestFactory.setConnectTimeout(CONNECT_TIMEOUT);
         requestFactory.setReadTimeout(READ_TIMEOUT);
+        SimpleClientHttpRequestFactory mcftrRequestFactory = new SimpleClientHttpRequestFactory();
+        mcftrRequestFactory.setConnectTimeout(CONNECT_TIMEOUT);
+        mcftrRequestFactory.setReadTimeout(MCFTR_READ_TIMEOUT);
+        this.mcftrRestClient = restClientBuilder.clone()
+                .baseUrl(targetUrl)
+                .requestFactory(mcftrRequestFactory)
+                .build();
         this.restClient = restClientBuilder
-                .baseUrl(configured ? baseUrl : "http://localhost")
+                .baseUrl(targetUrl)
                 .requestFactory(requestFactory)
                 .build();
+    }
+
+    public com.mikhail.common.marketdata.McftrReference mcftrReference() {
+        if (!configured) return com.mikhail.common.marketdata.McftrReference.unavailable();
+        try {
+            var value = mcftrRestClient.get().uri("/internal/market-reference/mcftr").retrieve()
+                    .body(com.mikhail.common.marketdata.McftrReference.class);
+            if (value == null || !value.available() || value.close() == null || value.date() == null
+                    || !com.mikhail.common.marketdata.McftrReference.SOURCE.equals(value.source())) {
+                return com.mikhail.common.marketdata.McftrReference.unavailable();
+            }
+            return value;
+        } catch (RestClientException unavailable) {
+            return com.mikhail.common.marketdata.McftrReference.unavailable();
+        }
     }
 
     public List<FxRate> exchangeRates(Set<LocalDate> dates, Set<Currency> currencies) {
@@ -173,15 +198,26 @@ public class MarketDataClient {
      * Пустой Optional — у тикера нет истории (404), это не ошибка доступа.
      */
     public Optional<List<MarketDataCandle>> history(VerifiedListing route, LocalDate from, LocalDate to) {
-        String ticker = route.ticker();
-        String isin = route.isin();
+        return history(route.ticker(), from, to, params(route));
+    }
+
+    /** Issue-bound series; no ticker-only lookup for a ledger valuation. */
+    public Optional<List<MarketDataCandle>> issueHistory(String ticker, String isin, LocalDate from, LocalDate to) {
+        if (isin == null || !isin.matches("[A-Z]{2}[A-Z0-9]{9}[0-9]")) return Optional.empty();
+        var query = new org.springframework.util.LinkedMultiValueMap<String,String>();
+        query.add("isin",isin);
+        return history(ticker,from,to,query);
+    }
+
+    private Optional<List<MarketDataCandle>> history(String ticker, LocalDate from, LocalDate to,
+            org.springframework.util.MultiValueMap<String,String> query) {
         if (!configured) {
             throw new MarketDataUnavailableException("app.market-data.base-url не задан");
         }
         try {
             MarketDataCandle[] body = restClient.get()
                     .uri(uri -> uri.path("/api/quotes/{ticker}/history").queryParam("from", from).queryParam("to", to)
-                            .queryParams(params(route)).build(ticker))
+                            .queryParams(query).build(ticker))
                     .retrieve()
                     .body(MarketDataCandle[].class);
             return body == null ? Optional.empty() : Optional.of(java.util.Arrays.stream(body).filter(java.util.Objects::nonNull).toList());
