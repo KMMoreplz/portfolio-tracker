@@ -1,5 +1,6 @@
 package com.mikhail.marketdata.web;
 
+import com.mikhail.common.marketdata.InstrumentInfo;
 import com.mikhail.common.marketdata.VerifiedListing;
 
 import com.mikhail.marketdata.service.QuoteRefreshService;
@@ -42,6 +43,19 @@ public class QuoteController {
     public QuoteController(QuoteService quoteService, QuoteRefreshService quoteRefreshService) {
         this.quoteService = quoteService;
         this.quoteRefreshService = quoteRefreshService;
+    }
+
+    @GetMapping("/instruments/{ticker}")
+    public ResponseEntity<InstrumentInfo> instrument(
+            @PathVariable String ticker,
+            @RequestParam(required = false) String isin) {
+        String normalized = TickerFormat.normalize(ticker);
+        if (isin != null && !isin.matches("[A-Z]{2}[A-Z0-9]{9}[0-9]")) {
+            throw new IllegalArgumentException("Некорректный ISIN");
+        }
+        return quoteService.getInstrument(normalized, isin)
+                .map(ResponseEntity::ok)
+                .orElseThrow(() -> new TickerNotFoundException(normalized));
     }
 
     @GetMapping("/quotes")

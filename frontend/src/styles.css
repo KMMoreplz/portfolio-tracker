@@ -119,6 +119,11 @@ a:hover {
     gap: 8px;
   }
 
+  .app-nav {
+    flex: 1 1 100%;
+    max-width: 100%;
+  }
+
   .app-main {
     padding: 12px;
   }
@@ -706,7 +711,7 @@ a:hover {
 
 @media (max-width: 900px) {
   .two-columns {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -744,4 +749,92 @@ a:hover {
   font-size: 30px;
   font-weight: 700;
   letter-spacing: 0.15em;
+}
+
+/* --- Ребалансировка --- */
+
+.rebalance-page,
+.rebalance-page .card,
+.rebalance-page .stat-card,
+.rebalance-page .two-columns > *,
+.rebalance-page .stats-grid > *,
+.rebalance-page .form-row > *,
+.rebalance-page .field,
+.rebalance-page .field input,
+.rebalance-page .field select,
+.rebalance-page .portfolio-select,
+.rebalance-page .portfolio-select select {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.rebalance-page .table-wrap {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.rebalance-page .error-banner {
+  flex-wrap: wrap;
+  word-break: break-word;
+}
+
+.rebalance-page .rebalance-form {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rebalance-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rebalance-status-row {
+  margin-top: 8px;
+}
+
+.rebalance-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin-top: 4px;
+}
+
+.rebalance-warning-list {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.rebalance-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+  margin: 0;
+}
+
+.rebalance-kv-grid dt {
+  color: var(--muted);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.rebalance-kv-grid dd {
+  margin: 4px 0 0;
+}
+
+@media (max-width: 480px) {
+  .rebalance-page .page-header,
+  .rebalance-page .form-actions {
+    flex-wrap: wrap;
+  }
+
+  .rebalance-page .portfolio-select select {
+    max-width: 100%;
+  }
 }

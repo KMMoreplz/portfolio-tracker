@@ -6,6 +6,7 @@ const NAV_ITEMS = [
   { to: '/', label: 'Дашборд', end: true },
   { to: '/transactions', label: 'Сделки', end: false },
   { to: '/calendar', label: 'Дивидендный календарь', end: false },
+  { to: '/rebalance', label: 'Ребалансировка', end: false },
   { to: '/settings', label: 'Настройки', end: false },
 ]
 

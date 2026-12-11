@@ -4,6 +4,7 @@ import Layout from './components/Layout'
 import AuthPage from './pages/AuthPage'
 import CalendarPage from './pages/CalendarPage'
 import DashboardPage from './pages/DashboardPage'
+import RebalancePage from './pages/RebalancePage'
 import SecurityPage from './pages/SecurityPage'
 import SettingsPage from './pages/SettingsPage'
 import TransactionsPage from './pages/TransactionsPage'
@@ -33,6 +34,7 @@ export default function App() {
           <Route path="/" element={<DashboardPage />} />
           <Route path="/transactions" element={<TransactionsPage />} />
           <Route path="/calendar" element={<CalendarPage />} />
+          <Route path="/rebalance" element={<RebalancePage />} />
           <Route path="/security/:ticker" element={<SecurityPage />} />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />

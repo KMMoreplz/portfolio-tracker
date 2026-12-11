@@ -6,6 +6,7 @@ import com.mikhail.common.domain.Currency;
 import com.mikhail.common.marketdata.FxRate;
 import com.mikhail.common.marketdata.BondPrice;
 import com.mikhail.common.marketdata.InstrumentIdentity;
+import com.mikhail.common.marketdata.InstrumentInfo;
 import com.mikhail.common.marketdata.Quote;
 import com.mikhail.common.marketdata.QuoteFreshness;
 import com.mikhail.common.marketdata.QuoteObservation;
@@ -249,6 +250,47 @@ public class MarketDataClient {
         query.add("isin", isin);
         if (forceRefresh) query.add("forceRefresh", "true");
         return history(ticker, from, to, query);
+    }
+
+    /**
+     * Подтверждённые метаданные инструмента (лотность, валюта, ISIN, kind) для расчёта лотов.
+     * Пустой Optional — инструмент или метаданные не подтверждены (404).
+     */
+    public Optional<InstrumentInfo> instrumentInfo(String ticker, String expectedIsin) {
+        if (!configured) {
+            throw new MarketDataUnavailableException("app.market-data.base-url не задан");
+        }
+        if (ticker == null || ticker.isBlank()) {
+            return Optional.empty();
+        }
+        String normalized = ticker.trim().toUpperCase(java.util.Locale.ROOT);
+        if (expectedIsin != null && !expectedIsin.matches("[A-Z]{2}[A-Z0-9]{9}[0-9]")) {
+            return Optional.empty();
+        }
+        try {
+            InstrumentInfo body = restClient.get()
+                    .uri(uri -> {
+                        var builder = uri.path("/api/instruments/{ticker}");
+                        if (expectedIsin != null) builder.queryParam("isin", expectedIsin);
+                        return builder.build(normalized);
+                    })
+                    .retrieve()
+                    .body(InstrumentInfo.class);
+            if (body == null || !normalized.equals(body.ticker()) || body.lotSize() < 1
+                    || body.currency() == null || !body.currency().matches("[A-Z]{3}")
+                    || body.identity() == null || !body.identity().isValid()
+                    || body.source() == null || body.source().isBlank()
+                    || InMemoryMarketDataProvider.SOURCE.equals(body.source())
+                    || (expectedIsin != null && (!expectedIsin.equals(body.isin())
+                            || !expectedIsin.equals(body.identity().isin())))) {
+                return Optional.empty();
+            }
+            return Optional.of(body);
+        } catch (org.springframework.web.client.HttpClientErrorException.NotFound e) {
+            return Optional.empty();
+        } catch (RestClientException e) {
+            throw new MarketDataUnavailableException("market-data-service недоступен", e);
+        }
     }
 
     private Optional<List<MarketDataCandle>> history(String ticker, LocalDate from, LocalDate to,

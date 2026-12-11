@@ -723,6 +723,83 @@ class MarketDataServiceIntegrationTest {
                 .andExpect(jsonPath("$[0].title").value("Акции Магнита подорожали после отчёта"));
     }
 
+    @Test
+    void instrumentEndpoint_returnsShareAndBondMetadataAndValidatesIsin() throws Exception {
+        stubInstrument("SBER7", "Сбербанк");
+        mockMvc.perform(get("/api/instruments/SBER7").param("isin", "RU0009029540"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.ticker").value("SBER7"))
+                .andExpect(jsonPath("$.isin").value("RU0009029540"))
+                .andExpect(jsonPath("$.currency").value("RUB"))
+                .andExpect(jsonPath("$.lotSize").value(10))
+                .andExpect(jsonPath("$.source").value("t-invest"))
+                .andExpect(jsonPath("$.identity.kind").value("share"))
+                .andExpect(jsonPath("$.identity.tradingClass").value("TQBR"));
+
+        mockMvc.perform(get("/api/instruments/SBER7").param("isin", "RU0009029541"))
+                .andExpect(status().isNotFound());
+        mockMvc.perform(get("/api/instruments/SBER7").param("isin", "bad-isin"))
+                .andExpect(status().isBadRequest());
+
+        wireMock.resetAll();
+        wireMock.stubFor(WireMock.post(WireMock.urlEqualTo(FIND_INSTRUMENT_PATH))
+                .willReturn(WireMock.okJson("{\"instruments\":[]}")));
+        wireMock.stubFor(WireMock.get(WireMock.urlPathEqualTo("/securities/SU26238RMFS4.json"))
+                .willReturn(WireMock.okJson("""
+                        {
+                          "description": {
+                            "columns": ["name", "value"],
+                            "data": [
+                              ["SECID", "SU26238RMFS4"],
+                              ["ISIN", "RU000A1038V6"],
+                              ["SHORTNAME", "ОФЗ 26238"],
+                              ["TYPE", "ofz_bond"]
+                            ]
+                          },
+                          "boards": {
+                            "columns": ["secid", "boardid", "engine", "market", "is_primary"],
+                            "data": [
+                              ["SU26238RMFS4", "TQOB", "stock", "bonds", "1"]
+                            ]
+                          }
+                        }
+                        """)));
+        wireMock.stubFor(WireMock.get(WireMock.urlPathEqualTo(
+                        "/engines/stock/markets/bonds/boards/TQOB/securities/SU26238RMFS4.json"))
+                .willReturn(WireMock.okJson("""
+                        {
+                          "securities": {
+                            "columns": ["SECID", "BOARDID", "CURRENCYID", "LOTSIZE", "FACEUNIT", "FACEVALUE"],
+                            "data": [
+                              ["SU26238RMFS4", "TQOB", "SUR", 1, "SUR", 1000]
+                            ]
+                          }
+                        }
+                        """)));
+
+        mockMvc.perform(get("/api/instruments/SU26238RMFS4").param("isin", "RU000A1038V6"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.ticker").value("SU26238RMFS4"))
+                .andExpect(jsonPath("$.isin").value("RU000A1038V6"))
+                .andExpect(jsonPath("$.currency").value("RUB"))
+                .andExpect(jsonPath("$.lotSize").value(1))
+                .andExpect(jsonPath("$.source").value("moex-iss"))
+                .andExpect(jsonPath("$.identity.kind").value("bond"))
+                .andExpect(jsonPath("$.identity.tradingClass").value("TQOB"));
+    }
+
+    @Test
+    void instrumentEndpoint_rejectsAmbiguityAndSurfacesSourceOutageAs503() throws Exception {
+        wireMock.stubFor(WireMock.post(WireMock.urlEqualTo(FIND_INSTRUMENT_PATH)).willReturn(WireMock.okJson("""
+                {"instruments":[{"uid":"uid-A","ticker":"AMB7","classCode":"TQBR","instrumentType":"share","isin":"RU0009029540"},
+                                {"uid":"uid-B","ticker":"AMB7","classCode":"SMAL","instrumentType":"share","isin":"RU0009029540"}]}
+                """)));
+        mockMvc.perform(get("/api/instruments/AMB7")).andExpect(status().isNotFound());
+
+        stubAllSourcesWithServerError();
+        mockMvc.perform(get("/api/instruments/DOWN7")).andExpect(status().isServiceUnavailable());
+    }
+
     private void stubInstrument(String ticker) {
         stubInstrument(ticker, "Сбербанк");
     }
