@@ -117,6 +117,8 @@ class MarketDataServiceIntegrationTest {
     void resetState() {
         wireMock.resetAll();
         jdbcClient.sql("DELETE FROM market_data.price_quotes").update();
+        jdbcClient.sql("DELETE FROM market_data.instrument_daily_candle").update();
+        jdbcClient.sql("DELETE FROM market_data.instrument_history_coverage").update();
         resilienceExecutor.reset("t-invest");
         resilienceExecutor.reset("moex-iss");
         resilienceExecutor.reset("smart-lab");
@@ -595,7 +597,11 @@ class MarketDataServiceIntegrationTest {
                 .andExpect(jsonPath("$.source").value("t-invest"))
                 .andExpect(jsonPath("$.upcoming.length()").value(1))
                 .andExpect(jsonPath("$.upcoming[0].amountPerShare").value(33))
-                .andExpect(jsonPath("$.upcoming[0].status").value("UPCOMING"));
+                .andExpect(jsonPath("$.upcoming[0].status").value("UPCOMING"))
+                .andExpect(jsonPath("$.upcoming[0].recordDate").value(lastBuyDate.substring(0, 10)))
+                .andExpect(jsonPath("$.upcoming[0].cutoff").doesNotExist())
+                .andExpect(jsonPath("$.cutoffTimeAvailable").value(false))
+                .andExpect(jsonPath("$.cutoffCeilingReason").value("source_lacks_intraday_cutoff"));
     }
 
     @Test
@@ -607,6 +613,8 @@ class MarketDataServiceIntegrationTest {
         mockMvc.perform(get("/api/dividends/SBER"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.source").value("smart-lab"))
+                .andExpect(jsonPath("$.cutoffTimeAvailable").value(false))
+                .andExpect(jsonPath("$.cutoffCeilingReason").value("source_lacks_intraday_cutoff"))
                 .andExpect(jsonPath("$.upcoming.length()").value(1))
                 .andExpect(jsonPath("$.upcoming[0].amountPerShare").value(33))
                 .andExpect(jsonPath("$.upcoming[0].paymentDate").value(

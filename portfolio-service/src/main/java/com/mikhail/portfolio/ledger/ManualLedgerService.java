@@ -400,17 +400,38 @@ public class ManualLedgerService {
         return recordDividend(manualTarget(ownerId, accountId), cash, tax);
     }
 
+    @Transactional
+    public UUID recordDividend(long ownerId, UUID accountId, long instrumentId, Cash cash, Optional<DividendTax> tax) {
+        return recordPayout(manualTarget(ownerId, accountId), "DIVIDEND", Optional.of(instrumentId), cash, tax);
+    }
+
+    /** Records a confirmed bond coupon linked to a specific security. */
+    @Transactional
+    public UUID recordCoupon(long ownerId, UUID accountId, long instrumentId, Cash cash) {
+        return recordCoupon(ownerId, accountId, instrumentId, cash, Optional.empty());
+    }
+
+    @Transactional
+    public UUID recordCoupon(long ownerId, UUID accountId, long instrumentId, Cash cash, Optional<DividendTax> tax) {
+        return recordPayout(manualTarget(ownerId, accountId), "COUPON", Optional.of(instrumentId), cash, tax);
+    }
+
     UUID recordDividend(Target target, Cash cash, Optional<DividendTax> tax) {
+        return recordPayout(target, "DIVIDEND", Optional.empty(), cash, tax);
+    }
+
+    private UUID recordPayout(Target target, String kind, Optional<Long> instrumentId, Cash cash, Optional<DividendTax> tax) {
         Objects.requireNonNull(tax, "Tax presence must be explicit");
         if (cash.amount().signum() <= 0) {
-            throw new IllegalArgumentException("Dividend must be a cash inflow");
+            throw new IllegalArgumentException(("COUPON".equals(kind) ? "Coupon" : "Dividend") + " must be a cash inflow");
         }
         tax.ifPresent(fact -> {
             if (fact.treatment() == TaxTreatment.INCLUDED_IN_CASH && !cash.currency().equals(fact.cash().currency())) {
                 throw new IllegalArgumentException("Included dividend tax must have the currency of the credit");
             }
         });
-        UUID operation = recordCashOperation(target, "DIVIDEND", cash);
+        UUID operation = recordCashOperation(target, kind, cash);
+        instrumentId.ifPresent(id -> repository.insertPayoutInstrument(operation, id));
         tax.ifPresent(fact -> repository.insertDividendTax(operation, fact));
         return operation;
     }

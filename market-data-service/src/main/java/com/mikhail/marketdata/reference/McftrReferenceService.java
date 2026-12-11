@@ -1,27 +1,17 @@
 package com.mikhail.marketdata.reference;
 
 import tools.jackson.databind.JsonNode;
-import tools.jackson.databind.DeserializationFeature;
-import tools.jackson.databind.json.JsonMapper;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
-import java.time.LocalDate;
-import java.time.Clock;
-import java.time.Duration;
-import java.time.Instant;
-import java.time.ZoneId;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.nio.ByteBuffer;
-import java.io.ByteArrayOutputStream;
-import java.util.List;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
-import java.util.concurrent.Flow;
-import java.util.HashMap;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.Map;
 
 /** Parses the bounded, descending ISS history page without filling gaps. */
@@ -62,7 +52,7 @@ public class McftrReferenceService {
         try {
             var request = HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(12))
                     .header("Accept", "application/json").GET().build();
-            var response = client.send(request, info -> new LimitedBody());
+            var response = client.send(request, info -> McftrIssSupport.limitedBody(8192));
             if (response.statusCode() != 200 || !response.uri().equals(uri)
                     || !response.headers().firstValue("Content-Type").orElse("").startsWith("application/json")) return null;
             cached = parse(response.body(), today);
@@ -76,72 +66,28 @@ public class McftrReferenceService {
         return cached;
     }
 
-    private static final class LimitedBody implements HttpResponse.BodySubscriber<byte[]> {
-        private final CompletableFuture<byte[]> result = new CompletableFuture<>();
-        private final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        private Flow.Subscription subscription;
-        public CompletionStage<byte[]> getBody() { return result; }
-        public void onSubscribe(Flow.Subscription value) { subscription = value; value.request(1); }
-        public void onNext(List<ByteBuffer> buffers) {
-            for (ByteBuffer buffer : buffers) {
-                if (buffer.remaining() > 8192 - bytes.size()) {
-                    subscription.cancel();
-                    result.completeExceptionally(new IllegalArgumentException("response exceeds limit"));
-                    return;
-                }
-                byte[] part = new byte[buffer.remaining()];
-                buffer.get(part);
-                bytes.writeBytes(part);
-            }
-            subscription.request(1);
-        }
-        public void onError(Throwable error) { result.completeExceptionally(error); }
-        public void onComplete() { result.complete(bytes.toByteArray()); }
-    }
-
     public static Snapshot parse(byte[] bytes, LocalDate todayMoscow) {
         if (bytes.length > 8192) throw new IllegalArgumentException("response exceeds limit");
-        JsonNode history = JsonMapper.builder().enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
-                .build().readTree(bytes).get("history");
+        JsonNode history = McftrIssSupport.MAPPER.readTree(bytes).get("history");
         if (history == null || !history.has("columns") || !history.has("data")) throw new IllegalArgumentException("missing history");
         JsonNode columns = history.get("columns");
         JsonNode rows = history.get("data");
         if (!columns.isArray() || !rows.isArray() || rows.size() == 0 || rows.size() > 5) throw new IllegalArgumentException("invalid row count");
-        Map<String, Integer> index = new HashMap<>();
-        for (int i = 0; i < columns.size(); i++) {
-            String name = columns.get(i).asText();
-            if (index.put(name, i) != null) throw new IllegalArgumentException("duplicate column");
-        }
-        for (String required : new String[]{"SECID", "BOARDID", "TRADEDATE", "TRADE_SESSION_DATE", "CLOSE", "CURRENCYID"}) {
-            if (!index.containsKey(required)) throw new IllegalArgumentException("missing column");
-        }
+        Map<String, Integer> index = McftrIssSupport.columnIndex(columns,
+                "SECID", "BOARDID", "TRADEDATE", "TRADE_SESSION_DATE", "CLOSE", "CURRENCYID");
         LocalDate through = todayMoscow.minusDays(1), from = through.minusDays(13), previousDate = null, latest = null;
         BigDecimal first = null, second = null;
         for (JsonNode row : rows) {
-            if (!row.isArray() || row.size() != columns.size()) throw new IllegalArgumentException("invalid row");
-            if (!"MCFTR".equals(text(row, index, "SECID")) || !"RTSI".equals(text(row, index, "BOARDID"))
-                    || !"RUB".equals(text(row, index, "CURRENCYID"))) throw new IllegalArgumentException("invalid series");
-            LocalDate date = LocalDate.parse(text(row, index, "TRADEDATE"));
-            if (!date.equals(LocalDate.parse(text(row, index, "TRADE_SESSION_DATE"))) || date.isBefore(from)
-                    || date.isAfter(through) || (previousDate != null && !date.isBefore(previousDate))) {
+            var parsed = McftrIssSupport.parseRow(row, columns.size(), index, from, through);
+            if (previousDate != null && !parsed.date().isBefore(previousDate)) {
                 throw new IllegalArgumentException("invalid date");
             }
-            JsonNode closeNode = row.get(index.get("CLOSE"));
-            if (closeNode == null || !closeNode.isNumber()) throw new IllegalArgumentException("invalid close");
-            BigDecimal close = new BigDecimal(closeNode.asText());
-            if (close.signum() <= 0) throw new IllegalArgumentException("invalid close");
-            if (first == null) { first = close; latest = date; }
-            else if (second == null) second = close;
-            previousDate = date;
+            if (first == null) { first = parsed.close(); latest = parsed.date(); }
+            else if (second == null) second = parsed.close();
+            previousDate = parsed.date();
         }
         String change = second == null ? null : first.subtract(second).multiply(BigDecimal.valueOf(100))
                 .divide(second, 2, RoundingMode.HALF_EVEN).toPlainString();
         return new Snapshot(first.toPlainString(), change, latest);
-    }
-
-    private static String text(JsonNode row, Map<String, Integer> index, String field) {
-        JsonNode value = row.get(index.get(field));
-        if (value == null || !value.isTextual()) throw new IllegalArgumentException("invalid field " + field);
-        return value.asText();
     }
 }

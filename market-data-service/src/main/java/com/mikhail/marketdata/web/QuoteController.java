@@ -73,6 +73,7 @@ public class QuoteController {
             @RequestParam(required = false) String isin,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate from,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate to,
+            @RequestParam(defaultValue = "false") boolean forceRefresh,
             @RequestParam java.util.Map<String,String> params) {
         String normalized = TickerFormat.normalize(ticker);
         LocalDate today = LocalDate.now(com.mikhail.common.marketdata.MarketCalendar.MOSCOW);
@@ -82,7 +83,7 @@ public class QuoteController {
                 || effectiveFrom.isAfter(effectiveTo) || isin != null && !isin.matches("[A-Z]{2}[A-Z0-9]{9}[0-9]")) {
             throw new IllegalArgumentException("Некорректный диапазон дат или ISIN");
         }
-        return quoteService.getHistory(normalized, isin, effectiveFrom, effectiveTo,route(normalized,isin,params));
+        return quoteService.getHistory(normalized, isin, effectiveFrom, effectiveTo, route(normalized, isin, params), forceRefresh);
     }
 
     private VerifiedListing route(String ticker,String isin,java.util.Map<String,String> params) {

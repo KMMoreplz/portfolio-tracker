@@ -7,6 +7,12 @@ public record MarketDataDividends(
         String ticker,
         String source,
         List<MarketDataDividend> upcoming,
-        List<MarketDataDividend> past
+        List<MarketDataDividend> past,
+        Boolean cutoffTimeAvailable,
+        String cutoffCeilingReason
 ) {
+    public MarketDataDividends(String ticker, String source,
+                               List<MarketDataDividend> upcoming, List<MarketDataDividend> past) {
+        this(ticker, source, upcoming, past, null, null);
+    }
 }

@@ -3,6 +3,7 @@ package com.mikhail.marketdata.reference;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManagerFactory;
@@ -26,6 +27,14 @@ class McftrReferenceConfiguration {
     McftrReferenceService mcftrReferenceService(@Value("${mcftr-reference.enabled:false}") boolean enabled,
                                                 @Value("${mcftr-reference.root-pem:}") String rootPath) {
         return new McftrReferenceService(ISS, Clock.systemUTC(), client(enabled, rootPath));
+    }
+
+    @Bean
+    McftrHistoryService mcftrHistoryService(@Value("${mcftr-reference.enabled:false}") boolean enabled,
+                                            @Value("${mcftr-reference.root-pem:}") String rootPath,
+                                            McftrHistoryRepository repository,
+                                            TransactionTemplate transactions) {
+        return new McftrHistoryService(ISS, Clock.systemUTC(), client(enabled, rootPath), repository, transactions);
     }
 
     static HttpClient client(boolean enabled, String rootPath) {

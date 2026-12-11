@@ -82,6 +82,43 @@ public class MarketDataClient {
         }
     }
 
+    public com.mikhail.common.marketdata.McftrHistory mcftrHistory(LocalDate from, LocalDate through) {
+        return mcftrHistory(from, through, false);
+    }
+
+    public com.mikhail.common.marketdata.McftrHistory mcftrHistory(LocalDate from, LocalDate through, boolean forceRefresh) {
+        if (!configured || from == null || through == null || from.isAfter(through)) {
+            return com.mikhail.common.marketdata.McftrHistory.unavailable("mcftr_coverage_unproven");
+        }
+        try {
+            var value = mcftrRestClient.get()
+                    .uri("/internal/market-reference/mcftr/history?from={from}&through={through}&forceRefresh={forceRefresh}",
+                            from, through, forceRefresh)
+                    .retrieve()
+                    .body(com.mikhail.common.marketdata.McftrHistory.class);
+            if (value == null || !value.available()
+                    || !com.mikhail.common.marketdata.McftrHistory.SERIES.equals(value.series())
+                    || !com.mikhail.common.marketdata.McftrHistory.BOARD.equals(value.board())
+                    || !com.mikhail.common.marketdata.McftrHistory.CURRENCY.equals(value.currency())
+                    || value.coveredFrom() == null || value.coveredThrough() == null
+                    || value.coveredFrom().isAfter(from) || value.coveredThrough().isBefore(through)
+                    || value.points() == null) {
+                return com.mikhail.common.marketdata.McftrHistory.unavailable("mcftr_coverage_unproven");
+            }
+            for (var point : value.points()) {
+                if (point == null || point.date() == null || point.close() == null || point.close().isBlank()) {
+                    return com.mikhail.common.marketdata.McftrHistory.unavailable("mcftr_coverage_unproven");
+                }
+                if (new BigDecimal(point.close()).signum() <= 0) {
+                    return com.mikhail.common.marketdata.McftrHistory.unavailable("mcftr_coverage_unproven");
+                }
+            }
+            return value;
+        } catch (RestClientException | NumberFormatException unavailable) {
+            return com.mikhail.common.marketdata.McftrHistory.unavailable("mcftr_coverage_unproven");
+        }
+    }
+
     public List<FxRate> exchangeRates(Set<LocalDate> dates, Set<Currency> currencies) {
         if (!configured || dates.isEmpty() || currencies.isEmpty()) return List.of();
         try {
@@ -203,10 +240,15 @@ public class MarketDataClient {
 
     /** Issue-bound series; no ticker-only lookup for a ledger valuation. */
     public Optional<List<MarketDataCandle>> issueHistory(String ticker, String isin, LocalDate from, LocalDate to) {
+        return issueHistory(ticker, isin, from, to, false);
+    }
+
+    public Optional<List<MarketDataCandle>> issueHistory(String ticker, String isin, LocalDate from, LocalDate to, boolean forceRefresh) {
         if (isin == null || !isin.matches("[A-Z]{2}[A-Z0-9]{9}[0-9]")) return Optional.empty();
         var query = new org.springframework.util.LinkedMultiValueMap<String,String>();
-        query.add("isin",isin);
-        return history(ticker,from,to,query);
+        query.add("isin", isin);
+        if (forceRefresh) query.add("forceRefresh", "true");
+        return history(ticker, from, to, query);
     }
 
     private Optional<List<MarketDataCandle>> history(String ticker, LocalDate from, LocalDate to,

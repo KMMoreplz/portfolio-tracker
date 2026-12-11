@@ -65,18 +65,27 @@ class LedgerAnalyticsBrowserScenario {
         ledger.recordOpeningPosition(owner,partial,instrument,new OpeningPosition(UUID.randomUUID(),date,bd("2"),"synthetic snapshot",
                 null,false,null));
         var frontend = Path.of("../frontend").toRealPath();
-        var command = new ProcessBuilder("python3",frontend.resolve("tests/e6_browser.py").toString(),
+        var pythonCmd = System.getProperty("os.name","").toLowerCase(java.util.Locale.ROOT).contains("win")
+                && java.nio.file.Files.isExecutable(Path.of("C:\\Python314\\python.exe"))
+                ? "C:\\Python314\\python.exe" : "python3";
+        var command = new ProcessBuilder(pythonCmd,"-u",frontend.resolve("tests/e6_browser.py").toString(),
                 frontend.resolve("dist").toString(),Integer.toString(port),closed.toString(),partial.toString());
+        command.environment().put("NO_PROXY","127.0.0.1,localhost");
+        command.environment().put("no_proxy","127.0.0.1,localhost");
         command.environment().put("E6_FIXTURE_EMAIL",email);
         command.environment().put("E6_FIXTURE_PASSWORD",secret);
         command.redirectErrorStream(true);
+        var logFile = java.nio.file.Files.createTempFile("e6-browser-",".log");
+        command.redirectOutput(logFile.toFile());
         var process = command.start();
-        if (!process.waitFor(90,TimeUnit.SECONDS)) {
-            process.destroyForcibly();
-            throw new AssertionError("E6 browser run timed out");
-        }
-        var output = new String(process.getInputStream().readAllBytes(),StandardCharsets.UTF_8);
+        boolean finished = process.waitFor(90,TimeUnit.SECONDS);
+        if (!finished) process.destroyForcibly();
+        var output = java.nio.file.Files.exists(logFile) ? java.nio.file.Files.readString(logFile,StandardCharsets.UTF_8) : "";
+        java.nio.file.Files.deleteIfExists(logFile);
         System.out.println(output);
+        if (!finished) {
+            throw new AssertionError("E6 browser run timed out. Output:\n" + output);
+        }
         assertThat(process.exitValue()).isZero();
         assertThat(output).contains("E6_BROWSER_OK");
     }

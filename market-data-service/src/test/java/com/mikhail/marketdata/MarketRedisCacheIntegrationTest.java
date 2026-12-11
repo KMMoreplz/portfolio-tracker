@@ -78,6 +78,8 @@ class MarketRedisCacheIntegrationTest {
     void clearFixture() throws Exception {
         wireMock.resetAll();
         jdbc.sql("DELETE FROM market_data.price_quotes").update();
+        jdbc.sql("DELETE FROM market_data.instrument_daily_candle").update();
+        jdbc.sql("DELETE FROM market_data.instrument_history_coverage").update();
         assertThat(REDIS.execInContainer("redis-cli", "FLUSHDB").getStdout()).contains("OK");
         for (String source : new String[]{"t-invest", "moex-iss", "smart-lab", "news-rss"}) resilience.reset(source);
     }
@@ -212,8 +214,12 @@ class MarketRedisCacheIntegrationTest {
         stubInstrument("SBER");
         String candles = "/tinkoff.public.invest.api.contract.v1.MarketDataService/GetCandles";
         wireMock.stubFor(WireMock.post(WireMock.urlEqualTo(candles)).willReturn(WireMock.okJson("""
-                {"priceCurrency":"rub","candles":[{"isComplete":true,"time":"2026-11-07T00:00:00Z",
-                  "open":{"units":"295"},"high":{"units":"300"},"low":{"units":"290"},"close":{"units":"298"}}]}
+                {"priceCurrency":"rub","candles":[
+                  {"isComplete":true,"time":"2026-11-07T00:00:00Z",
+                   "open":{"units":"295"},"high":{"units":"300"},"low":{"units":"290"},"close":{"units":"298"}},
+                  {"isComplete":true,"time":"2026-11-11T00:00:00Z",
+                   "open":{"units":"299"},"high":{"units":"302"},"low":{"units":"298"},"close":{"units":"300"}}
+                ]}
                 """)));
         for (String to : new String[]{"2026-11-10", "2026-11-10", "2026-11-11"}) {
             mvc.perform(get("/api/quotes/SBER/history").param("from", "2026-11-01").param("to", to))

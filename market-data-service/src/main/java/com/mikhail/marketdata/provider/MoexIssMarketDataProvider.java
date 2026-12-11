@@ -1,7 +1,9 @@
 package com.mikhail.marketdata.provider;
 
+import com.mikhail.common.marketdata.BondPrice;
 import com.mikhail.common.marketdata.InstrumentInfo;
 import com.mikhail.common.marketdata.InstrumentIdentity;
+import com.mikhail.common.marketdata.MarketCalendar;
 import com.mikhail.common.marketdata.MarketDataProvider;
 import com.mikhail.common.marketdata.Quote;
 import com.mikhail.common.marketdata.QuoteCandle;
@@ -78,6 +80,26 @@ public class MoexIssMarketDataProvider implements MarketDataProvider {
                 .orElseGet(List::of);
     }
 
+    @Override
+    public List<QuoteCandle> findDailyCandlesFresh(String ticker, String expectedIsin, LocalDate from, LocalDate to) {
+        var info = loadInstrument(ticker, null)
+                .filter(found -> expectedIsin == null || expectedIsin.equals(found.isin()))
+                .orElse(null);
+        return info == null ? List.of() : daily(info, from, to);
+    }
+
+    @Override
+    public List<QuoteCandle> findVerifiedCandlesFresh(VerifiedListing route, LocalDate from, LocalDate to) {
+        if (!SOURCE_NAME.equals(route.source()) || !"MOEX".equals(route.venue())
+                || !route.ticker().equals(route.externalId()) || !route.tradingClass().matches("[A-Z0-9_]{1,32}")) {
+            return List.of();
+        }
+        var info = loadInstrument(route.ticker(), route.tradingClass())
+                .filter(found -> route.matches(found.source(), found.currency(), found.identity()))
+                .orElse(null);
+        return info == null ? List.of() : daily(info, from, to);
+    }
+
     private Optional<InstrumentInfo> findVerifiedInstrument(VerifiedListing route) {
         if (!SOURCE_NAME.equals(route.source()) || !"MOEX".equals(route.venue())
                 || !route.ticker().equals(route.externalId()) || !route.tradingClass().matches("[A-Z0-9_]{1,32}")) {
@@ -89,6 +111,9 @@ public class MoexIssMarketDataProvider implements MarketDataProvider {
     }
 
     private Optional<Quote> latestTrade(InstrumentInfo info) {
+        if (info.identity().isBond()) {
+            return Optional.empty();
+        }
         String ticker = info.ticker();
         var identity = info.identity();
         JsonNode trades = get(listingPath(info) + "/trades.json",
@@ -117,6 +142,9 @@ public class MoexIssMarketDataProvider implements MarketDataProvider {
     }
 
     private List<QuoteCandle> daily(InstrumentInfo info, LocalDate from, LocalDate to) {
+        if (info.identity().isBond()) {
+            return bondDaily(info, from, to);
+        }
         Optional<JsonNode> response = get(
                 listingPath(info) + "/candles.json",
                 Map.of(
@@ -137,7 +165,7 @@ public class MoexIssMarketDataProvider implements MarketDataProvider {
             LocalDate date = dateOf(row, columns, "begin");
             // Дневную свечу текущей сессии ISS не считаем закрытием.
             if (date == null || date.isBefore(from) || date.isAfter(to)
-                    || !date.isBefore(LocalDate.now(com.mikhail.common.marketdata.MarketCalendar.MOSCOW))) continue;
+                    || !date.isBefore(LocalDate.now(MarketCalendar.MOSCOW))) continue;
             result.add(new QuoteCandle(
                     date,
                     decimalAt(row, columns, "open"),
@@ -149,8 +177,74 @@ public class MoexIssMarketDataProvider implements MarketDataProvider {
         return result;
     }
 
+    private List<QuoteCandle> bondDaily(InstrumentInfo info, LocalDate from, LocalDate to) {
+        List<QuoteCandle> result = new ArrayList<>();
+        int start = 0;
+        final int pageSize = 100;
+        LocalDate today = LocalDate.now(MarketCalendar.MOSCOW);
+        for (int page = 0; page < 20; page++) {
+            Optional<JsonNode> response = get(
+                    "history/" + listingPath(info) + ".json",
+                    Map.of(
+                            "from", from.toString(),
+                            "till", to.toString(),
+                            "sort_column", "TRADEDATE",
+                            "sort_order", "asc",
+                            "limit", String.valueOf(pageSize),
+                            "start", String.valueOf(start),
+                            "iss.meta", "off",
+                            "iss.only", "history,history.cursor"));
+            if (response.isEmpty()) break;
+            JsonNode history = response.get().get("history");
+            if (history == null) break;
+            Map<String, Integer> cols = columns(history);
+            List<JsonNode> dataRows = rows(history);
+            for (JsonNode row : dataRows) {
+                if (!info.ticker().equals(textAt(row, cols, "SECID"))
+                        || !info.identity().tradingClass().equals(textAt(row, cols, "BOARDID"))) continue;
+                LocalDate date = dateOf(row, cols, "TRADEDATE");
+                if (date == null || date.isBefore(from) || date.isAfter(to) || !date.isBefore(today)) continue;
+                BigDecimal cleanPercent = decimalAt(row, cols, "CLOSE");
+                BigDecimal nominal = decimalAt(row, cols, "FACEVALUE");
+                BigDecimal accrued = decimalAt(row, cols, "ACCINT");
+                String currency = normalizeCurrency(textAt(row, cols, "CURRENCYID"));
+                String faceUnit = normalizeCurrency(textAt(row, cols, "FACEUNIT"));
+                if (cleanPercent == null || nominal == null || accrued == null
+                        || !info.currency().equals(currency)
+                        || (!faceUnit.isEmpty() && !info.currency().equals(faceUnit))) continue;
+                var bond = new BondPrice(cleanPercent, nominal, accrued, date);
+                Instant observedAt = date.atTime(19, 0).atZone(MOEX_ZONE).toInstant();
+                if (!bond.isValid() || observedAt.isAfter(Instant.now())) continue;
+                BigDecimal volDec = decimalAt(row, cols, "VOLUME");
+                Long volume = volDec == null ? null : volDec.longValue();
+                result.add(new QuoteCandle(date, null, null, null, null, volume, currency,
+                        SOURCE_NAME, info.identity(), bond, observedAt));
+            }
+            Integer total = cursorTotal(response.get().get("history.cursor"), start, pageSize);
+            start += dataRows.size();
+            if (total != null ? (start >= total || dataRows.isEmpty()) : dataRows.size() < pageSize) break;
+        }
+        return result;
+    }
+
+    private Integer cursorTotal(JsonNode cursor, int expectedStart, int pageSize) {
+        if (cursor == null || cursor.isNull()) return null;
+        var cols = columns(cursor);
+        var dataRows = rows(cursor);
+        if (dataRows.size() != 1) return null;
+        var row = dataRows.getFirst();
+        BigDecimal idx = decimalAt(row, cols, "INDEX");
+        BigDecimal total = decimalAt(row, cols, "TOTAL");
+        BigDecimal ps = decimalAt(row, cols, "PAGESIZE");
+        if (idx == null || total == null || ps == null || idx.intValue() != expectedStart || ps.intValue() != pageSize) {
+            return null;
+        }
+        return total.intValue();
+    }
+
     private static String listingPath(InstrumentInfo info) {
-        return "engines/stock/markets/shares/boards/" + info.identity().tradingClass()
+        String market = info.identity().isBond() ? "bonds" : "shares";
+        return "engines/stock/markets/" + market + "/boards/" + info.identity().tradingClass()
                 + "/securities/" + info.identity().externalId();
     }
 
@@ -168,21 +262,23 @@ public class MoexIssMarketDataProvider implements MarketDataProvider {
                         : requestedBoard.equals(textAt(row, boardColumns, "boardid")))
                 .filter(row -> "stock".equals(textAt(row, boardColumns, "engine")))
                 .toList();
-        if (matching.size() != 1 || !"shares".equals(textAt(matching.getFirst(), boardColumns, "market"))) {
-            // Не подставляем денежную цену для облигаций ISS без доказанного НКД и номинала.
+        if (matching.size() != 1) return Optional.empty();
+        String market = textAt(matching.getFirst(), boardColumns, "market");
+        if (!"shares".equals(market) && !"bonds".equals(market)) {
             return Optional.empty();
         }
         String board = textAt(matching.getFirst(), boardColumns, "boardid");
         if (!board.matches("[A-Z0-9_]{1,32}")) return Optional.empty();
+        boolean isBond = "bonds".equals(market);
         String type = metadata.get("TYPE");
-        String kind = switch (type == null ? "" : type) {
+        String kind = isBond ? "bond" : switch (type == null ? "" : type) {
             case "common_share", "preferred_share" -> "share";
             case "etf", "exchange_ppif" -> "etf";
             default -> null;
         };
         var identity = new InstrumentIdentity(ticker, null, null, metadata.get("ISIN"), board, kind);
-        if (!identity.isValid()) return Optional.empty();
-        return get("engines/stock/markets/shares/boards/" + board + "/securities/" + ticker + ".json",
+        if (!identity.isValid() || (isBond && identity.isin() == null)) return Optional.empty();
+        return get("engines/stock/markets/" + market + "/boards/" + board + "/securities/" + ticker + ".json",
                 Map.of("iss.only", "securities")).map(response -> response.get("securities"))
                 .flatMap(block -> {
                     var cells = columns(block);
@@ -191,16 +287,28 @@ public class MoexIssMarketDataProvider implements MarketDataProvider {
                             .filter(row -> board.equals(textAt(row, cells, "BOARDID"))).toList();
                     if (candidates.size() != 1) return Optional.empty();
                     var row = candidates.getFirst();
-                    String currency = textAt(row, cells, "CURRENCYID");
-                    if ("SUR".equals(currency)) currency = "RUB";
+                    String currency = normalizeCurrency(textAt(row, cells, "CURRENCYID"));
                     var lot = decimalAt(row, cells, "LOTSIZE");
                     if (!currency.matches("[A-Z]{3}") || lot == null || lot.signum() <= 0
                             || lot.stripTrailingZeros().scale() > 0 || lot.compareTo(BigDecimal.valueOf(Integer.MAX_VALUE)) > 0) {
                         return Optional.empty();
                     }
+                    if (isBond) {
+                        String faceUnit = normalizeCurrency(textAt(row, cells, "FACEUNIT"));
+                        var faceValue = decimalAt(row, cells, "FACEVALUE");
+                        if (faceValue == null || faceValue.signum() <= 0
+                                || (!faceUnit.isEmpty() && !currency.equals(faceUnit))) {
+                            return Optional.empty();
+                        }
+                    }
                     return Optional.of(new InstrumentInfo(ticker, metadata.getOrDefault("SHORTNAME", metadata.get("NAME")),
                             identity.isin(), currency, lot.intValueExact(), SOURCE_NAME, identity));
                 });
+    }
+
+    private static String normalizeCurrency(String raw) {
+        if (raw == null) return "";
+        return "SUR".equals(raw) ? "RUB" : raw;
     }
 
     private Optional<JsonNode> get(String path, Map<String, String> queryParams) {
