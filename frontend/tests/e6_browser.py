@@ -36,7 +36,7 @@ class LocalIngress(BaseHTTPRequestHandler):
             self.send_error(400)
             return
         if path.startswith('/api/'):
-            if self.command == 'POST' and path != '/api/auth/login':
+            if self.command == 'POST' and path != '/api/auth/login' and not path.endswith('/analytics/recheck'):
                 self.send_error(405)
                 return
             if path not in ('/api/auth/csrf', '/api/auth/login', '/api/auth/me', '/api/portfolios', '/api/ledger-accounts') and not (
@@ -125,6 +125,11 @@ with ThreadingHTTPServer(('127.0.0.1', 0), LocalIngress) as ingress:
             expect(panel.locator('[data-e6=xirr]')).to_contain_text('%')
             expect(panel.locator('[data-e6=benchmark]')).to_contain_text('MCFTR')
             expect(panel.locator('[data-e6=benchmark]')).to_contain_text('недоступно')
+            recheck_btn = panel.locator('[data-e6=recheck-history]')
+            expect(recheck_btn).to_be_visible()
+            with page.expect_response(lambda response: response.url.endswith('/analytics/recheck') and response.status == 204):
+                recheck_btn.click()
+            expect(panel.locator('[data-e6=realized]')).to_have_text('7 RUB')
             selector.select_option(PARTIAL)
             expect(panel.locator('[data-e6=xirr]')).to_contain_text('Недоступно')
             expect(panel.locator('[data-e6=xirr]')).not_to_contain_text('0%')
@@ -135,8 +140,9 @@ with ThreadingHTTPServer(('127.0.0.1', 0), LocalIngress) as ingress:
             expect(panel.get_by_text('13,000000001 RUB', exact=False)).to_be_visible()
             assert not blocked and not errors, (blocked, errors)
             assert any(path.endswith('/analytics/history') and code == 200 for path, code in API), API
+            assert any(path.endswith('/analytics/recheck') and code == 204 for path, code in API), API
             print(f'E6_BROWSER_OK http={len(API)} outside={len(blocked)} page_errors={len(errors)} '
-                  'closed_pnl=7 no_open_positions=true xirr_unavailable=true history_gap=true payout=13.000000001')
+                  'closed_pnl=7 no_open_positions=true xirr_unavailable=true history_gap=true payout=13.000000001 recheck=204')
             browser.close()
     finally:
         ingress.shutdown()

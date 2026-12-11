@@ -141,11 +141,25 @@ public class TInvestMarketDataProvider implements MarketDataProvider {
                 : candlesCache.daily(info, from, to, () -> daily(info, from, to));
     }
 
-    @Override public List<QuoteCandle> findVerifiedCandles(VerifiedListing route, LocalDate from, LocalDate to) {
+    @Override
+    public List<QuoteCandle> findVerifiedCandles(VerifiedListing route, LocalDate from, LocalDate to) {
         var info = resolve(route.ticker(),route.isin(),route).map(Resolved::info)
                 .filter(found -> route.matches(SOURCE_NAME,found.currency(),found.identity())).orElse(null);
         return info == null || info.identity().isBond() ? List.of()
                 : candlesCache.daily(info,from,to,()->daily(info,from,to));
+    }
+
+    @Override
+    public List<QuoteCandle> findDailyCandlesFresh(String ticker, String expectedIsin, LocalDate from, LocalDate to) {
+        var info = resolve(ticker, expectedIsin).map(Resolved::info).orElse(null);
+        return info == null || info.identity().isBond() ? List.of() : daily(info, from, to);
+    }
+
+    @Override
+    public List<QuoteCandle> findVerifiedCandlesFresh(VerifiedListing route, LocalDate from, LocalDate to) {
+        var info = resolve(route.ticker(), route.isin(), route).map(Resolved::info)
+                .filter(found -> route.matches(SOURCE_NAME, found.currency(), found.identity())).orElse(null);
+        return info == null || info.identity().isBond() ? List.of() : daily(info, from, to);
     }
 
     private List<QuoteCandle> daily(InstrumentInfo info, LocalDate from, LocalDate to) {

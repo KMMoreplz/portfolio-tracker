@@ -1,9 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
+import { CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { request } from '../api/client'
 import { formatDate } from '../api/format'
-import { ledgerChartPoints, ledgerDecimal, ledgerPercent, ledgerReason } from '../api/ledgerAnalytics'
+import { ledgerAnalyticsQuery, ledgerComparisonChartPoints, ledgerDecimal, ledgerPercent, ledgerPercentagePoints, ledgerReason, payoutMatchLabel } from '../api/ledgerAnalytics'
 import type { LedgerAccount, LedgerBenchmark, LedgerCalendar, LedgerHistory, LedgerSummary, LedgerXirr, NativeMoney } from '../api/ledgerAnalytics'
 
 const displayDate = (date: string | null) => date ? formatDate(date) : 'Неизвестна'
@@ -57,6 +57,9 @@ function Financials({ account, ticker, dashboard }: { account: string; ticker?: 
       <dt>Себестоимость открытых позиций</dt><dd>{ledgerDecimal(result.costBasis, result.currency)}</dd>
       <dt>Реализованный P&amp;L</dt><dd data-e6="realized">{ledgerDecimal(result.realizedPnl, result.currency)}</dd>
       <dt>Нереализованный P&amp;L</dt><dd>{ledgerDecimal(result.unrealizedPnl, result.currency)} {ledgerReason(result.valuationReason)}</dd>
+      <dt>Ценовой эффект (всего / реал.)</dt><dd data-e6="price-effect">{ledgerDecimal(result.priceEffect, result.currency)}{result.priceEffect == null && result.realizedPriceEffect != null ? ` (реал.: ${ledgerDecimal(result.realizedPriceEffect, result.currency)})` : ''}</dd>
+      <dt>Валютный эффект (всего / реал.)</dt><dd data-e6="fx-effect">{ledgerDecimal(result.fxEffect, result.currency)}{result.fxEffect == null && result.realizedFxEffect != null ? ` (реал.: ${ledgerDecimal(result.realizedFxEffect, result.currency)})` : ''}</dd>
+      {result.cashFxEffect != null && result.cashFxEffect !== '0' && <><dt>Валютная переоценка денег</dt><dd data-e6="cash-fx-effect">{ledgerDecimal(result.cashFxEffect, result.currency)}</dd></>}
       <dt>Деньги по подтверждённым движениям</dt><dd>{native(result.cash)}</dd>
       <dt>Подтверждённые комиссии</dt><dd>{native(result.fees)}</dd>
       <dt>Подтверждённый налог за вычетом возвратов</dt><dd>{native(result.taxes)}</dd>
@@ -73,6 +76,7 @@ function Financials({ account, ticker, dashboard }: { account: string; ticker?: 
         {' · себестоимость '}{ledgerDecimal(position.costBasis, result.currency)}
         {position.nominal && <> · номинал {ledgerDecimal(position.nominal, position.nominalCurrency)}</>}
         {position.cleanTradeBasis && <> · чистая торговая база {ledgerDecimal(position.cleanTradeBasis, result.currency)}</>}
+        {position.paidAccruedInterest && position.paidAccruedInterest !== '0' && <> · уплаченный НКД {ledgerDecimal(position.paidAccruedInterest, result.currency)}</>}
       </li>)}</ul>}
     {dashboard && <Period account={account} firstDay={result.firstFactDay} asOf={result.asOf} />}
   </>
@@ -94,22 +98,50 @@ function Period({ account, firstDay, asOf }: { account: string; firstDay: string
   const [xirr, setXirr] = useState<LedgerXirr | null>(null)
   const [benchmark, setBenchmark] = useState<LedgerBenchmark | null>(null)
   const [errors, setErrors] = useState<string[]>([])
+  const [refreshTick, setRefreshTick] = useState(0)
+  const [rechecking, setRechecking] = useState(false)
+  const forceNextRef = useRef(false)
   const valid = !!from && !!through && from < through && through <= end
   useEffect(() => {
     setHistory(null); setXirr(null); setBenchmark(null); setErrors([])
-    if (!valid) return
+    if (!valid) {
+      forceNextRef.current = false
+      setRechecking(false)
+      return
+    }
+    const force = forceNextRef.current
+    forceNextRef.current = false
     const abort = new AbortController()
-    const query = new URLSearchParams({ from, through })
-    const handle = <T,>(kind: string, suffix: string, set: (data: T) => void) => {
+    const baseQuery = ledgerAnalyticsQuery(from, through, { forceRefresh: force || undefined })
+    const xirrQuery = ledgerAnalyticsQuery(from, through, { mode, forceRefresh: force || undefined })
+    const handle = <T,>(kind: string, suffix: string, set: (data: T) => void) =>
       request<T>(`${endpoint(account)}/${suffix}`, { signal: abort.signal }).then(data => {
         if (!abort.signal.aborted) set(data)
       }).catch(() => { if (!abort.signal.aborted) setErrors(previous => [...previous, kind]) })
-    }
-    handle<LedgerHistory>('История стоимости', `history?${query}`, setHistory)
-    handle<LedgerXirr>('XIRR', `xirr?${query}&mode=${mode}`, setXirr)
-    if (mode === 'confirmed') handle<LedgerBenchmark>('MCFTR', `benchmark?${query}`, setBenchmark)
+    const tasks = [
+      handle<LedgerHistory>('История стоимости', `history?${baseQuery}`, setHistory),
+      handle<LedgerXirr>('XIRR', `xirr?${xirrQuery}`, setXirr),
+    ]
+    if (mode === 'confirmed') tasks.push(handle<LedgerBenchmark>('MCFTR', `benchmark?${baseQuery}`, setBenchmark))
+    Promise.allSettled(tasks).then(() => {
+      if (!abort.signal.aborted) setRechecking(false)
+    })
     return () => abort.abort()
-  }, [account, from, through, mode, valid])
+  }, [account, from, through, mode, valid, refreshTick])
+
+  async function recheckHistory() {
+    if (!valid || rechecking) return
+    setRechecking(true)
+    setErrors([])
+    try {
+      await request<void>(`${endpoint(account)}/recheck`, { method: 'POST' })
+      forceNextRef.current = true
+      setRefreshTick(tick => tick + 1)
+    } catch {
+      setRechecking(false)
+      setErrors(previous => [...previous, 'Перепроверка истории'])
+    }
+  }
 
   return <div>
     <h3>История и доходность</h3>
@@ -117,26 +149,58 @@ function Period({ account, firstDay, asOf }: { account: string; firstDay: string
     <label>Конец <input aria-label="Конец периода" type="date" value={through} max={end} onChange={event => setThrough(event.target.value)} /></label>{' '}
     <label>Режим XIRR <select value={mode} onChange={event => setMode(event.target.value)}>
       <option value="confirmed">За подтверждённый период</option><option value="inception">От начала истории</option>
-    </select></label>
+    </select></label>{' '}
+    <button type="button" className="btn btn-small" data-e6="recheck-history" disabled={!valid || rechecking} onClick={recheckHistory}>
+      {rechecking ? 'Перепроверяем…' : 'Перепроверить историю'}
+    </button>
     {!valid && <p>Начало должно предшествовать концу; текущий день МСК ещё не завершён.</p>}
     {errors.map(error => <p role="alert" key={error}>{error}: не удалось загрузить.</p>)}
     {xirr && <p data-e6="xirr">Годовой XIRR ({xirr.currency}, {xirr.method}): <strong>{ledgerPercent(xirr.annualRate)}</strong>
       {' · '}{ledgerReason(xirr.reason)}</p>}
-    {benchmark && <p data-e6="benchmark">Сравнение с {benchmark.series} ({benchmark.source}): недоступно. {ledgerReason(benchmark.reason)}</p>}
+    {benchmark && (benchmark.status === 'available' ? (
+      <p data-e6="benchmark">
+        {benchmark.series} ({benchmark.source}, {benchmark.currency}, {benchmark.method}):{' '}
+        <strong>{ledgerPercent(benchmark.indexAnnualRate ?? null)}</strong>
+        {' · разница к портфелю: '}
+        <strong>{ledgerPercentagePoints(benchmark.deltaPercentagePoints)}</strong>
+      </p>
+    ) : (
+      <p data-e6="benchmark">
+        Сравнение с {benchmark.series} ({benchmark.source}): недоступно. {ledgerReason(benchmark.reason)}
+        {benchmark.suggestedFrom && benchmark.suggestedThrough && <>
+          {' '}
+          <button type="button" className="btn btn-small" onClick={() => {
+            setFrom(benchmark.suggestedFrom!)
+            setThrough(benchmark.suggestedThrough!)
+          }}>
+            Выбрать торговые даты ({displayDate(benchmark.suggestedFrom)} — {displayDate(benchmark.suggestedThrough)})
+          </button>
+        </>}
+      </p>
+    ))}
     {history && <>
-      <div style={{ width: '100%', height: 190 }} aria-label="Дневная стоимость в RUB по МСК">
+      <div style={{ width: '100%', height: 220 }} aria-label="Дневная стоимость в RUB по МСК">
         <ResponsiveContainer width="100%" height="100%">
-          <LineChart data={ledgerChartPoints(history.points)}>
+          <LineChart data={ledgerComparisonChartPoints(history.points, benchmark?.status === 'available' ? benchmark.points : null)}>
             <CartesianGrid strokeDasharray="3 3" /><XAxis dataKey="date" /><YAxis />
-            <Tooltip formatter={(_value, _name, item) => ledgerDecimal(item.payload.value, history.currency)} />
-            <Line dataKey="chartValue" connectNulls={false} isAnimationActive={false} stroke="currentColor" />
+            <Tooltip formatter={(_value, _name, item) => ledgerDecimal(
+              (item.dataKey === 'benchmarkChartValue' ? item.payload?.benchmarkValue : item.payload?.value) ?? null,
+              history.currency,
+            )} />
+            {benchmark?.status === 'available' && <Legend />}
+            <Line dataKey="chartValue" name="Портфель" connectNulls={false} isAnimationActive={false} stroke="#2563eb" dot={history.points.length <= 45} />
+            {benchmark?.status === 'available' && (
+              <Line dataKey="benchmarkChartValue" name="MCFTR (модель)" connectNulls={false} isAnimationActive={false} stroke="#d97706" strokeDasharray="5 3" dot={history.points.length <= 45} />
+            )}
           </LineChart>
         </ResponsiveContainer>
       </div>
       {history.points.some(point => point.value == null) && <p data-e6="gap">Разрывы на графике: нет подтверждённой оценки для отдельных дат.</p>}
       <details><summary>Дневные значения и причины разрывов ({history.zone})</summary>
-        <ul>{history.points.map(point => <li key={point.date}>{displayDate(point.date)} · {ledgerDecimal(point.value, history.currency)}
-          {' '}{ledgerReason(point.reason)}</li>)}</ul></details>
+        <ul>{ledgerComparisonChartPoints(history.points, benchmark?.status === 'available' ? benchmark.points : null).map(point =>
+          <li key={point.date}>{displayDate(point.date)} · портфель: {ledgerDecimal(point.value, history.currency)}
+            {point.benchmarkValue != null && <> · MCFTR: {ledgerDecimal(point.benchmarkValue, history.currency)}</>}
+            {' '}{ledgerReason(point.reason)}</li>)}</ul></details>
     </>}
   </div>
 }
@@ -158,13 +222,22 @@ function Calendar({ account }: { account: string }) {
     {calendar.status === 'partial_history' && <p>Показаны только подтверждённые движения. Полнота истории неизвестна.</p>}
     <h3>Зачислено</h3>
     {calendar.facts.length === 0 ? <p>Подтверждённых зачислений нет.</p> : <ul>{calendar.facts.map(item =>
-      <li key={item.operationId}>{displayDate(item.cashDate)} · {cashTypes[item.cashType] ?? item.cashType} · {ledgerDecimal(item.amount, item.currency)}</li>)}</ul>}
+      <li key={item.operationId}>
+        {displayDate(item.cashDate)} · {cashTypes[item.cashType] ?? item.cashType}
+        {item.instrumentTicker ? ` · ${item.instrumentTicker}` : ''} · {ledgerDecimal(item.amount, item.currency)}
+        {item.matchStatus ? ` · ${payoutMatchLabel(item.matchStatus)}` : ''}
+        {item.matchedRecordDate ? ` (реестр ${displayDate(item.matchedRecordDate)})` : ''}
+      </li>)}</ul>}
     <h3>Объявления и право на выплаты</h3>
     {!calendar.announcementsAvailable && <p>Источник объявлений недоступен или неполон.</p>}
+    {!calendar.cutoffTimeAvailable && calendar.cutoffCeilingReason &&
+      <p data-e6="cutoff-ceiling">{ledgerReason(calendar.cutoffCeilingReason)}</p>}
     {calendar.announcements.map((item, index) => <p key={`${item.ticker}:${item.declaredDate}:${index}`}>
       {item.ticker} · {item.kind === 'entitlement' ? 'Право подтверждено' : 'Объявление'} · выплата: {displayDate(item.paymentDate)}
       {' · '}дата реестра: {displayDate(item.recordDate)} · последняя покупка: {displayDate(item.lastBuyDate)}
       {' · '}{ledgerDecimal(item.amountPerShare, item.currency)} на бумагу. {ledgerReason(item.entitlementReason)}
+      {item.matchStatus ? ` · ${payoutMatchLabel(item.matchStatus)}` : ''}
+      {item.matchedCashDate ? ` (${displayDate(item.matchedCashDate)}: ${ledgerDecimal(item.matchedAmount, item.currency)})` : ''}
     </p>)}
     <h3>Прогноз на 12 месяцев — оценка</h3>
     {calendar.forecast.length === 0 && <p>Нет пригодных входов для оценки.</p>}

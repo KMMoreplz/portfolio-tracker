@@ -8,9 +8,10 @@ from urllib.parse import urlsplit
 from playwright.sync_api import sync_playwright, expect
 
 DIST = (Path(__file__).resolve().parents[1] / 'dist').resolve(strict=True)
-mode = {'available': True}
+mode = {'available': True, 'ledger': False}
 unknown = []
 requests = []
+ACCOUNT_ID = '11111111-1111-1111-1111-111111111111'
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -30,7 +31,58 @@ class Handler(BaseHTTPRequestHandler):
         elif path == '/api/portfolios' and not parsed.query:
             payload = [{'id': 1, 'name': 'Первый', 'baseCurrency': 'RUB'}, {'id': 2, 'name': 'Второй', 'baseCurrency': 'RUB'}]
         elif path == '/api/ledger-accounts' and not parsed.query:
-            payload = []
+            payload = [{'accountId': ACCOUNT_ID, 'mode': 'MANUAL'}] if mode['ledger'] else []
+        elif path == f'/api/ledger-accounts/{ACCOUNT_ID}/analytics' and not parsed.query:
+            payload = {
+                'status': 'confirmed', 'reasons': [], 'currency': 'RUB', 'asOf': '2026-12-07',
+                'firstFactDay': '2026-12-01', 'costBasis': '0', 'realizedPnl': '10', 'unrealizedPnl': '0',
+                'valuationReason': None, 'positions': [], 'cash': {'RUB': '110'}, 'fees': {}, 'taxes': {},
+                'payoutCredits': {}, 'grossPayouts': {}, 'netPayouts': {}, 'accruedInterest': {}, 'principalCredits': {},
+            }
+        elif path == f'/api/ledger-accounts/{ACCOUNT_ID}/analytics/history':
+            payload = {
+                'currency': 'RUB', 'zone': 'Europe/Moscow',
+                'points': [
+                    {'date': '2026-12-01', 'value': '100', 'reason': None},
+                    {'date': '2026-12-02', 'value': '102', 'reason': None},
+                    {'date': '2026-12-03', 'value': '104', 'reason': None},
+                    {'date': '2026-12-04', 'value': '108', 'reason': None},
+                    {'date': '2026-12-05', 'value': '108', 'reason': None},
+                    {'date': '2026-12-06', 'value': '108', 'reason': None},
+                ],
+            }
+        elif path == f'/api/ledger-accounts/{ACCOUNT_ID}/analytics/xirr':
+            payload = {
+                'status': 'confirmed', 'reason': None, 'mode': 'confirmed', 'from': '2026-12-01',
+                'through': '2026-12-04', 'currency': 'RUB', 'method': 'ACT/365F', 'annualRate': '0.2',
+            }
+        elif path == f'/api/ledger-accounts/{ACCOUNT_ID}/analytics/benchmark':
+            if 'through=2026-12-04' in parsed.query:
+                payload = {
+                    'status': 'available', 'reason': None, 'series': 'MCFTR', 'source': 'MOEX ISS · gross TR',
+                    'currency': 'RUB', 'method': 'Matched cash flows · ACT/365F',
+                    'from': '2026-12-01', 'through': '2026-12-04',
+                    'indexAnnualRate': '0.12', 'deltaPercentagePoints': '8',
+                    'points': [
+                        {'date': '2026-12-01', 'value': '100'},
+                        {'date': '2026-12-02', 'value': '101'},
+                        {'date': '2026-12-03', 'value': '102'},
+                        {'date': '2026-12-04', 'value': '103'},
+                    ],
+                    'portfolio': {'status': 'confirmed', 'reason': None, 'mode': 'confirmed',
+                                  'from': '2026-12-01', 'through': '2026-12-04', 'currency': 'RUB',
+                                  'method': 'ACT/365F', 'annualRate': '0.2'},
+                }
+            else:
+                payload = {
+                    'status': 'unavailable', 'reason': 'boundary_not_trading', 'series': 'MCFTR',
+                    'source': 'MOEX ISS · gross TR', 'currency': 'RUB', 'method': 'Matched cash flows · ACT/365F',
+                    'from': '2026-12-01', 'through': '2026-12-06',
+                    'suggestedFrom': '2026-12-01', 'suggestedThrough': '2026-12-04',
+                    'portfolio': {'status': 'confirmed', 'reason': None, 'mode': 'confirmed',
+                                  'from': '2026-12-01', 'through': '2026-12-06', 'currency': 'RUB',
+                                  'method': 'ACT/365F', 'annualRate': '0.2'},
+                }
         elif path == '/api/market-reference/mcftr' and not parsed.query:
             payload = {'available': mode['available'], 'close': '6463.10' if mode['available'] else None,
                        'changePercent': '-0.26' if mode['available'] else None,
@@ -94,6 +146,16 @@ with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
             expect(card).to_contain_text('Недоступно')
             expect(card).not_to_contain_text('6 463,10')
             expect(page.locator('.stat-card').first).to_contain_text('200,00')
+            mode['ledger'] = True
+            page.reload(wait_until='domcontentloaded')
+            ledger_panel = page.get_by_role('region', name='Аналитика журнала')
+            expect(ledger_panel.locator('[data-e6=benchmark]')).to_contain_text('недоступно')
+            snap_button = ledger_panel.get_by_role('button', name='Выбрать торговые даты (01.12.2026 — 04.12.2026)')
+            expect(snap_button).to_be_visible()
+            snap_button.click()
+            expect(ledger_panel.locator('[data-e6=benchmark]')).to_contain_text('12\u00a0%')
+            expect(ledger_panel.locator('[data-e6=benchmark]')).to_contain_text('+8 п.п.')
+            expect(ledger_panel.locator('.recharts-line')).to_have_count(2)
             assert not unknown, unknown
             assert not blocked, blocked
             assert not errors, errors

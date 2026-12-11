@@ -45,6 +45,15 @@ public interface MarketDataProvider {
                 .filter(p -> route.matches(p.source(),p.currency(),p.instrument())).toList();
     }
 
+    /** Непосредственное чтение дневных свечей у провайдера в обход кэша. */
+    default List<QuoteCandle> findDailyCandlesFresh(String ticker, String expectedIsin, LocalDate from, LocalDate to) {
+        return findDailyCandles(ticker, expectedIsin, from, to);
+    }
+
+    default List<QuoteCandle> findVerifiedCandlesFresh(VerifiedListing route, LocalDate from, LocalDate to) {
+        return findVerifiedCandles(route, from, to);
+    }
+
     /** Котировки для нескольких тикеров; тикеры без данных просто отсутствуют в результате. */
     default List<Quote> findQuotes(Collection<String> tickers) {
         return tickers.stream()

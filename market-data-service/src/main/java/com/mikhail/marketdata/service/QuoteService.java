@@ -3,6 +3,7 @@ package com.mikhail.marketdata.service;
 import com.mikhail.common.marketdata.VerifiedListing;
 
 import com.mikhail.common.marketdata.AmbiguousInstrumentException;
+import com.mikhail.common.marketdata.MarketCalendar;
 import com.mikhail.common.marketdata.MarketDataProvider;
 import com.mikhail.common.marketdata.Quote;
 import com.mikhail.common.marketdata.QuoteCandle;
@@ -11,6 +12,7 @@ import com.mikhail.common.marketdata.QuoteObservation;
 import com.mikhail.marketdata.cache.MarketCache;
 import com.mikhail.marketdata.cache.MarketCache.Region;
 import com.mikhail.marketdata.config.QuoteFreshnessProperties;
+import com.mikhail.marketdata.repository.InstrumentHistoryRepository;
 import com.mikhail.marketdata.repository.PriceQuoteRepository;
 import com.mikhail.marketdata.resilience.ExternalSourceUnavailableException;
 import com.mikhail.marketdata.resilience.ResilienceExecutor;
@@ -18,7 +20,10 @@ import com.mikhail.marketdata.web.dto.QuoteCandleDto;
 import com.mikhail.marketdata.web.dto.QuoteDto;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.time.Instant;
@@ -44,16 +49,29 @@ public class QuoteService {
     private final PriceQuoteRepository priceQuoteRepository;
     private final QuoteFreshnessProperties freshness;
     private final MarketCache cache;
+    private final InstrumentHistoryRepository historyRepository;
+    private final TransactionTemplate transactions;
 
     public QuoteService(
             List<MarketDataProvider> providers,
             ResilienceExecutor resilience,
             PriceQuoteRepository priceQuoteRepository, QuoteFreshnessProperties freshness, MarketCache cache) {
+        this(providers, resilience, priceQuoteRepository, freshness, cache, null, null);
+    }
+
+    @Autowired
+    public QuoteService(
+            List<MarketDataProvider> providers,
+            ResilienceExecutor resilience,
+            PriceQuoteRepository priceQuoteRepository, QuoteFreshnessProperties freshness, MarketCache cache,
+            InstrumentHistoryRepository historyRepository, PlatformTransactionManager transactionManager) {
         this.providers = providers;
         this.resilience = resilience;
         this.priceQuoteRepository = priceQuoteRepository;
         this.freshness = freshness;
         this.cache = cache;
+        this.historyRepository = historyRepository;
+        this.transactions = transactionManager == null ? null : new TransactionTemplate(transactionManager);
     }
 
     /** Наблюдение внешнего источника (без fallback); время получения фиксируется после ответа. */
@@ -234,21 +252,80 @@ public class QuoteService {
     }
 
     public List<QuoteCandleDto> getHistory(String ticker, String isin, LocalDate from, LocalDate to) {
-        return getHistory(ticker,isin,from,to,null);
+        return getHistory(ticker, isin, from, to, null, false);
     }
 
-    public List<QuoteCandleDto> getHistory(String ticker,String isin,LocalDate from,LocalDate to,VerifiedListing route) {
+    public List<QuoteCandleDto> getHistory(String ticker, String isin, LocalDate from, LocalDate to, VerifiedListing route) {
+        return getHistory(ticker, isin, from, to, route, false);
+    }
+
+    public List<QuoteCandleDto> getHistory(String ticker, String isin, LocalDate from, LocalDate to,
+                                           VerifiedListing route, boolean forceRefresh) {
+        LocalDate today = LocalDate.now(MarketCalendar.MOSCOW);
+        LocalDate cacheableTo = to.isBefore(today) ? to : today.minusDays(1);
+        ExternalSourceUnavailableException lastFailure = null;
+        if (historyRepository != null && !from.isAfter(cacheableTo)) {
+            String listingKey = InstrumentHistoryRepository.listingKey(ticker, isin, route);
+            var missing = forceRefresh
+                    ? List.of(new InstrumentHistoryRepository.CoverageInterval(from, cacheableTo))
+                    : historyRepository.missingRanges(listingKey, from, cacheableTo);
+            for (var range : missing) {
+                var fetch = fetchRange(ticker, isin, range.from(), range.through(), route, forceRefresh);
+                if (fetch.ambiguous()) return List.of();
+                if (fetch.failure() != null) lastFailure = fetch.failure();
+                var closed = fetch.candles().stream().filter(c -> !c.date().isAfter(cacheableTo)).toList();
+                if (!closed.isEmpty() || (fetch.failure() == null && ChronoUnit.DAYS.between(range.from(), range.through()) <= 4
+                        && (forceRefresh || historyRepository.hasCandles(listingKey)))) {
+                    saveCandles(listingKey, ticker, range.from(), range.through(), closed, forceRefresh);
+                }
+            }
+            var cached = historyRepository.findCandles(listingKey, from, cacheableTo);
+            if (!cached.isEmpty()) {
+                return cached.stream().map(QuoteCandleDto::from).toList();
+            }
+            if (forceRefresh && lastFailure != null) throw lastFailure;
+        } else {
+            var direct = fetchRange(ticker, isin, from, to, route, forceRefresh);
+            if (direct.ambiguous()) return List.of();
+            if (!direct.candles().isEmpty()) {
+                return direct.candles().stream().map(QuoteCandleDto::from).toList();
+            }
+            lastFailure = direct.failure();
+        }
+        var bonds = priceQuoteRepository.findBondHistory(ticker, isin, from, to);
+        if (!bonds.isEmpty()) return bonds.stream().map(QuoteCandleDto::from).toList();
+        if (lastFailure != null) throw lastFailure;
+        return List.of();
+    }
+
+    private void saveCandles(String listingKey, String ticker, LocalDate from, LocalDate through,
+                             List<QuoteCandle> candles, boolean replaceRange) {
+        if (transactions != null) {
+            transactions.executeWithoutResult(status ->
+                    historyRepository.saveCoverageAndCandles(listingKey, ticker, from, through, candles, replaceRange));
+        } else {
+            historyRepository.saveCoverageAndCandles(listingKey, ticker, from, through, candles, replaceRange);
+        }
+    }
+
+    private record RangeFetch(List<QuoteCandle> candles, boolean ambiguous, ExternalSourceUnavailableException failure) {}
+
+    private RangeFetch fetchRange(String ticker, String isin, LocalDate from, LocalDate to,
+                                  VerifiedListing route, boolean forceRefresh) {
         ExternalSourceUnavailableException lastFailure = null;
         for (MarketDataProvider provider : providers) {
             if (!provider.isEnabled() || route != null && !route.source().equals(provider.sourceName())) continue;
             try {
                 List<QuoteCandle> candles = resilience.execute(
-                        provider.sourceName(), () -> route == null ? provider.findDailyCandles(ticker, isin, from, to)
-                                : provider.findVerifiedCandles(route,from,to));
+                        provider.sourceName(), () -> route == null
+                                ? (forceRefresh ? provider.findDailyCandlesFresh(ticker, isin, from, to)
+                                        : provider.findDailyCandles(ticker, isin, from, to))
+                                : (forceRefresh ? provider.findVerifiedCandlesFresh(route, from, to)
+                                        : provider.findVerifiedCandles(route, from, to)));
                 var byDay = new TreeMap<LocalDate, QuoteCandle>();
                 var ambiguousDays = new HashSet<LocalDate>();
                 for (var point : candles) {
-                    if (route != null && !route.matches(point.source(),point.currency(),point.instrument())) continue;
+                    if (route != null && !route.matches(point.source(), point.currency(), point.instrument())) continue;
                     if (point.date() == null || point.date().isBefore(from) || point.date().isAfter(to)
                             || point.valuationPrice() == null || point.valuationPrice().signum() <= 0
                             || point.instrument() == null || !point.instrument().isValid()
@@ -256,18 +333,15 @@ public class QuoteService {
                     if (byDay.putIfAbsent(point.date(), point) != null) ambiguousDays.add(point.date());
                 }
                 ambiguousDays.forEach(byDay::remove);
-                if (!byDay.isEmpty()) return byDay.values().stream().map(QuoteCandleDto::from).toList();
+                if (!byDay.isEmpty()) return new RangeFetch(List.copyOf(byDay.values()), false, null);
             } catch (AmbiguousInstrumentException ambiguity) {
-                return List.of();
+                return new RangeFetch(List.of(), true, null);
             } catch (ExternalSourceUnavailableException exception) {
                 lastFailure = exception;
                 log.warn("Источник '{}' недоступен для истории {}: {}",
                         provider.sourceName(), ticker, exception.getMessage());
             }
         }
-        var bonds = priceQuoteRepository.findBondHistory(ticker, isin, from, to);
-        if (!bonds.isEmpty()) return bonds.stream().map(QuoteCandleDto::from).toList();
-        if (lastFailure != null) throw lastFailure;
-        return List.of();
+        return new RangeFetch(List.of(), false, lastFailure);
     }
 }

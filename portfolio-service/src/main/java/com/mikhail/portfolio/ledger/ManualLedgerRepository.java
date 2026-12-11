@@ -251,6 +251,13 @@ class ManualLedgerRepository {
                 .param("treatment", tax.treatment().name()).update();
     }
 
+    void insertPayoutInstrument(UUID operation, long instrumentId) {
+        jdbc.sql("""
+                INSERT INTO ledger_payout_instrument (operation_id, instrument_id)
+                VALUES (:operation, :instrument)
+                """).param("operation", operation).param("instrument", instrumentId).update();
+    }
+
     void lockTrades(UUID ledgerId) {
         // Change a real row version so an older Repeatable Read snapshot cannot admit a second sale.
         jdbc.sql("""

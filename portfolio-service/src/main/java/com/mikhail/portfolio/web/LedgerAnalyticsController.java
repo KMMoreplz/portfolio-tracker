@@ -11,6 +11,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -51,11 +52,12 @@ public class LedgerAnalyticsController {
 
     @GetMapping("/{accountId}/analytics/xirr")
     public ResponseEntity<LedgerAnalyticsService.Xirr> xirr(@AuthenticationPrincipal SessionUser user, @PathVariable UUID accountId,
-            @RequestParam LocalDate from, @RequestParam LocalDate through, @RequestParam(defaultValue = "inception") String mode) {
+            @RequestParam LocalDate from, @RequestParam LocalDate through, @RequestParam(defaultValue = "inception") String mode,
+            @RequestParam(defaultValue = "false") boolean forceRefresh) {
         if (from.getYear() < 1 || !from.isBefore(through) || !through.isBefore(LocalDate.now(MarketCalendar.MOSCOW))
                 || !("inception".equals(mode) || "confirmed".equals(mode))) return ResponseEntity.badRequest().build();
         try {
-            return ResponseEntity.ok(analytics.xirr(owner(user),accountId,from,through,mode));
+            return ResponseEntity.ok(analytics.xirr(owner(user),accountId,from,through,mode,forceRefresh));
         } catch (NoSuchElementException ignored) {
             return ResponseEntity.notFound().build();
         }
@@ -63,11 +65,22 @@ public class LedgerAnalyticsController {
 
     @GetMapping("/{accountId}/analytics/history")
     public ResponseEntity<LedgerAnalyticsService.History> history(@AuthenticationPrincipal SessionUser user, @PathVariable UUID accountId,
-            @RequestParam LocalDate from, @RequestParam LocalDate through) {
+            @RequestParam LocalDate from, @RequestParam LocalDate through,
+            @RequestParam(defaultValue = "false") boolean forceRefresh) {
         if (from.getYear() < 1 || from.isAfter(through) || !through.isBefore(LocalDate.now(MarketCalendar.MOSCOW))
                 || java.time.temporal.ChronoUnit.DAYS.between(from,through) > 3660) return ResponseEntity.badRequest().build();
         try {
-            return ResponseEntity.ok(analytics.history(owner(user),accountId,from,through));
+            return ResponseEntity.ok(analytics.history(owner(user),accountId,from,through,forceRefresh));
+        } catch (NoSuchElementException ignored) {
+            return ResponseEntity.notFound().build();
+        }
+    }
+
+    @PostMapping("/{accountId}/analytics/recheck")
+    public ResponseEntity<Void> recheck(@AuthenticationPrincipal SessionUser user, @PathVariable UUID accountId) {
+        try {
+            analytics.recheckHistory(owner(user), accountId);
+            return ResponseEntity.noContent().build();
         } catch (NoSuchElementException ignored) {
             return ResponseEntity.notFound().build();
         }
@@ -85,20 +98,15 @@ public class LedgerAnalyticsController {
         }
     }
 
-    public record Benchmark(String status,String reason,String series,String source,String currency,String method,
-                            LocalDate from,LocalDate through,LedgerAnalyticsService.Xirr portfolio) {}
-
     @GetMapping("/{accountId}/analytics/benchmark")
-    public ResponseEntity<Benchmark> benchmark(@AuthenticationPrincipal SessionUser user,@PathVariable UUID accountId,
-            @RequestParam LocalDate from,@RequestParam LocalDate through) {
+    public ResponseEntity<LedgerAnalyticsService.Benchmark> benchmark(@AuthenticationPrincipal SessionUser user,@PathVariable UUID accountId,
+            @RequestParam LocalDate from,@RequestParam LocalDate through,
+            @RequestParam(defaultValue = "false") boolean forceRefresh) {
         if (from.getYear() < 1 || !from.isBefore(through) || !through.isBefore(LocalDate.now(MarketCalendar.MOSCOW))) {
             return ResponseEntity.badRequest().build();
         }
         try {
-            var portfolio = analytics.xirr(owner(user),accountId,from,through,"confirmed");
-            // The approved E0.5b archive does not establish a usable series and does not authorize runtime collection.
-            return ResponseEntity.ok(new Benchmark("unavailable","mcftr_coverage_unproven","MCFTR","MOEX ISS · gross TR",
-                    "RUB","Matched cash flows · ACT/365F",from,through,portfolio));
+            return ResponseEntity.ok(analytics.benchmark(owner(user),accountId,from,through,forceRefresh));
         } catch (NoSuchElementException ignored) {
             return ResponseEntity.notFound().build();
         }

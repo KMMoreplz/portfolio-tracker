@@ -5,6 +5,7 @@ import com.mikhail.common.marketdata.BondPrice;
 import com.mikhail.common.marketdata.FxRate;
 import com.mikhail.common.marketdata.InstrumentIdentity;
 import com.mikhail.common.marketdata.MarketCalendar;
+import com.mikhail.common.marketdata.McftrHistory;
 import com.mikhail.portfolio.ledger.ManualLedgerService;
 import com.mikhail.portfolio.ledger.ManualLedgerService.*;
 import com.mikhail.portfolio.marketdata.MarketDataCandle;
@@ -40,6 +41,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /** Opt-in E0.9b API pilot: only synthetic data and a new PostgreSQL container. */
@@ -59,6 +61,7 @@ class LedgerAnalyticsLoadScenario {
     @MockitoBean MarketDataClient market;
     private final LongAdder closes = new LongAdder();
     private final LongAdder fxCalls = new LongAdder();
+    private final LongAdder mcftrCalls = new LongAdder();
     private final LongAdder points = new LongAdder();
 
     @DynamicPropertySource
@@ -88,7 +91,7 @@ class LedgerAnalyticsLoadScenario {
             return days.stream().map(d -> new FxRate(Currency.USD,d,d,"cbr",BigDecimal.ONE,new BigDecimal("80"),
                     "CBR_XML_DAILY_DATE_REQ")).toList();
         });
-        when(market.issueHistory(anyString(),anyString(),any(LocalDate.class),any(LocalDate.class))).thenAnswer(call -> {
+        org.mockito.stubbing.Answer<Optional<List<MarketDataCandle>>> candleAnswer = call -> {
             closes.increment();
             String ticker = call.getArgument(0);
             String isin = call.getArgument(1);
@@ -101,28 +104,54 @@ class LedgerAnalyticsLoadScenario {
                     d.atTime(19,0).atZone(MarketCalendar.MOSCOW).toInstant(),bond ? PAR : BigDecimal.ONE)).toList();
             points.add(result.size());
             return Optional.of(result);
-        });
+        };
+        when(market.issueHistory(anyString(),anyString(),any(LocalDate.class),any(LocalDate.class))).thenAnswer(candleAnswer);
+        when(market.issueHistory(anyString(),anyString(),any(LocalDate.class),any(LocalDate.class),anyBoolean())).thenAnswer(candleAnswer);
+        org.mockito.stubbing.Answer<McftrHistory> mcftrAnswer = call -> {
+            mcftrCalls.increment();
+            LocalDate from = call.getArgument(0);
+            LocalDate through = call.getArgument(1);
+            var mcftrPoints = syntheticMcftr(from,through);
+            return McftrHistory.available(from,through,mcftrPoints);
+        };
+        when(market.mcftrHistory(any(LocalDate.class),any(LocalDate.class))).thenAnswer(mcftrAnswer);
+        when(market.mcftrHistory(any(LocalDate.class),any(LocalDate.class),anyBoolean())).thenAnswer(mcftrAnswer);
         System.out.printf("E6_LOAD_PROFILE accounts=3 operations=30000 instrumentsPerAccount=100 uniqueInstruments=150 days=%s from=%s through=%s fixtureSeed=e6p-v1%n",
                 FROM.datesUntil(END.plusDays(1)).count(),FROM,END);
-        history(fixtures.getFirst(),"first");
-        for (int i = 0; i < 3; i++) history(fixtures.getFirst(),"repeated-"+i);
+        history(fixtures.getFirst(),"first",false,300,200,10000);
+        for (int i = 0; i < 3; i++) history(fixtures.getFirst(),"repeated-"+i,false,0,0,0);
         for (int run = 0; run < 3; run++) {
             int repetition = run;
             try (var pool = Executors.newFixedThreadPool(3)) {
                 var start = new CountDownLatch(1);
-                var calls = fixtures.stream().map(fixture -> pool.submit(() -> {
-                    start.await();
-                    history(fixture,"concurrent-"+repetition);
-                    return true;
-                })).toList();
+                var calls = new ArrayList<java.util.concurrent.Future<Boolean>>();
+                for (int idx = 0; idx < fixtures.size(); idx++) {
+                    final int accountIndex = idx;
+                    final Fixture fixture = fixtures.get(idx);
+                    calls.add(pool.submit(() -> {
+                        start.await();
+                        boolean warm = accountIndex == 0 || repetition > 0;
+                        history(fixture,"concurrent-"+repetition+"-acc"+accountIndex,false,
+                                warm ? 0 : 300,warm ? 0 : 200,warm ? 0 : 10000);
+                        return true;
+                    }));
+                }
                 start.countDown();
                 for (var call : calls) assertThat(call.get(90,TimeUnit.SECONDS)).isTrue();
             }
         }
-        assertThat(closes.sum()).isEqualTo(3900);
-        assertThat(fxCalls.sum()).isEqualTo(39);
-        System.out.printf("E6_LOAD_TOTALS fixtureCloseCalls=%s fixtureFxCalls=%s returnedClosePoints=%s liveExternalCalls=0 cache=none%n",
-                closes.sum(),fxCalls.sum(),points.sum());
+        assertThat(closes.sum()).isEqualTo(900);
+        assertThat(fxCalls.sum()).isEqualTo(9);
+        mvc.perform(post("/api/ledger-accounts/"+fixtures.getFirst().account()+"/analytics/recheck")
+                        .with(fixtures.getFirst().browser()))
+                .andExpect(status().isNoContent());
+        history(fixtures.getFirst(),"recheck-forced",true,300,200,10000);
+        history(fixtures.getFirst(),"recheck-warm",false,0,0,0);
+        assertThat(closes.sum()).isEqualTo(1200);
+        assertThat(fxCalls.sum()).isEqualTo(12);
+        benchmark(fixtures.getFirst(),"benchmark-mcftr");
+        System.out.printf("E6_LOAD_TOTALS fixtureCloseCalls=%s fixtureFxCalls=%s fixtureMcftrCalls=%s returnedClosePoints=%s liveExternalCalls=0 cache=e6.3-slice%n",
+                closes.sum(),fxCalls.sum(),mcftrCalls.sum(),points.sum());
     }
 
     private Fixture seed(int index,List<Long> all) {
@@ -157,10 +186,13 @@ class LedgerAnalyticsLoadScenario {
         return new Fixture(account.accountId(),TestBrowserSession.seeded(owner,email));
     }
 
-    private void history(Fixture fixture,String scenario) throws Exception {
+    private void history(Fixture fixture,String scenario,boolean forceRefresh,
+                         int expectedCloseCalls,int expectedPosReplay,int expectedCashReplay) throws Exception {
         long mark = System.nanoTime();
-        var response = mvc.perform(get("/api/ledger-accounts/"+fixture.account()+"/analytics/history")
-                        .param("from",FROM.toString()).param("through",END.toString()).with(fixture.browser()))
+        var req = get("/api/ledger-accounts/"+fixture.account()+"/analytics/history")
+                .param("from",FROM.toString()).param("through",END.toString()).with(fixture.browser());
+        if (forceRefresh) req = req.param("forceRefresh","true");
+        var response = mvc.perform(req)
                 .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();
         long elapsed = System.nanoTime()-mark;
         var result = json.readTree(response);
@@ -168,10 +200,40 @@ class LedgerAnalyticsLoadScenario {
         assertThat(days.size()).isEqualTo(1095);
         assertThat(days.get(1).get("value").asString()).isEqualTo("98");
         assertThat(days.get(days.size()-1).get("value").asString()).isEqualTo("9879");
-        assertThat(result.get("closeRequests").asInt()).isEqualTo(300);
-        assertThat(result.get("positionEventsReplayed").asInt()).isEqualTo(200);
-        assertThat(result.get("cashEventsReplayed").asInt()).isEqualTo(10000);
-        System.out.printf(java.util.Locale.ROOT,"E6_LOAD_SAMPLE mode=%s ms=%.3f bytes=%s closeCalls=300 positionReplay=200 cashReplay=10000%n",
-                scenario,elapsed/1e6,response.length);
+        assertThat(result.get("closeRequests").asInt()).isEqualTo(expectedCloseCalls);
+        assertThat(result.get("positionEventsReplayed").asInt()).isEqualTo(expectedPosReplay);
+        assertThat(result.get("cashEventsReplayed").asInt()).isEqualTo(expectedCashReplay);
+        System.out.printf(java.util.Locale.ROOT,"E6_LOAD_SAMPLE mode=%s ms=%.3f bytes=%s closeCalls=%s positionReplay=%s cashReplay=%s%n",
+                scenario,elapsed/1e6,response.length,expectedCloseCalls,expectedPosReplay,expectedCashReplay);
+    }
+
+    private void benchmark(Fixture fixture,String scenario) throws Exception {
+        LocalDate tradeFrom = FROM.plusDays(3);
+        LocalDate tradeThrough = END.minusDays(2);
+        long mark = System.nanoTime();
+        var response = mvc.perform(get("/api/ledger-accounts/"+fixture.account()+"/analytics/benchmark")
+                        .param("from",tradeFrom.toString()).param("through",tradeThrough.toString()).with(fixture.browser()))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();
+        long elapsed = System.nanoTime()-mark;
+        var result = json.readTree(response);
+        assertThat(result.get("status").asString()).isEqualTo("available");
+        assertThat(result.get("series").asString()).isEqualTo("MCFTR");
+        assertThat(result.get("indexAnnualRate").asString()).isNotBlank();
+        System.out.printf(java.util.Locale.ROOT,"E6_LOAD_BENCHMARK mode=%s ms=%.3f bytes=%s mcftrCalls=%s indexRate=%s%n",
+                scenario,elapsed/1e6,response.length,mcftrCalls.sum(),result.get("indexAnnualRate").asString());
+    }
+
+    private static List<McftrHistory.Point> syntheticMcftr(LocalDate from,LocalDate through) {
+        var holidays = Set.of("12-31","01-01","01-02","01-07","02-23","03-08","05-01","05-09","06-12","11-04");
+        var out = new ArrayList<McftrHistory.Point>();
+        BigDecimal level = new BigDecimal("5000.00");
+        for (LocalDate d = from; !d.isAfter(through); d = d.plusDays(1)) {
+            if (d.getDayOfWeek().getValue() >= 6) continue;
+            String mmdd = String.format("%02d-%02d",d.getMonthValue(),d.getDayOfMonth());
+            if (holidays.contains(mmdd)) continue;
+            level = level.add(new BigDecimal("1.50"));
+            out.add(new McftrHistory.Point(d,level.toPlainString()));
+        }
+        return out;
     }
 }

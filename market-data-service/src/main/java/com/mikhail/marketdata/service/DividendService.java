@@ -1,6 +1,7 @@
 package com.mikhail.marketdata.service;
 
 import com.mikhail.common.marketdata.Dividend;
+import com.mikhail.common.marketdata.MarketCalendar;
 import com.mikhail.marketdata.dividend.DividendSource;
 import com.mikhail.marketdata.resilience.ExternalSourceUnavailableException;
 import com.mikhail.marketdata.resilience.ResilienceExecutor;
@@ -52,11 +53,11 @@ public class DividendService {
         if (lastFailure != null) {
             throw lastFailure;
         }
-        return new DividendsDto(ticker, "none", List.of(), List.of());
+        return new DividendsDto(ticker, "none", List.of(), List.of(), false, "dividend_source_unavailable");
     }
 
     private DividendsDto toDto(String ticker, List<Dividend> dividends, String sourceName) {
-        LocalDate today = LocalDate.now();
+        LocalDate today = LocalDate.now(MarketCalendar.MOSCOW);
         List<DividendDto> upcoming = new ArrayList<>();
         List<DividendDto> past = new ArrayList<>();
         for (Dividend dividend : dividends) {
@@ -76,7 +77,7 @@ public class DividendService {
                 Comparator.nullsLast(Comparator.naturalOrder())));
         past.sort(Comparator.comparing(DividendDto::paymentDate,
                 Comparator.nullsLast(Comparator.reverseOrder())));
-        return new DividendsDto(ticker, sourceName, upcoming, past);
+        return new DividendsDto(ticker, sourceName, upcoming, past, false, "source_lacks_intraday_cutoff");
     }
 
     private DividendDto toDto(Dividend dividend, String status) {
