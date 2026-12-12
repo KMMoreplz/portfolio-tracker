@@ -4,11 +4,11 @@ import com.mikhail.portfolio.error.InvalidCredentialsException;
 import com.mikhail.portfolio.security.SessionUser;
 import com.mikhail.portfolio.service.PortfolioService.OwnerIdentity;
 
-final class PortfolioPrincipal {
+public final class PortfolioPrincipal {
     private PortfolioPrincipal() {
     }
 
-    static OwnerIdentity ownerIdentity(SessionUser user) {
+    public static OwnerIdentity ownerIdentity(SessionUser user) {
         if (user == null || user.userId() <= 0) {
             throw new InvalidCredentialsException();
         }

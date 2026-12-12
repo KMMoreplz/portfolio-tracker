@@ -123,8 +123,13 @@ public class TInvestMarketDataProvider implements MarketDataProvider {
 
     @Override
     public Optional<InstrumentInfo> findInstrument(String ticker) {
+        return findInstrument(ticker, null);
+    }
+
+    @Override
+    public Optional<InstrumentInfo> findInstrument(String ticker, String expectedIsin) {
         try {
-            return instrument(ticker, null);
+            return instrument(ticker, expectedIsin);
         } catch (AmbiguousInstrumentException ambiguity) {
             return Optional.empty();
         }

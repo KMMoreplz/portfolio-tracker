@@ -34,14 +34,14 @@ public class LedgerAnalyticsRepository {
     }
 
     public record Account(UUID accountId, String mode) {}
-    record Scope(UUID ledger, String mode) {
-        boolean manual() { return "MANUAL".equals(mode); }
+    public record Scope(UUID ledger, String mode) {
+        public boolean manual() { return "MANUAL".equals(mode); }
     }
-    record Instrument(long id, String ticker, String isin, String currency) {}
-    record Event(UUID operation, long instrument, String kind, LocalDate day, BigDecimal quantity,
-                 BigDecimal nominalBefore, BigDecimal nominalAfter, String nominalCurrency,
-                 String openingCurrency, BigDecimal openingCost, boolean adjusted, LocalDate settlement,
-                 LocalDate cashDay, UUID principalCashOperation) {
+    public record Instrument(long id, String ticker, String isin, String currency) {}
+    public record Event(UUID operation, long instrument, String kind, LocalDate day, BigDecimal quantity,
+                        BigDecimal nominalBefore, BigDecimal nominalAfter, String nominalCurrency,
+                        String openingCurrency, BigDecimal openingCost, boolean adjusted, LocalDate settlement,
+                        LocalDate cashDay, UUID principalCashOperation) {
         Event(UUID operation, long instrument, String kind, LocalDate day, BigDecimal quantity,
               BigDecimal nominalBefore, BigDecimal nominalAfter, String nominalCurrency,
               String openingCurrency, BigDecimal openingCost, boolean adjusted, LocalDate settlement, LocalDate cashDay) {
@@ -49,15 +49,15 @@ public class LedgerAnalyticsRepository {
                     openingCurrency, openingCost, adjusted, settlement, cashDay, null);
         }
     }
-    record Money(UUID operation, String kind, String component, String currency, BigDecimal amount,
-                 LocalDate day, boolean cashEffect, boolean disputed, boolean undated, Long instrumentId) {
+    public record Money(UUID operation, String kind, String component, String currency, BigDecimal amount,
+                        LocalDate day, boolean cashEffect, boolean disputed, boolean undated, Long instrumentId) {
         Money(UUID operation, String kind, String component, String currency, BigDecimal amount,
               LocalDate day, boolean cashEffect, boolean disputed, boolean undated) {
             this(operation, kind, component, currency, amount, day, cashEffect, disputed, undated, null);
         }
-        boolean confirmed() { return !disputed && !undated; }
+        public boolean confirmed() { return !disputed && !undated; }
     }
-    record Facts(Scope scope, List<Instrument> instruments, List<Event> events, List<Money> money) {}
+    public record Facts(Scope scope, List<Instrument> instruments, List<Event> events, List<Money> money) {}
 
     record CachedSlice(LocalDate valuationDate, long revision, BigDecimal totalRub, BigDecimal securitiesRub,
                        String reason, String stateJson) {}
@@ -72,7 +72,7 @@ public class LedgerAnalyticsRepository {
                 """).param("owner", owner).query((r,i) -> new Account(r.getObject(1,UUID.class),r.getString(2))).list();
     }
 
-    Scope scope(long owner, UUID account) {
+    public Scope scope(long owner, UUID account) {
         return jdbc.sql("""
                 SELECT l.id, a.mode FROM ledger_account a JOIN account_ledger l ON l.account_id = a.id
                 WHERE a.owner_id = :owner AND a.id = :account
@@ -210,14 +210,23 @@ public class LedgerAnalyticsRepository {
     }
 
     Facts facts(long owner, UUID account, LocalDate end) {
-        return facts(scope(owner, account), null, end, Set.of());
+        return facts(scope(owner, account), null, end, Set.of(), false);
+    }
+
+    /**
+     * Загружает факты позиций и денег для оценки ребалансировки. Для не-manual счёта вызывается
+     * только после независимого подтверждения завершённости и сверки импорта.
+     */
+    public Facts factsForValuation(Scope scope, LocalDate end) {
+        return facts(scope, null, end, Set.of(), true);
     }
 
     Facts factsAfter(Scope sc, LocalDate afterDate, LocalDate end, Set<Long> extraInstrumentIds) {
-        return facts(sc, afterDate, end, extraInstrumentIds);
+        return facts(sc, afterDate, end, extraInstrumentIds, false);
     }
 
-    private Facts facts(Scope scope, LocalDate afterDate, LocalDate end, Set<Long> extraInstrumentIds) {
+    private Facts facts(Scope scope, LocalDate afterDate, LocalDate end, Set<Long> extraInstrumentIds,
+                        boolean includeReconciledNonManual) {
         String moneySql = afterDate == null ? """
                 SELECT o.id, o.kind, m.component, m.currency, m.amount, m.cash_date, m.cash_effect, m.disputed, m.undated,
                        ci.instrument_id
@@ -242,7 +251,7 @@ public class LedgerAnalyticsRepository {
                 r.getObject(6, LocalDate.class), r.getBoolean(7), r.getBoolean(8), r.getBoolean(9),
                 r.getObject(10, Long.class))).list();
         // Broker facts are monetary subtotals only; their imported history does not authorize a position replay here.
-        if (!scope.manual()) return new Facts(scope, List.of(), List.of(), money);
+        if (!includeReconciledNonManual && !scope.manual()) return new Facts(scope, List.of(), List.of(), money);
 
         String eventsSql = afterDate == null ? """
                 SELECT f.target_id, f.instrument_id, CASE WHEN f.component = 'OPENING' THEN 'OPENING'

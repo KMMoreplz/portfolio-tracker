@@ -32,7 +32,8 @@ export default function LedgerAnalyticsPanel({ view, ticker }: { view: 'dashboar
       <select value={selection} onChange={event => select(event.target.value)}>
         {accounts.map(account => <option key={account.accountId} value={account.accountId}>{label(account)}</option>)}
       </select>
-    </label>
+    </label>{' '}
+    <Link className="btn btn-small" to={`/rebalance?accountId=${encodeURIComponent(selection)}`}>Ребалансировка</Link>
     {view === 'calendar' ? <Calendar key={selection} account={selection} /> :
       <Financials key={selection} account={selection} ticker={ticker} dashboard={view === 'dashboard'} />}
   </section>

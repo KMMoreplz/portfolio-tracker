@@ -30,6 +30,12 @@ public interface MarketDataProvider {
     /** Справка по инструменту (наименование, ISIN, валюта, лот); пусто, если не найден. */
     Optional<InstrumentInfo> findInstrument(String ticker);
 
+    /** Справка по инструменту с проверкой ожидаемого ISIN, если он задан. */
+    default Optional<InstrumentInfo> findInstrument(String ticker, String expectedIsin) {
+        return findInstrument(ticker).filter(info -> expectedIsin == null
+                || info.identity() != null && expectedIsin.equals(info.identity().isin()));
+    }
+
     /** Источник включён (например, у T-Invest не задан токен) — такие источники пропускаются. */
     default boolean isEnabled() {
         return true;

@@ -3,6 +3,7 @@ package com.mikhail.marketdata.service;
 import com.mikhail.common.marketdata.VerifiedListing;
 
 import com.mikhail.common.marketdata.AmbiguousInstrumentException;
+import com.mikhail.common.marketdata.InstrumentInfo;
 import com.mikhail.common.marketdata.MarketCalendar;
 import com.mikhail.common.marketdata.MarketDataProvider;
 import com.mikhail.common.marketdata.Quote;
@@ -241,6 +242,36 @@ public class QuoteService {
                     return QuoteDto.of(obs,cached,cached || obs.quote().quotedAt().isBefore(now.minus(freshness.freshFor()))
                             ? QuoteFreshness.STALE : QuoteFreshness.FRESH);
                 });
+    }
+
+    public Optional<InstrumentInfo> getInstrument(String ticker, String expectedIsin) {
+        ExternalSourceUnavailableException lastFailure = null;
+        for (MarketDataProvider provider : providers) {
+            if (!provider.isEnabled()) continue;
+            try {
+                Optional<InstrumentInfo> found = resilience.execute(
+                        provider.sourceName(), () -> provider.findInstrument(ticker, expectedIsin));
+                if (found.isPresent() && isAdmissibleInstrument(provider, ticker, expectedIsin, found.get())) {
+                    return found;
+                }
+            } catch (AmbiguousInstrumentException ambiguity) {
+                return Optional.empty();
+            } catch (ExternalSourceUnavailableException exception) {
+                lastFailure = exception;
+                log.warn("Источник '{}' недоступен для метаданных {}: {}",
+                        provider.sourceName(), ticker, exception.getMessage());
+            }
+        }
+        if (lastFailure != null) throw lastFailure;
+        return Optional.empty();
+    }
+
+    private static boolean isAdmissibleInstrument(MarketDataProvider provider, String ticker,
+                                                  String expectedIsin, InstrumentInfo info) {
+        return info != null && ticker.equals(info.ticker()) && provider.sourceName().equals(info.source())
+                && info.lotSize() >= 1 && info.currency() != null && info.currency().matches("[A-Z]{3}")
+                && info.identity() != null && info.identity().isValid()
+                && (expectedIsin == null || expectedIsin.equals(info.isin()) && expectedIsin.equals(info.identity().isin()));
     }
 
     public List<QuoteDto> getQuotes(Collection<String> tickers) {

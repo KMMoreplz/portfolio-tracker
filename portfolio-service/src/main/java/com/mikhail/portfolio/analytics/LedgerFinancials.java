@@ -659,7 +659,7 @@ public final class LedgerFinancials {
         return fact == null || !fact.confirmed() ? null : convert(fact.amount(), fact.currency(), fact.day(), base, fx);
     }
 
-    static BigDecimal convert(BigDecimal amount, String currency, LocalDate day, Currency base, ExchangeRateProvider.Book fx) {
+    public static BigDecimal convert(BigDecimal amount, String currency, LocalDate day, Currency base, ExchangeRateProvider.Book fx) {
         var from = currency == null ? null : Currency.fromCode(currency);
         return amount == null || from == null ? null : fx.convert(amount, from, base, day);
     }

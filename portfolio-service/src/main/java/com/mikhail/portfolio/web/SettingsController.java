@@ -16,7 +16,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 /**
  * Настройки текущего пользователя: порог алертов на изменение цены
- * и одноразовый код привязки Telegram-бота. Все маршруты за JWT.
+ * и одноразовый код привязки Telegram-бота. Все маршруты защищены веб-сессией.
  */
 @RestController
 @RequestMapping("/api/settings")
