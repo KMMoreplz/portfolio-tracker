@@ -103,8 +103,25 @@ class BotAuthorizationIntegrationTest {
 
         long mine = createPortfolio(browser, "Owned fixture");
         long other = createPortfolio(register(), "Other fixture");
+        var otherBrowser = register();
+        String ownedLedger = body(mockMvc.perform(post("/api/ledger-accounts").with(browser).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isCreated()).andReturn()).get("accountId").asString();
+        String otherLedger = body(mockMvc.perform(post("/api/ledger-accounts").with(otherBrowser).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isCreated()).andReturn()).get("accountId").asString();
         botGet("/api/telegram/portfolios", CHAT, grant).andExpect(status().isOk())
                 .andExpect(jsonPath("$.length()").value(1)).andExpect(jsonPath("$[0].id").value(mine));
+        botGet("/api/telegram/ledger-accounts", CHAT, grant).andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(1)).andExpect(jsonPath("$[0].accountId").value(ownedLedger));
+        botGet("/api/telegram/ledger-accounts/" + ownedLedger + "/summary", CHAT, grant).andExpect(status().isOk());
+        botGet("/api/telegram/ledger-accounts/" + ownedLedger + "/calendar", CHAT, grant).andExpect(status().isOk());
+        botGet("/api/telegram/ledger-accounts/" + otherLedger + "/summary", CHAT, grant).andExpect(status().isNotFound());
+        botGet("/api/telegram/ledger-accounts/" + otherLedger + "/calendar", CHAT, grant).andExpect(status().isNotFound());
+        var brokerPortfolio = "/api/telegram/ledger-accounts/" + otherLedger + "/broker-portfolio";
+        mockMvc.perform(get(brokerPortfolio).with(browser)).andExpect(status().isUnauthorized());
+        botGet(brokerPortfolio, CHAT + 1, grant).andExpect(status().isUnauthorized());
+        botGet(brokerPortfolio, CHAT, grant).andExpect(status().isNotFound());
         botGet("/api/telegram/portfolios/" + mine + "/metrics", CHAT, grant).andExpect(status().isOk());
         botGet("/api/telegram/portfolios/" + other + "/metrics", CHAT, grant).andExpect(status().isNotFound());
         botGet("/api/telegram/portfolios/" + other + "/dividend-calendar", CHAT, grant).andExpect(status().isNotFound());
@@ -119,11 +136,21 @@ class BotAuthorizationIntegrationTest {
         mockMvc.perform(get("/api/telegram/portfolios").header("X-Telegram-Chat-Id", CHAT)
                         .header("X-Telegram-Grant", grant))
                 .andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/api/telegram/portfolios").header("X-Service-Key", WORKLOAD)
+                        .header("Authorization", "Bearer unused-fixture-value")
+                        .header("X-Telegram-Chat-Id", CHAT).header("X-Telegram-Grant", grant))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/api/telegram/portfolios")
+                        .header("X-Service-Key", WORKLOAD).header("X-Service-Key", WORKLOAD)
+                        .header("X-Telegram-Chat-Id", CHAT).header("X-Telegram-Grant", grant))
+                .andExpect(status().isUnauthorized());
 
         mockMvc.perform(post("/api/telegram/unlink").header("X-Service-Key", WORKLOAD)
                         .header("X-Telegram-Chat-Id", CHAT).header("X-Telegram-Grant", grant))
                 .andExpect(status().isNoContent());
         botGet("/api/telegram/portfolios", CHAT, grant).andExpect(status().isUnauthorized());
+        botGet("/api/telegram/ledger-accounts", CHAT, grant).andExpect(status().isUnauthorized());
+        botGet(brokerPortfolio, CHAT, grant).andExpect(status().isUnauthorized());
         result(CHAT, PROOF).andExpect(status().isUnauthorized());
         String nextProof = "b".repeat(43);
         confirm(browser, challenge(generateCode(), CHAT, nextProof)).andExpect(status().isNoContent());

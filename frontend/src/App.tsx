@@ -1,9 +1,12 @@
 import { Navigate, Route, Routes } from 'react-router-dom'
 import { useAuth } from './auth/AuthContext'
 import Layout from './components/Layout'
+import AccountsPage from './pages/AccountsPage'
 import AuthPage from './pages/AuthPage'
 import CalendarPage from './pages/CalendarPage'
 import DashboardPage from './pages/DashboardPage'
+import LegacyDashboardPage from './pages/LegacyDashboardPage'
+import { SelectedLedgerProvider } from './SelectedLedger'
 import RebalancePage from './pages/RebalancePage'
 import SecurityPage from './pages/SecurityPage'
 import SettingsPage from './pages/SettingsPage'
@@ -28,10 +31,13 @@ export default function App() {
   }
 
   return (
-    <PortfoliosProvider>
+    <SelectedLedgerProvider key={user.id}><PortfoliosProvider>
       <Routes>
         <Route element={<Layout />}>
           <Route path="/" element={<DashboardPage />} />
+          <Route path="/legacy" element={<LegacyDashboardPage />} />
+          <Route path="/accounts" element={<AccountsPage />} />
+          <Route path="/accounts/:accountId" element={<AccountsPage />} />
           <Route path="/transactions" element={<TransactionsPage />} />
           <Route path="/calendar" element={<CalendarPage />} />
           <Route path="/rebalance" element={<RebalancePage />} />
@@ -42,6 +48,6 @@ export default function App() {
         <Route path="/login" element={<Navigate to="/" replace />} />
         <Route path="/register" element={<Navigate to="/" replace />} />
       </Routes>
-    </PortfoliosProvider>
+    </PortfoliosProvider></SelectedLedgerProvider>
   )
 }

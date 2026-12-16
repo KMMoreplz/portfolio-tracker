@@ -21,11 +21,6 @@ public record ChatBinding(
         boolean alertsEnabled,
         OffsetDateTime boundAt
 ) {
-    /** The pre-E1.3 format is already rejected by the backend; it is not a revocable chat grant. */
-    public boolean hasLegacyJwt() {
-        return token != null && token.matches("[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+");
-    }
-
     @Override
     public String toString() {
         return getClass().getSimpleName() + "[userId=" + userId + "]";

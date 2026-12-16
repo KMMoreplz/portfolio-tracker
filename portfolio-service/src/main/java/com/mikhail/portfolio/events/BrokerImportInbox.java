@@ -158,8 +158,12 @@ public class BrokerImportInbox {
         return Boolean.TRUE.equals(tx.execute(status -> {
             if (!authorize(command.scope().ownerId(),command.scope().accountId(),command.runId(),command.attempt(),
                     command.digest(),BrokerAcquisition.MODE,true)) return false;
-            jdbc.sql("INSERT INTO broker_import_job(run_id,account_id) VALUES (:run,:account) ON CONFLICT DO NOTHING")
-                    .param("run",command.runId()).param("account",command.scope().accountId()).update();
+            jdbc.sql("""
+                    INSERT INTO broker_import_job(run_id,account_id,source_environment,source_ref)
+                    VALUES (:run,:account,:environment,:ref) ON CONFLICT DO NOTHING
+                    """).param("run",command.runId()).param("account",command.scope().accountId())
+                    .param("environment",command.sourceOnly() ? command.scope().environment() : null)
+                    .param("ref",command.sourceOnly() ? command.externalRef() : null).update();
             return true;
         }));
     }
@@ -170,6 +174,15 @@ public class BrokerImportInbox {
     }
 
     public Optional<OwnerRun> ownerRun(long owner,UUID account,UUID run) {
+        return ownerRun(owner,account,run,null,null,false);
+    }
+
+    public Optional<OwnerRun> sourceRun(long owner,UUID account,UUID run,String environment,String ref) {
+        return ownerRun(owner,account,run,environment,ref,true);
+    }
+
+
+    private Optional<OwnerRun> ownerRun(long owner,UUID account,UUID run,String environment,String ref,boolean filterSource) {
         return jdbc.sql("""
                 SELECT j.run_id,j.source_step,j.reviewed_through,j.reviewed_pending,j.reviewed_conflicts,j.retry_count,j.retry_at>clock_timestamp(),
                        p.received,p.observed,applied.c,CASE WHEN r.terminal_payload IS NULL THEN NULL
@@ -181,15 +194,18 @@ public class BrokerImportInbox {
                     FROM broker_import_page p WHERE p.run_id=j.run_id) p
                 CROSS JOIN LATERAL (SELECT count(*) c FROM broker_import_application f WHERE f.run_id=j.run_id) applied
                 WHERE j.account_id=:account AND a.owner_id=:owner AND (CAST(:run AS uuid) IS NULL OR j.run_id=:run)
+                  AND (NOT :filterSource OR (j.source_environment IS NOT DISTINCT FROM :environment
+                                            AND j.source_ref IS NOT DISTINCT FROM :ref))
                 ORDER BY j.created_at DESC,j.run_id DESC LIMIT 1
                 """).param("run",run,java.sql.Types.OTHER).param("account",account).param("owner",owner)
+                .param("filterSource",filterSource).param("environment",environment).param("ref",ref)
                 .query((row,i) -> new OwnerRun(row.getObject(1,UUID.class),row.getString(2),row.getInt(3),row.getInt(4),row.getInt(5),
                         row.getInt(6),row.getBoolean(7),row.getLong(8),row.getLong(9),row.getLong(10),row.getObject(11,Integer.class),row.getBoolean(12))).optional();
     }
 
     public Optional<BrokerReconciliation> reconcile(BrokerAcquisition command,OwnerRun job) {
         var live=connectorAuthority.get();
-        if (live==null || ledger==null) return Optional.empty();
+        if (live==null || ledger==null || command.sourceOnly()) return Optional.empty();
         return live.withinImport(command.scope().accountId(),command.runId(),command.attempt(),command.digest(),Optional.empty(),
                 () -> {
                     var compareTx=new TransactionTemplate(tx.getTransactionManager());
@@ -219,6 +235,83 @@ public class BrokerImportInbox {
         return jdbc.sql("SELECT status,reason,compared,mismatches,last_success FROM broker_import_reconciliation WHERE run_id=:run")
                 .param("run",run).query((r,i) -> new BrokerReconciliation(r.getString(1),r.getString(2),r.getInt(3),r.getInt(4),
                         r.getObject(5,java.time.OffsetDateTime.class))).optional();
+    }
+
+    public record ImportedObservation(UUID id, String type, String sourceStatus, String sourceTime,
+                                      String figi, String paymentAmount, String paymentCurrency, boolean applied) {}
+
+    public record ImportedObservations(List<ImportedObservation> items, boolean hasMore) {}
+
+    public ImportedObservations legacyHistory(long owner,UUID account,int offset,int limit) {
+        var rows=jdbc.sql("""
+                SELECT o.id,o.payload,o.original_payment_text,o.original_payment_currency,
+                       EXISTS(SELECT FROM broker_import_application f WHERE f.observation_id=o.id) AS applied
+                FROM ledger_broker_observation o JOIN account_ledger l ON l.id=o.ledger_id
+                JOIN ledger_account a ON a.id=l.account_id
+                WHERE a.id=:account AND a.owner_id=:owner AND a.mode='BROKER'
+                  AND EXISTS(SELECT FROM broker_import_evidence e WHERE e.observation_id=o.id)
+                ORDER BY o.received_at DESC,o.id DESC OFFSET :offset LIMIT :fetch
+                """).param("account",account).param("owner",owner).param("offset",offset).param("fetch",limit+1)
+                .query((r,i) -> observation(r.getObject("id",UUID.class),json.readTree(r.getBytes("payload")),
+                        r.getString("original_payment_text"),r.getString("original_payment_currency"),r.getBoolean("applied"))).list();
+        return new ImportedObservations(List.copyOf(rows.subList(0,Math.min(rows.size(),limit))),rows.size()>limit);
+    }
+
+    public ImportedObservations sourceHistory(long owner,UUID account,String environment,String ref,int offset,int limit) {
+        var rows=jdbc.sql("""
+                SELECT o.id,o.payload FROM broker_source_observation o JOIN ledger_account a ON a.id=o.account_id
+                WHERE a.id=:account AND a.owner_id=:owner AND a.mode='BROKER' AND o.environment=:environment AND o.source_ref=:ref
+                ORDER BY o.received_at DESC,o.id DESC OFFSET :offset LIMIT :fetch
+                """).param("account",account).param("owner",owner).param("environment",environment).param("ref",ref)
+                .param("offset",offset).param("fetch",limit+1).query((r,i) -> {
+                    var source=json.readTree(r.getBytes("payload"));
+                    var payment=BrokerCashReview.payment(source).orElse(null);
+                    return observation(r.getObject("id",UUID.class),source,payment==null ? null : payment.amountText(),
+                            payment==null ? null : payment.currency(),false);
+                }).list();
+        return new ImportedObservations(List.copyOf(rows.subList(0,Math.min(rows.size(),limit))),rows.size()>limit);
+    }
+
+    public java.time.OffsetDateTime lastSynchronization(UUID account,String environment,String ref) {
+        return jdbc.sql("""
+                SELECT synchronized_at FROM broker_import_job WHERE account_id=:account AND source_environment=:environment
+                  AND source_ref=:ref AND synchronized_at IS NOT NULL ORDER BY synchronized_at DESC LIMIT 1
+                """).param("account",account).param("environment",environment).param("ref",ref)
+                .query(java.time.OffsetDateTime.class).optional().orElse(null);
+    }
+
+    public Optional<ImportedObservations> importedObservations(long owner, UUID account, UUID run, int offset, int limit) {
+        var owned = jdbc.sql("""
+                SELECT EXISTS(SELECT FROM broker_import_run r JOIN broker_acquisition_ingress k USING(run_id)
+                  JOIN ledger_account a ON a.id=r.account_id WHERE r.run_id=:run AND a.id=:account AND a.owner_id=:owner)
+                """).param("run",run).param("account",account).param("owner",owner).query(Boolean.class).single();
+        if (!owned) return Optional.empty();
+        var rows = jdbc.sql("""
+                SELECT o.id,o.source_status,o.source_time_text,o.original_payment_text,o.original_payment_currency,o.payload,
+                       EXISTS(SELECT FROM broker_import_application f WHERE f.run_id=e.run_id
+                                AND f.sequence=e.sequence AND f.observation_id=e.observation_id) AS applied
+                FROM broker_import_evidence e JOIN ledger_broker_observation o ON o.id=e.observation_id
+                JOIN account_ledger l ON l.id=o.ledger_id JOIN ledger_account a ON a.id=l.account_id
+                WHERE e.run_id=:run AND a.id=:account AND a.owner_id=:owner
+                ORDER BY e.sequence,e.source_observation_id OFFSET :offset LIMIT :fetch
+                """).param("run",run).param("account",account).param("owner",owner).param("offset",offset).param("fetch",limit+1)
+                .query((r,i) -> {
+                    var source = json.readTree(r.getBytes("payload"));
+                    return observation(r.getObject("id",UUID.class),source,r.getString("original_payment_text"),
+                            r.getString("original_payment_currency"),r.getBoolean("applied"));
+                }).list();
+        return Optional.of(new ImportedObservations(List.copyOf(rows.subList(0,Math.min(rows.size(),limit))), rows.size()>limit));
+    }
+
+    private static ImportedObservation observation(UUID id,tools.jackson.databind.JsonNode source,String amount,String currency,boolean applied) {
+        return new ImportedObservation(id,summaryField(source,"type","[A-Z0-9_]{1,100}"),
+                summaryField(source,"state","[A-Z0-9_]{1,100}"),summaryField(source,"date","[0-9TtZz+:.\\-]{1,64}"),
+                summaryField(source,"figi","[A-Z0-9]{1,24}"),amount,currency,applied);
+    }
+
+    private static String summaryField(tools.jackson.databind.JsonNode source,String field,String format) {
+        var value=source.path(field);
+        return value.isString() && value.asText().matches(format) ? value.asText() : null;
     }
 
     public void ownerStep(UUID run,String step,boolean retry) {
@@ -365,6 +458,18 @@ public class BrokerImportInbox {
         if (current.isEmpty() || !current.orElseThrow().equals(command.runId()) || deliveredForTransfer(command,sequence).stream()
                 .noneMatch(page -> page.observations().contains(pointer))) return false;
         if (evidenceStored(command,sequence,pointer)) return true;
+        if (command.sourceOnly()) {
+            return jdbc.sql("""
+                    INSERT INTO broker_source_observation(id,account_id,environment,source_ref,evidence_digest,first_run,payload)
+                    SELECT :id,j.account_id,j.source_environment,j.source_ref,:digest,j.run_id,:payload
+                    FROM broker_import_job j WHERE j.run_id=:run AND j.account_id=:account
+                      AND j.source_environment=:environment AND j.source_ref=:ref
+                    ON CONFLICT (account_id,environment,source_ref,evidence_digest) DO NOTHING
+                    """).param("id",UUID.randomUUID()).param("account",command.scope().accountId())
+                    .param("environment",command.scope().environment()).param("ref",command.externalRef())
+                    .param("digest",pointer.evidenceDigest()).param("run",command.runId()).param("payload",input.payload())
+                    .update()==1 || evidenceStored(command,sequence,pointer);
+        }
         evidenceStore.append(command.scope().ownerId(),command.scope().accountId(),scope,input,pointer.observationId());
         jdbc.sql("""
                 INSERT INTO broker_import_evidence(run_id,sequence,source_observation_id,observation_id)
@@ -374,6 +479,13 @@ public class BrokerImportInbox {
     }
 
     private boolean evidenceStored(BrokerAcquisition command,int sequence,BrokerImportV1.Observation pointer) {
+        if (command.sourceOnly()) {
+            return jdbc.sql("""
+                    SELECT EXISTS(SELECT FROM broker_source_observation WHERE account_id=:account
+                        AND environment=:environment AND source_ref=:ref AND evidence_digest=:digest)
+                    """).param("account",command.scope().accountId()).param("environment",command.scope().environment())
+                    .param("ref",command.externalRef()).param("digest",pointer.evidenceDigest()).query(Boolean.class).single();
+        }
         return jdbc.sql("""
                 SELECT EXISTS(SELECT FROM broker_import_evidence e JOIN ledger_broker_observation o ON o.id=e.observation_id
                     WHERE e.run_id=:run AND e.sequence=:sequence AND e.source_observation_id=:observation
@@ -411,7 +523,7 @@ public class BrokerImportInbox {
     /** Independently proved booking/revision. Authority and the local fence protect the transaction, not just the fetch. */
     public Optional<PageReview> adjudicate(BrokerAcquisition command,int sequence) {
         var live=connectorAuthority.get();
-        if (live==null || ledger==null) return Optional.empty();
+        if (live==null || !command.sourceOnly() && ledger==null) return Optional.empty();
         return live.withinImport(command.scope().accountId(),command.runId(),command.attempt(),command.digest(),Optional.empty(),
                 () -> tx.execute(st -> adjudicatePage(command,sequence)));
     }
@@ -423,6 +535,18 @@ public class BrokerImportInbox {
         if (current.isEmpty() || !current.orElseThrow().equals(run)) return Optional.empty();
         var page=deliveredForTransfer(command,sequence);
         if (page.isEmpty()) return Optional.empty();
+        if (command.sourceOnly()) {
+            var pointers=page.orElseThrow().observations();
+            if (!pointers.stream().allMatch(pointer -> evidenceStored(command,sequence,pointer))) return Optional.empty();
+            var result=new PageReview(0,pointers.size(),0);
+            ownerReview(run,sequence,result);
+            var job=ownerRun(command.scope().ownerId(),account,run).orElseThrow();
+            if (job.completeScan() && !job.transportConflict()) {
+                jdbc.sql("UPDATE broker_import_job SET synchronized_at=clock_timestamp() WHERE run_id=:run AND synchronized_at IS NULL")
+                        .param("run",run).update();
+            }
+            return Optional.of(result);
+        }
         var cash=new BrokerCashReview(jdbc,ledger);
         int applied=0,pending=0,conflicts=0; boolean changed=false;
         for (var pointer:page.orElseThrow().observations()) {

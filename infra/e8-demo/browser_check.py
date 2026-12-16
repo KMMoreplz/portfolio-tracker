@@ -1,0 +1,436 @@
+"""Exercise the complete browser/broker/Telegram flow on the disposable E8 QA project."""
+import argparse
+import json
+import re
+import secrets
+import time
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+
+from run import command, compose, wait_for_web
+
+TOKEN = 'synthetic-e8-demo-token'
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('artifacts', type=Path)
+    p.add_argument('--chrome', required=True)
+    args = p.parse_args()
+    out = args.artifacts.resolve()
+    state = json.loads((out / 'state.json').read_text(encoding='utf-8'))
+    if not state['project'].startswith('portfolio-e8-qa'):
+        p.error('Only use a separate QA project (portfolio-e8-qa...)')
+    cli, env = compose(out, state)
+    web = f"https://127.0.0.1:{state['web']}"
+    deposit = f"https://127.0.0.1:{state['deposit']}/credential-deposit"
+    chat_id = secrets.randbelow(900_000) + 100_000
+
+    def fixture(method, path, body=None):
+        js = ("const [method,path,data]=process.argv.slice(1); "
+              "fetch('http://127.0.0.1:8083'+path,{method,headers:{'Content-Type':'application/json'},"
+              "body:method==='GET'?undefined:data}).then(async res=>{"
+              "if(!res.ok) throw Error(res.status); console.log(JSON.stringify(await res.json()))})")
+        return json.loads(command(*cli, 'exec', '-T', 'fixtures', 'node', '-e', js, method,
+                                  path, json.dumps(body), env=env, capture=True, timeout=15))
+
+    def chat(text, expected, target=None):
+        target = chat_id if target is None else target
+        before = len(fixture('GET', '/__control/sent'))
+        fixture('POST', '/__control/push', {'chatId': target, 'text': text})
+        until = time.monotonic() + 15
+        while time.monotonic() < until:
+            for m in fixture('GET', '/__control/sent')[before:]:
+                if m['chatId'] == target and expected in m['text']:
+                    return m['text']
+            time.sleep(0.5)
+        raise AssertionError(f'No fixture bot reply, expected: {expected}')
+
+    def portfolio_mode(mode):
+        command(*cli, 'exec', '-T', 'broker-fixture', 'node', '-e',
+                "require('node:fs').writeFileSync('/tmp/e8-portfolio-mode', process.argv[1])",
+                mode, env=env, capture=True, timeout=15)
+
+    portfolio_mode('default')
+    suffix = secrets.token_hex(5)
+    email = f'e8-{suffix}@fixture.invalid'
+    password = secrets.token_urlsafe(24)
+    outside, errors, deposits, submissions = [], [], [], []
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=args.chrome, args=[
+            '--disable-background-networking', '--no-proxy-server',
+            '--ignore-certificate-errors-spki-list=' + state['spki']])
+        context = browser.new_context(service_workers='block')
+
+        def restrict(route):
+            req = route.request
+            url = urlsplit(req.url)
+            if req.method == 'POST' and req.url in (web + '/api/broker-connections/drafts', deposit):
+                submissions.append(req.url)
+            if f'{url.scheme}://{url.netloc}' == web and TOKEN not in (req.post_data or '') + req.url:
+                route.continue_()
+            elif req.url == deposit and req.method in ('POST', 'OPTIONS'):
+                route.continue_()
+            else:
+                outside.append((req.method, url.hostname))
+                route.abort()
+
+        context.route('**/*', restrict)
+        page = context.new_page()
+        page.set_default_timeout(15_000)
+        page.on('pageerror', lambda _: errors.append('page exception'))
+
+        def observe(response):
+            req = response.request
+            if req.url == deposit and req.method == 'POST':
+                deposits.append((response.status, req.post_data == TOKEN, 'cookie' not in req.all_headers()))
+
+
+        page.on('response', observe)
+        page.goto(web + '/register')
+        page.get_by_label('Email').fill(email)
+        page.get_by_label('Пароль').fill(password)
+        page.get_by_role('button', name='Создать аккаунт').click()
+        page.wait_for_url(web + '/')
+        page.goto(web + '/settings')
+        expect(page.get_by_role('heading', name='Счета Т-Инвестиций')).to_be_visible()
+        expect(page.get_by_text('Демо: доступна только песочница.')).to_be_visible()
+        assert page.get_by_label('Среда').locator('option[value="PRODUCTION"]').count() == 0
+        expect(page.get_by_role('link', name='@e8_demo_fixture_bot', exact=True)).to_have_count(0)
+        expect(page.get_by_role('link', name='Рабочий бот @portfolioTrackerProjbot')).to_have_attribute(
+            'href', 'https://t.me/portfolioTrackerProjbot')
+        expect(page.locator('a[href*="/credential-deposit"]')).to_have_count(0)
+        secret_input = page.get_by_label('Токен только для чтения')
+        secret_input.fill('another-synthetic-token')
+        page.get_by_role('button', name='Передать токен').click()
+        expect(page.get_by_text('На демостенде можно использовать только тестовый токен. Ничего не отправлено.')).to_be_visible()
+        assert not submissions, 'Wrong demo token left the form'
+        secret_input.fill(TOKEN)
+        page.get_by_role('button', name='Передать токен').click()
+        field = page.get_by_label('Счёт у брокера')
+        expect(field).to_be_visible()
+        field.select_option('e8-demo-sandbox-account')
+        with page.expect_response(lambda r: r.url.endswith('/choose') and r.request.method == 'POST') as first:
+            page.get_by_role('button', name='Подтвердить счёт').click()
+        assert first.value.json()['state'] == 'ACTIVE'
+        expect(page.get_by_text('Счёт подключён. Историю можно загрузить отдельно.')).to_be_visible()
+        account_link = page.get_by_role('link', name='Текущий состав на главной')
+        account_path = account_link.get_attribute('href')
+        account_id = parse_qs(urlsplit(account_path).query)['broker'][0]
+        manual_id = page.evaluate('''async () => {
+            const csrf = await (await fetch('/api/auth/csrf')).json();
+            const response = await fetch('/api/ledger-accounts', {method: 'POST',
+                headers: {'Content-Type': 'application/json', [csrf.headerName]: csrf.token},
+                body: JSON.stringify({mode:'MANUAL'})});
+            if (!response.ok) throw Error(`manual fixture: ${response.status}`);
+            return (await response.json()).accountId;
+        }''')
+        snapshot_path = f'/api/broker-connections/{account_id}/portfolio'
+        history_path = f'/api/broker-connections/{account_id}/history'
+        share_path = f'/api/broker-connections/{account_id}/telegram'
+        overview_path = f'/api/ledger-accounts/{account_id}'
+        def mutate(tab, path, body, method='POST'):
+            return tab.evaluate('''async ([path, body, method]) => {
+                const csrf = await (await fetch('/api/auth/csrf')).json();
+                return (await fetch(path,{method,headers:{'Content-Type':'application/json',[csrf.headerName]:csrf.token},
+                    body:JSON.stringify(body)})).status;
+            }''', [path, body, method])
+
+        buy = {'kind':'BUY','ticker':'SBER','instrumentName':'Сбер — демо','currency':'RUB',
+               'quantity':'2','unitPrice':'300','date':'2026-01-02'}
+        deposit_rub = {'kind':'DEPOSIT','currency':'RUB','amount':'1000','date':'2026-01-02'}
+        assert mutate(page, f'/api/ledger-accounts/{manual_id}/operations', deposit_rub) == 201
+        assert mutate(page, f'/api/ledger-accounts/{manual_id}/operations', buy) == 201
+        assert mutate(page, overview_path + '/operations', buy) == 403
+        def ledger_count():
+            return page.evaluate('async path => (await (await fetch(path)).json()).operationsCount', overview_path)
+
+        account_link.click()
+        expect(page.get_by_role('heading', name='Дашборд')).to_be_visible()
+        holdings = page.get_by_role('table', name='Позиции по данным Т-Инвестиций')
+        expect(holdings.get_by_role('row', name=re.compile(r'E8SBER.*300\.000000001.*6000\.00000002'))).to_be_visible()
+        expect(holdings.get_by_role('row', name=re.compile(r'E8FIXTURE002.*1\.25.*1000.*12\.34'))).to_be_visible()
+        expect(holdings.get_by_role('row', name=re.compile('E8FUND.*30 ₽'))).to_be_visible()
+        expect(page.get_by_text(re.compile(r'Рублёвый денежный остаток: 29\.5 ₽'))).to_be_visible()
+        expect(page.get_by_text('Общая стоимость по данным брокера:', exact=False)).to_be_visible()
+        assert ledger_count() == 0
+        for mode, status, message in (
+            ('partial', 200, 'Снимок неполный:'),
+            ('empty', 200, 'Брокер не вернул открытых позиций.'),
+            ('error', 503, 'Не удалось получить текущий состав.'),
+        ):
+            portfolio_mode(mode)
+            with page.expect_response(lambda r: r.url.endswith(snapshot_path) and r.status == status):
+                page.get_by_role('button', name='Обновить состав').click()
+            expect(page.get_by_text(message, exact=False)).to_be_visible()
+            expect(page.get_by_text('Общая стоимость по данным брокера:', exact=False)).to_have_count(0)
+            if mode == 'partial':
+                expect(holdings.get_by_role('row', name=re.compile('E8UNKNOWN.*Неизвестно'))).to_be_visible()
+                expect(holdings.get_by_role('row', name=re.compile('E8FUTURE.*Фьючерс'))).to_be_visible()
+                expect(holdings.get_by_text('E8SBER')).to_be_visible()
+        portfolio_mode('default')
+        with page.expect_response(lambda r: r.url.endswith('/portfolio') and r.status == 200):
+            page.get_by_role('button', name='Обновить состав').click()
+        expect(holdings).to_be_visible()
+        portfolio_mode('slow')
+        with page.expect_request(lambda r: r.url.endswith(snapshot_path)):
+            page.get_by_role('button', name='Обновить состав').click()
+        page.get_by_label('Источник портфеля').select_option(manual_id)
+        expect(page.get_by_label('Аналитика журнала')).to_be_visible()
+        expect(holdings).to_have_count(0)
+        portfolio_mode('default')
+        page.get_by_label('Источник портфеля').select_option(account_id)
+        expect(holdings.get_by_text('E8SBER')).to_be_visible()
+        assert page.evaluate('async path => (await fetch(path)).status',
+                             '/api/telegram/ledger-accounts/' + account_id + '/broker-portfolio') == 404
+        foreign = browser.new_context(service_workers='block')
+        foreign.route('**/*', restrict)
+        stranger = foreign.new_page()
+        stranger.goto(web + '/register')
+        stranger.get_by_label('Email').fill(f'e8-other-{suffix}@fixture.invalid')
+        stranger.get_by_label('Пароль').fill(secrets.token_urlsafe(24))
+        stranger.get_by_role('button', name='Создать аккаунт').click()
+        stranger.wait_for_url(web + '/')
+        assert stranger.evaluate('async path => (await fetch(path)).status', snapshot_path) == 404
+        assert stranger.evaluate('async path => (await fetch(path)).status', history_path) == 404
+        assert stranger.evaluate('async path => (await fetch(path)).status', share_path) == 404
+        foreign.close()
+        print('DOCKER_BROKER_SNAPSHOT_OK money, partial, empty, source-unavailable, switch, other owner; effects=0', flush=True)
+        page.goto(web + '/settings')
+        imports_path = f'/api/broker-connections/{account_id}/imports'
+        assert page.evaluate('async path => (await (await fetch(path)).json()).status', imports_path) == 'idle'
+        page.get_by_role('button', name='Получить код', exact=True).click()
+        code = page.locator('.link-code').inner_text().strip()
+        expect(page.get_by_text('Этот демо-код нельзя отправлять в рабочий Telegram.')).to_be_visible()
+        expect(page.locator('a[href*="?start="]')).to_have_count(0)
+        message = chat('/start ' + code, 'Код подтверждения:')
+        confirmation = re.search(r'Код подтверждения:\s*(\d{6})', message)
+        assert confirmation, 'Fixture did not get a confirmation code'
+        page.get_by_label('Код подтверждения из ответа бота').fill(confirmation[1])
+        page.get_by_role('button', name='Подтвердить привязку').click()
+        expect(page.get_by_role('status').filter(has_text='Чат привязан. Для отвязки: /unlink в боте.')).to_be_visible()
+        chat('/linkstatus', 'Чат привязан. Команды:')
+        consent = page.get_by_role('checkbox', name='Показывать состав в Telegram')
+        expect(consent).to_be_enabled()
+        expect(consent).not_to_be_checked()
+        assert 'E8FIXTURE002' not in chat('/portfolio', '• SBER — 2')
+        consent.click()
+        expect(consent).to_be_checked()
+        portfolio = chat('/portfolio', 'Текущий состав по данным Т-Инвестиций')
+        assert all(text in portfolio for text in ('E8SBER — 20', 'E8FIXTURE002 — 1.25', 'E8FUND — 3', 'Ручной счёт', '• SBER — 2'))
+        portfolio_mode('error')
+        assert 'E8FIXTURE002' not in chat('/portfolio', '• SBER — 2')
+        portfolio_mode('default')
+        print('DOCKER_BROKER_PORTFOLIO_OK before first import; browser and bot agree', flush=True)
+        chat('/dividends', 'Выплаты по счетам журнала')
+        print('DOCKER_TELEGRAM_LINK_OK', flush=True)
+
+        page.get_by_label('Начало периода').fill('2026-01-02')
+        page.get_by_label('Конец периода').fill('2026-01-03')
+        page.get_by_role('button', name='Начать импорт').click()
+        partial = page.get_by_text('Результат частичный', exact=True)
+        expect(partial).to_be_visible(timeout=45_000)
+        expect(page.get_by_text('Записи за выбранный период загружены из API.', exact=False)).to_be_visible()
+        expect(page.get_by_text('Последняя завершённая синхронизация:', exact=False)).to_be_visible()
+        expect(page.get_by_text('Страниц получено: 1', exact=False)).to_be_visible()
+        page.get_by_role('button', name='Посмотреть данные брокера').click()
+        next_page = page.get_by_role('button', name='Следующая страница')
+        observed = page.get_by_role('table', name='Загруженные данные брокера')
+        expect(observed.locator('tbody tr')).to_have_count(25)
+        expect(next_page).to_be_enabled()
+        next_page.click()
+        expect(observed.locator('tbody tr')).to_have_count(1)
+        expect(next_page).to_be_disabled()
+        assert ledger_count() == 0
+        with page.expect_response(lambda r: r.url.endswith(imports_path) and r.request.method == 'POST') as repeat:
+            page.get_by_role('button', name='Начать импорт').click()
+        assert repeat.value.ok
+        page.wait_for_function('''async (path) => {
+            const result = await (await fetch(path)).json();
+            return result.status === 'partial' && result.observed === 26 && result.applied === 0;
+        }''', arg=imports_path, polling=500, timeout=45_000)
+        expect(partial).to_be_visible(timeout=45_000)
+        assert page.evaluate('async p => (await (await fetch(p+"?limit=100")).json()).items.length', history_path) == 26
+        assert ledger_count() == 0
+        page.reload()
+        expect(partial).to_be_visible()
+        print('DOCKER_BROKER_IMPORT_OK', flush=True)
+
+        command(*cli, 'restart', 'portfolio-service', 'broker-sync-service', 'telegram-bot-service', env=env)
+        wait_for_web(state['web'], out / 'frontend/server.pem')
+        page.goto(web + '/login')
+        page.get_by_label('Email').fill(email)
+        page.get_by_label('Пароль').fill(password)
+        page.get_by_role('button', name='Войти', exact=True).click()
+        page.wait_for_url(web + '/')
+        page.goto(web + '/settings')
+        expect(partial).to_be_visible()
+        page.goto(web + account_path)
+        expect(holdings.get_by_role('row', name=re.compile('E8SBER.*20'))).to_be_visible()
+        assert ledger_count() == 0
+        assert 'E8FIXTURE002 — 1.25' in chat('/portfolio', 'Текущий состав по данным Т-Инвестиций')
+        chat('/linkstatus', 'Чат привязан. Команды:')
+
+        assert submissions == [web + '/api/broker-connections/drafts', deposit]
+        assert deposits == [(204, True, True)], 'Expected one direct TLS deposit without a portfolio cookie'
+        settings = context.new_page()
+        settings.on('response', observe)
+        settings.on('pageerror', lambda _: errors.append('page exception'))
+        settings.goto(web + '/settings')
+        settings.get_by_role('button', name='Отозвать доступ').click()
+        expect(settings.get_by_text('Доступ отозван. Журнал сохранён.')).to_be_visible(timeout=30_000)
+        expect(page.get_by_text('Запрошенный счёт недоступен', exact=False)).to_be_visible()
+        expect(holdings).to_have_count(0)
+        expect(settings.get_by_role('button', name='Начать импорт')).to_have_count(0)
+        assert settings.evaluate('async path => (await fetch(path)).status', history_path) == 404
+        assert 'E8FIXTURE002' not in chat('/portfolio', '• SBER — 2')
+        assert ledger_count() == 0
+        settings.get_by_role('button', name='Переподключить').click()
+        settings.get_by_label('Токен только для чтения').fill(TOKEN)
+        settings.get_by_role('button', name='Передать токен').click()
+        settings.get_by_label('Счёт у брокера').select_option('e8-demo-sandbox-account')
+        with settings.expect_response(lambda r: r.url.endswith('/choose') and r.request.method == 'POST') as renewal:
+            settings.get_by_role('button', name='Подтвердить счёт').click()
+        assert renewal.value.json()['state'] == 'SNAPSHOT_ONLY'
+        expect(settings.get_by_text('Т-Инвестиции · подключён', exact=False)).to_be_visible()
+        expect(settings.get_by_role('row', name=re.compile('E8SBER.*20'))).to_be_visible()
+        expect(settings.get_by_role('button', name='Начать импорт')).to_be_enabled()
+        assert settings.evaluate('async path => (await fetch(path)).status', snapshot_path) == 200
+        expect(page.get_by_text('Т-Инвестиции · подключён', exact=True)).to_be_visible()
+        expect(holdings.get_by_role('row', name=re.compile('E8SBER.*20'))).to_be_visible()
+        consent = settings.get_by_role('checkbox', name='Показывать состав в Telegram')
+        expect(consent).not_to_be_checked()
+        assert 'E8FIXTURE002' not in chat('/portfolio', '• SBER — 2')
+        # An already selected SNAPSHOT_ONLY connection works without resending the token.
+        settings.reload()
+        assert settings.evaluate('async p => (await (await fetch(p+"?limit=100")).json()).items.length', history_path) == 26
+        portfolio_mode('history-next')
+        settings.get_by_label('Начало периода').fill('2026-01-02')
+        settings.get_by_label('Конец периода').fill('2026-01-03')
+        settings.get_by_role('button', name='Начать импорт').click()
+        expect(settings.get_by_text('Записей в ответах: 27', exact=False)).to_be_visible(timeout=45_000)
+        expect(settings.get_by_text('Записи за выбранный период загружены из API.', exact=False)).to_be_visible(timeout=45_000)
+        settings.get_by_role('button', name='Посмотреть данные брокера').click()
+        expect(settings.get_by_role('table', name='Загруженные данные брокера').get_by_text('777 RUB')).to_be_visible()
+        assert settings.evaluate('async p => (await (await fetch(p+"?limit=100")).json()).items.length', history_path) == 27
+        assert len(deposits) == 2
+        expect(consent).to_be_enabled()
+        consent.click()
+        expect(consent).to_be_checked()
+        assert 'E8FIXTURE002 — 1.25' in chat('/portfolio', 'Текущий состав по данным Т-Инвестиций')
+        consent.click()
+        expect(consent).not_to_be_checked()
+        assert 'E8FIXTURE002' not in chat('/portfolio', '• SBER — 2')
+        print('F2A1_EXISTING_SELECTION_OK retained=26 new=777 RUB count=27 same-chat permission on/off', flush=True)
+
+        # Delay the original browser intent until another tab replaces the Telegram binding.
+        rebind = context.new_page()
+        rebind.on('pageerror', lambda _: errors.append('page exception'))
+        rebind.goto(web + '/settings')
+        replacement_chat = chat_id + 1_000_000
+        rebind.get_by_role('button', name='Получить код', exact=True).click()
+        message = chat('/start ' + rebind.locator('.link-code').inner_text().strip(), 'Код подтверждения:', replacement_chat)
+        confirmation = re.search(r'Код подтверждения:\s*(\d{6})', message)
+        assert confirmation
+        rebind.get_by_label('Код подтверждения из ответа бота').fill(confirmation[1])
+
+        read_sharing = 'async p => (await (await fetch(p)).json())'
+        displayed = settings.evaluate(read_sharing, share_path)
+        writes = []
+        held = []
+
+        def capture_write(route):
+            if route.request.method != 'PUT':
+                route.fallback()
+                return
+            writes.append(route.request.post_data_json)
+            if len(writes) == 1:
+                held.append(route)
+            else:
+                route.fallback()
+
+        settings.route(web + share_path, capture_write)
+        with settings.expect_request(lambda r: r.url.endswith(share_path) and r.method == 'PUT'):
+            consent.click()
+        assert len(held) == 1 and writes[0]['bindingVersion'] == displayed['bindingVersion']
+        rebind.get_by_role('button', name='Подтвердить привязку').click()
+        expect(rebind.get_by_role('status').filter(has_text='Чат привязан. Для отвязки: /unlink в боте.')).to_be_visible()
+        fresh = rebind.evaluate(read_sharing, share_path)
+        assert fresh['selection'] == displayed['selection'] and fresh['bindingVersion'] != displayed['bindingVersion']
+        assert fresh['chatLinked'] and not fresh['enabled']
+        with settings.expect_response(lambda r: r.url.endswith(share_path) and r.request.method == 'GET') as refreshed:
+            with settings.expect_response(lambda r: r.url.endswith(share_path) and r.request.method == 'PUT') as stale:
+                held.pop().fallback()
+        assert stale.value.status == 409 and refreshed.value.json() == fresh
+        expect(settings.get_by_role('alert').filter(has_text='Привязка Telegram изменилась')).to_be_visible()
+        expect(consent).to_be_enabled()
+        expect(consent).not_to_be_checked()
+        assert len(writes) == 1, 'The stale consent must not be replayed automatically'
+        assert 'E8FIXTURE002' not in chat('/portfolio', '• SBER — 2', replacement_chat)
+        old_portfolio = chat('/portfolio', 'Связь с аккаунтом устарела')
+        assert 'E8FIXTURE002' not in old_portfolio and '• SBER — 2' not in old_portfolio
+        chat_id = replacement_chat
+        consent.click()
+        expect(consent).to_be_checked()
+        assert len(writes) == 2 and writes[1]['bindingVersion'] == fresh['bindingVersion']
+        assert 'E8FIXTURE002 — 1.25' in chat('/portfolio', 'Текущий состав по данным Т-Инвестиций')
+        consent.click()
+        expect(consent).not_to_be_checked()
+        assert 'E8FIXTURE002' not in chat('/portfolio', '• SBER — 2')
+        settings.unroute(web + share_path, capture_write)
+        rebind.close()
+        print('F2A1_CHAT_VERSION_OK delayed PUT=409, fresh GET, no auto replay, old chat denied, new opt-in/opt-out', flush=True)
+
+        command(*cli, 'restart', 'portfolio-service', 'broker-sync-service', env=env)
+        wait_for_web(state['web'], out / 'frontend/server.pem')
+        settings.goto(web + '/login')
+        settings.get_by_label('Email').fill(email)
+        settings.get_by_label('Пароль').fill(password)
+        settings.get_by_role('button', name='Войти', exact=True).click()
+        settings.wait_for_url(web + '/')
+        settings.goto(web + '/settings')
+        expect(settings.get_by_text('Т-Инвестиции · подключён', exact=False)).to_be_visible()
+        assert settings.evaluate('async p => (await (await fetch(p+"?limit=100")).json()).items.length', history_path) == 27
+        settings.get_by_role('link', name='Текущий состав на главной').click()
+        expect(settings.get_by_role('row', name=re.compile('E8SBER.*20'))).to_be_visible()
+        settings.get_by_label('Источник портфеля:').select_option(manual_id)
+        expect(settings.get_by_role('table', name='Позиции по данным Т-Инвестиций')).to_have_count(0)
+        settings.goto(web + '/settings')
+        settings.get_by_role('button', name='Отозвать доступ').click()
+        expect(settings.get_by_text('Доступ отозван. Журнал сохранён.')).to_be_visible()
+        assert settings.evaluate('async path => (await fetch(path)).status', snapshot_path) == 404
+        settings.get_by_role('button', name='Переподключить').click()
+        settings.get_by_label('Токен только для чтения').fill(TOKEN)
+        settings.get_by_role('button', name='Передать токен').click()
+        settings.get_by_label('Счёт у брокера').select_option('e8-demo-other-account')
+        settings.get_by_role('button', name='Подтвердить счёт').click()
+        expect(settings.get_by_role('row', name=re.compile('E8OTHER.*7'))).to_be_visible()
+        expect(settings.get_by_text('E8SBER', exact=True)).to_have_count(0)
+        assert settings.evaluate('async p => (await (await fetch(p)).json()).items.length', history_path) == 0
+        settings.get_by_label('Начало периода').fill('2026-01-02')
+        settings.get_by_label('Конец периода').fill('2026-01-03')
+        settings.get_by_role('button', name='Начать импорт').click()
+        expect(settings.get_by_text('Записи за выбранный период загружены из API.', exact=False)).to_be_visible(timeout=45_000)
+        settings.get_by_role('button', name='Посмотреть данные брокера').click()
+        expect(settings.get_by_role('table', name='Загруженные данные брокера').get_by_text('888 RUB')).to_be_visible()
+        assert settings.evaluate('async p => (await (await fetch(p)).json()).items.length', history_path) == 1
+        assert 'E8OTHER' not in chat('/portfolio', '• SBER — 2')
+        print('F2A1_OTHER_SOURCE_OK different holdings and isolated history', flush=True)
+        settings.get_by_role('button', name='Отозвать доступ').click()
+        expect(settings.get_by_text('Доступ отозван. Журнал сохранён.')).to_be_visible()
+        chat('/unlink', 'отвязан')
+        chat('/portfolio', 'Чат не привязан')
+        assert submissions == [web + '/api/broker-connections/drafts', deposit] * 3
+        assert deposits == [(204, True, True)] * 3
+        assert ledger_count() == 0
+        assert not outside and not errors, (outside, errors)
+        assert not page.evaluate('(s) => JSON.stringify([localStorage,sessionStorage,document.body.innerText]).includes(s)', TOKEN)
+        context.close()
+        browser.close()
+        print('F2A1_DOCKER_DEMO_OK deposit=3 browser_outside=0 page_errors=0 restart=ok revoke=ok reconnect=source-only', flush=True)
+
+
+if __name__ == '__main__':
+    main()

@@ -242,6 +242,11 @@ export default function RebalancePage() {
                 ))}
               </select>
             </label>
+            {accountId && (
+              <Link className="btn btn-small" to={`/accounts/${encodeURIComponent(accountId)}`}>
+                Журнал и конфликты
+              </Link>
+            )}
           </div>
         )}
       </div>
@@ -259,9 +264,14 @@ export default function RebalancePage() {
             <p className="empty-state-hint">
               Откройте счёт в журнале на дашборде или в настройках, чтобы задать правила ребалансировки.
             </p>
-            <Link className="btn btn-primary" to="/">
-              Перейти на дашборд
-            </Link>
+            <div className="page-actions">
+              <Link className="btn btn-primary" to="/accounts">
+                Перейти к счетам и журналу
+              </Link>
+              <Link className="btn" to="/">
+                Перейти на дашборд
+              </Link>
+            </div>
           </div>
         </section>
       )}

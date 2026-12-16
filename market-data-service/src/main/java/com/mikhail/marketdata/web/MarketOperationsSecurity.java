@@ -4,6 +4,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpHeaders;
 import org.springframework.web.servlet.HandlerInterceptor;
 import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
@@ -15,9 +16,13 @@ import java.util.Arrays;
 @Configuration
 class MarketOperationsSecurity implements WebMvcConfigurer {
     private final byte[] key;
+    private final byte[] eventsKey;
 
-    MarketOperationsSecurity(@Value("${e1.market.operations-key:${MARKET_OPERATIONS_KEY:}}") String key) {
+    MarketOperationsSecurity(
+            @Value("${e1.market.operations-key:${MARKET_OPERATIONS_KEY:}}") String key,
+            @Value("${e1.telegram.market-events-key:${MARKET_EVENTS_KEY:}}") String eventsKey) {
         this.key = key.isBlank() ? new byte[0] : key.getBytes(StandardCharsets.UTF_8);
+        this.eventsKey = eventsKey.isBlank() ? new byte[0] : eventsKey.getBytes(StandardCharsets.UTF_8);
     }
 
     @Override
@@ -36,9 +41,12 @@ class MarketOperationsSecurity implements WebMvcConfigurer {
                         && Arrays.stream(tickers[0].split(",")).anyMatch(value -> !value.trim().isEmpty())) return true;
                 var headers = request.getHeaders("X-Service-Key");
                 String provided = headers.hasMoreElements() ? headers.nextElement() : "";
-                if (key.length > 0 && !headers.hasMoreElements()
+                boolean distinctRoleKey = eventsKey.length == 0 || !MessageDigest.isEqual(key, eventsKey);
+                if (key.length > 0 && distinctRoleKey
+                        && request.getHeader(HttpHeaders.AUTHORIZATION) == null
+                        && !headers.hasMoreElements()
                         && MessageDigest.isEqual(key, provided.getBytes(StandardCharsets.UTF_8))) return true;
-                response.setHeader("Cache-Control", "no-store");
+                response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
                 response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
                 return false;
             }

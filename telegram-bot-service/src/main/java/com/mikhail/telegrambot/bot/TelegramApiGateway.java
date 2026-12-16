@@ -11,6 +11,8 @@ import tools.jackson.databind.ObjectMapper;
 
 import java.net.URI;
 import java.util.Map;
+import java.util.Optional;
+import java.util.regex.Pattern;
 
 /**
  * Отправка сообщений через Telegram Bot API (RestClient, без сторонних
@@ -24,10 +26,12 @@ public class TelegramApiGateway implements TelegramGateway {
     /** Попытки отправки одного сообщения и пауза между ними (с ростом номера попытки). */
     private static final int MAX_SEND_ATTEMPTS = 3;
     private static final long SEND_RETRY_BACKOFF_MS = 500;
+    private static final Pattern USERNAME = Pattern.compile("[A-Za-z0-9_]{5,32}");
 
     private final TelegramProperties properties;
     private final ObjectMapper objectMapper;
     private final RestClient restClient;
+    private volatile String cachedUsername;
 
     public TelegramApiGateway(TelegramProperties properties, ObjectMapper objectMapper, RestClient restClient) {
         this.properties = properties;
@@ -92,7 +96,38 @@ public class TelegramApiGateway implements TelegramGateway {
         }
     }
 
+    @Override
+    public Optional<String> botUsername() {
+        String cached = cachedUsername;
+        if (cached != null) return Optional.of(cached);
+        if (!properties.tokenConfigured()) return Optional.empty();
+        try {
+            String response = restClient.get().uri(botMethodUri("getMe")).retrieve().body(String.class);
+            if (response == null) return Optional.empty();
+            var root = objectMapper.readTree(response);
+            if (!root.path("ok").asBoolean(false)) return Optional.empty();
+            String username = normalizeUsername(root.path("result").path("username").asText(""));
+            if (username == null) return Optional.empty();
+            cachedUsername = username;
+            return Optional.of(username);
+        } catch (RestClientException | JacksonException unavailable) {
+            log.debug("Не удалось получить username бота через getMe ({})", unavailable.getClass().getSimpleName());
+            return Optional.empty();
+        }
+    }
+
+    public static String normalizeUsername(String raw) {
+        if (raw == null) return null;
+        String trimmed = raw.strip();
+        if (trimmed.startsWith("@")) trimmed = trimmed.substring(1).strip();
+        return USERNAME.matcher(trimmed).matches() ? trimmed : null;
+    }
+
     private URI sendMessageUri() {
-        return URI.create(properties.apiBaseUrl() + "/bot" + properties.botToken() + "/sendMessage");
+        return botMethodUri("sendMessage");
+    }
+
+    private URI botMethodUri(String method) {
+        return URI.create(properties.apiBaseUrl() + "/bot" + properties.botToken() + "/" + method);
     }
 }

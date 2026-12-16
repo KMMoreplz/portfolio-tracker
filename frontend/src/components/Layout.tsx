@@ -1,9 +1,11 @@
 import { useState } from 'react'
 import { NavLink, Outlet } from 'react-router-dom'
 import { useAuth } from '../auth/AuthContext'
+import { useSelectedLedger } from '../SelectedLedger'
 
 const NAV_ITEMS = [
   { to: '/', label: 'Дашборд', end: true },
+  { to: '/accounts', label: 'Счета и журнал', end: false },
   { to: '/transactions', label: 'Сделки', end: false },
   { to: '/calendar', label: 'Дивидендный календарь', end: false },
   { to: '/rebalance', label: 'Ребалансировка', end: false },
@@ -13,6 +15,7 @@ const NAV_ITEMS = [
 /** Шапка с навигацией и выходом; содержимое страниц — <Outlet/>. */
 export default function Layout() {
   const { user, logout } = useAuth()
+  const { selected } = useSelectedLedger()
   const [leaving, setLeaving] = useState(false)
   const [logoutError, setLogoutError] = useState('')
 
@@ -36,7 +39,7 @@ export default function Layout() {
           {NAV_ITEMS.map((item) => (
             <NavLink
               key={item.to}
-              to={item.to}
+              to={item.to === '/accounts' && selected ? `/accounts/${encodeURIComponent(selected)}` : item.to}
               end={item.end}
               className={({ isActive }) => (isActive ? 'nav-link active' : 'nav-link')}
             >

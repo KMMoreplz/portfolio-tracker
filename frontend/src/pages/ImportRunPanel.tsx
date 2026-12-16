@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { request, UNAUTHORIZED_EVENT } from '../api/client'
 
-type Reconciliation = { status: string; compared: number; mismatches: number; lastSuccess: string | null }
 type ImportRun = {
   runId: string | null
   status: 'idle' | 'running' | 'partial' | 'failed' | 'success'
@@ -16,15 +15,17 @@ type ImportRun = {
   pending: number
   rejected: number
   retryable: boolean
-  reconciliation: Reconciliation | null
+  lastSynchronization: string | null
 }
 
 const states = {
-  idle: 'Импорт не запускался', running: 'Импорт выполняется', partial: 'Результат частичный',
-  failed: 'Импорт остановлен', success: 'Импорт сверен',
+  idle: 'Синхронизация не запускалась', running: 'Синхронизация выполняется', partial: 'Результат частичный',
+  failed: 'Синхронизация остановлена', success: 'Синхронизация завершена',
 }
 const reasons: Record<string, string> = {
-  coverage_unproved: 'Покрытие истории не подтверждено.', evidence_needed: 'Не для всех операций есть подтверждение проводки.',
+  coverage_unproved: 'Покрытие истории не подтверждено.',
+  source_coverage_unproved: 'Записи за выбранный период загружены из API. Брокер может предоставить неполную историю.',
+  evidence_needed: 'Данные брокера сохранены, но для части записей не хватает подтверждающих сведений для журнала. Кнопки ручного подтверждения для этих записей нет. Повторный импорт сам по себе их не проведёт.',
   retry_backoff: 'Связь временно недоступна. Повторим после паузы.', grant_closed: 'Допуск истёк или отозван. Уже сохранённые данные не удалены.',
   cursor_cycle: 'Брокер вернул повторяющийся курсор. Нужен новый запуск.',
   cursor_rejected: 'Курсор больше не принят. Нужен новый запуск.',
@@ -32,9 +33,82 @@ const reasons: Record<string, string> = {
   balance_unproved: 'Не для всех остатков есть подтверждённое значение.', statement_conflict: 'Обнаружено противоречие в подтверждающих данных.',
   delivery_parked: 'Доставка остановилась после нескольких попыток.', delivery_conflict: 'Получены несовместимые данные одного запуска.',
   source_http: 'Источник не принял запрос. Проверьте подключение и период.', invalid_response: 'Источник вернул неподдерживаемый ответ.',
+  evidence_unavailable: 'Не удалось проверить и сохранить часть ответов источника. Уже полученные записи доступны; можно запустить импорт снова.',
 }
 
-export default function ImportRunPanel({ account }: { account: string }) {
+type Observation = {
+  id: string; type: string | null; sourceStatus: string | null; sourceTime: string | null
+  figi: string | null; paymentAmount: string | null; paymentCurrency: string | null; applied: boolean
+}
+type ObservationPage = { items: Observation[]; hasMore: boolean }
+const observationsPerPage = 25
+const operationNames: Record<string, string> = {
+  OPERATION_TYPE_BUY: 'Покупка', OPERATION_TYPE_SELL: 'Продажа',
+  OPERATION_TYPE_INPUT: 'Пополнение', OPERATION_TYPE_OUTPUT: 'Вывод',
+  OPERATION_TYPE_DIVIDEND: 'Дивиденды', OPERATION_TYPE_COUPON: 'Купон',
+  OPERATION_TYPE_BROKER_FEE: 'Комиссия брокера', OPERATION_TYPE_TAX: 'Налог',
+}
+const sourceStates: Record<string, string> = {
+  OPERATION_STATE_EXECUTED: 'Исполнено', OPERATION_STATE_CANCELED: 'Отменено', OPERATION_STATE_PROGRESS: 'В процессе',
+}
+
+function ImportedObservations({ url, legacy = false, refreshKey }: { url: string; legacy?: boolean; refreshKey?: string | null }) {
+  const [offset, setOffset] = useState<number | null>(null)
+  const [retry, setRetry] = useState(0)
+  const [page, setPage] = useState<ObservationPage>()
+  const [error, setError] = useState(false)
+
+  useEffect(() => {
+    if (offset === null) return
+    const controller = new AbortController()
+    setPage(undefined); setError(false)
+    const abort = () => controller.abort()
+    window.addEventListener(UNAUTHORIZED_EVENT, abort)
+    request<ObservationPage>(`${url}?offset=${offset}&limit=${observationsPerPage}`, { signal: controller.signal })
+      .then(result => { if (!controller.signal.aborted) setPage(result) })
+      .catch(() => { if (!controller.signal.aborted) setError(true) })
+    return () => { abort(); window.removeEventListener(UNAUTHORIZED_EVENT, abort) }
+  }, [url, offset, retry, refreshKey])
+
+  function show(next: number | null) {
+    setPage(undefined); setError(false); setOffset(next)
+  }
+
+  return <div>
+    <button type="button" className="btn" aria-expanded={offset !== null} onClick={() => show(offset === null ? 0 : null)}>
+      {offset === null ? (legacy ? 'Посмотреть прежние наблюдения' : 'Посмотреть данные брокера') : (legacy ? 'Скрыть прежние наблюдения' : 'Скрыть данные брокера')}
+    </button>
+    {offset !== null && <>
+      <p className="muted">Это сведения из API, а не проводки. Время и сумма указаны как у брокера; время записи может отличаться от даты проводки.</p>
+      {error ? <><p role="alert">Не удалось загрузить сохранённые записи.</p>
+        <button type="button" className="btn" onClick={() => { setError(false); setRetry(value => value + 1) }}>Повторить загрузку списка</button></>
+        : !page ? <p role="status">Загрузка записей…</p> : page.items.length === 0 ? <p>На этой странице записей нет.</p> :
+          <div className="table-wrap"><table className="data-table" aria-label="Загруженные данные брокера">
+            <thead><tr><th>Время по API</th><th>Тип</th><th>FIGI</th><th>Сумма по API</th><th>Статус у брокера</th>{legacy && <th>В журнале</th>}</tr></thead>
+            <tbody>{page.items.map(row => <tr key={row.id}>
+              <td>{row.sourceTime ?? '—'}</td><td>{row.type ? operationNames[row.type] ?? row.type : '—'}</td>
+              <td>{row.figi ?? '—'}</td><td>{row.paymentAmount === null ? '—' : `${row.paymentAmount} ${row.paymentCurrency ?? ''}`}</td>
+              <td>{row.sourceStatus ? sourceStates[row.sourceStatus] ?? row.sourceStatus : '—'}</td>
+              {legacy && <td>{row.applied ? 'Применено' : 'Не проведено'}</td>}
+            </tr>)}</tbody>
+          </table></div>}
+      {page && <div>
+        <button type="button" className="btn" disabled={offset === 0} onClick={() => show(offset - observationsPerPage)}>Предыдущая страница</button>{' '}
+        <button type="button" className="btn" disabled={!page.hasMore} onClick={() => show(offset + observationsPerPage)}>Следующая страница</button>
+      </div>}
+    </>}
+  </div>
+}
+
+export function LegacyObservations({ account }: { account: string }) {
+  return <section className="field" aria-label="Прежние наблюдения">
+    <h3>Прежние наблюдения</h3>
+    <p className="muted">Отдельно от истории текущего источника. Связь с выбранным у брокера счётом не устанавливается автоматически.</p>
+    <ImportedObservations legacy url={`/broker-connections/${account}/legacy-history`} />
+  </section>
+}
+
+export default function ImportRunPanel({ account, selection }: { account: string; selection?: string | null }) {
   const base = `/broker-connections/${account}/imports`
   const [run, setRun] = useState<ImportRun>()
   const [from, setFrom] = useState('')
@@ -83,38 +157,31 @@ export default function ImportRunPanel({ account }: { account: string }) {
     }
     end.setUTCDate(end.getUTCDate() + 1)
     setBusy(true); setPaused(false)
-    try { setRun(await request<ImportRun>(base, { body: { from: start.toISOString(), to: end.toISOString() }, signal })) }
+    try {
+      const value = await request<ImportRun>(base, { body: { from: start.toISOString(), to: end.toISOString(), selection }, signal })
+      if (!signal.aborted) setRun(value)
+    }
     catch { if (!signal.aborted) setError('Запуск не подтверждён. Повтор запроса продолжит уже созданный импорт.') }
     finally { if (!signal.aborted) setBusy(false) }
   }
 
-  async function reconcile() {
-    const signal = life.current?.signal
-    if (!signal || signal.aborted || !run?.runId || busy) return
-    setBusy(true); setError('')
-    try { setRun(await request<ImportRun>(`${base}/${run.runId}/reconcile`, { method: 'POST', signal })) }
-    catch { if (!signal.aborted) setError('Сверка не подтверждена. Сохранённые операции не изменены.') }
-    finally { if (!signal.aborted) setBusy(false) }
-  }
-
-  return <section aria-label="Импорт истории" className="field">
-    <h3>Импорт истории</h3>
+  return <section aria-label="История Т-Инвестиций" className="field">
+    <h3>История Т-Инвестиций</h3>
     <form className="threshold-form" onSubmit={submit}>
       <label className="field"><span className="field-label">Начало периода</span><input type="date" value={from} required disabled={busy || run?.status === 'running'} onChange={event => setFrom(event.target.value)} /></label>
       <label className="field"><span className="field-label">Конец периода</span><input type="date" value={to} required disabled={busy || run?.status === 'running'} onChange={event => setTo(event.target.value)} /></label>
       <button type="submit" className="btn" disabled={busy || run?.status === 'running'}>Начать импорт</button>
     </form>
-    <p className="muted">Даты включительно, по UTC. Загрузка не отправляет торговых поручений.</p>
+    <p className="muted">Даты включительно, по UTC. Загруженные данные видны здесь и не меняют финансовый журнал.</p>
     {run && <div role="status" aria-live="polite">
       <strong>{states[run.status]}</strong>
       {run.status === 'running' && <p>{run.stage === 'acquisition' ? 'Чтение страниц брокера' : 'Доставка и проверка операций'}</p>}
       {run.reason && <p>{reasons[run.reason] ?? 'Для завершения этого запуска нужна проверка.'}</p>}
-      {run.runId && <p>Страниц сохранено: {run.staged} · Страниц получено: {run.received} · Операций применено: {run.applied} · Ожидают подтверждения: {run.pending} · Отклонено: {run.rejected}</p>}
-      {run.reconciliation && <p>Сверено: {run.reconciliation.compared} · Расхождений: {run.reconciliation.mismatches}</p>}
-      {run.reconciliation?.lastSuccess && <p>Последняя подтверждённая сверка: {new Date(run.reconciliation.lastSuccess).toLocaleString('ru-RU')}</p>}
+      {run.runId && <p>Страниц сохранено: {run.staged} · Страниц получено: {run.received} · Записей в ответах: {run.observed} · Отклонено: {run.rejected}</p>}
+      {run.lastSynchronization && <p>Последняя завершённая синхронизация: {new Date(run.lastSynchronization).toLocaleString('ru-RU')}</p>}
     </div>}
     {error && <p role="alert">{error}</p>}
     {paused && <button type="button" className="btn" onClick={() => { setError(''); setPaused(false) }}>Продолжить импорт</button>}
-    {run?.runId && run.status !== 'running' && run.status !== 'failed' && <button type="button" className="btn" disabled={busy} onClick={() => void reconcile()}>Повторить сверку</button>}
+    <ImportedObservations url={`/broker-connections/${account}/history`} refreshKey={run?.stage === 'closed' ? run.runId : null} />
   </section>
 }

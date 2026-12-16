@@ -77,6 +77,126 @@ class TInvestOperationsClientTest {
     }
 
     @Test
+    void productionPortfolioResolvesTickerByExactFigiWithoutTouchingHistory() {
+        script.add(ok("""
+                {"accountId":"fixture-account","positions":[{"figi":"FIXTURE001","instrumentType":"share",
+                "quantity":{"units":"20","nano":1}}]}
+                """));
+        script.add(ok("{\"instrument\":{\"figi\":\"FIXTURE001\",\"ticker\":\"E8SBER\"}}"));
+        try (var client = new TInvestOperationsClient(endpoint("PRODUCTION", base, Duration.ofSeconds(2)))) {
+            var portfolio = client.readPortfolio("fixture-account", TOKEN, () -> {});
+            assertEquals("E8SBER", portfolio.positions().getFirst().ticker());
+            assertEquals("20.000000001", portfolio.positions().getFirst().quantity());
+            assertEquals(2, seen.size());
+            assertTrue(seen.getFirst().path().endsWith(".OperationsService/GetPortfolio"));
+            assertEquals(JSON.readTree("{\"accountId\":\"fixture-account\"}"), seen.getFirst().body());
+            assertTrue(seen.getLast().path().endsWith(".InstrumentsService/GetInstrumentBy"));
+            assertEquals(JSON.readTree("{\"id\":\"FIXTURE001\",\"idType\":\"INSTRUMENT_ID_TYPE_FIGI\"}"), seen.getLast().body());
+            assertTrue(seen.stream().allMatch(s -> s.authorized() && s.method().equals("POST")));
+        }
+    }
+
+    @Test
+    void wrongMetadataDoesNotReplaceIdentityOrQuantity() {
+        script.add(ok("""
+                {"accountId":"fixture-account","positions":[{"instrumentUid":"fixture-uid","quantity":{"nano":-5}}]}
+                """));
+        script.add(ok("{\"instrument\":{\"uid\":\"another-uid\",\"ticker\":\"NOT-MINE\"}}"));
+        try (var client = new TInvestOperationsClient(endpoint("SANDBOX", base, Duration.ofSeconds(2)))) {
+            var position = client.readPortfolio("fixture-account", TOKEN, () -> {}).positions().getFirst();
+            assertNull(position.ticker());
+            assertEquals("fixture-uid", position.instrumentId());
+            assertEquals("-0.000000005", position.quantity());
+        }
+    }
+
+    @Test
+    void normalizesOptionalSnapshotFieldsWithoutDroppingOtherPositionsOrInventingAmounts() {
+        script.add(ok("""
+                {"accountId":"fixture-account","totalAmountShares":{"currency":"rub","units":"100"},
+                 "totalAmountBonds":{"currency":"rub","units":"1300","nano":9},
+                 "totalAmountEtf":{"currency":"rub","units":"30"},
+                 "totalAmountPortfolio":{"currency":"rub","units":"1500"},
+                 "positions":[
+                  {"ticker":"STOCK","figi":"FIXTURE001","instrumentType":"share","quantity":{"units":"2"},
+                   "currentPrice":{"currency":"rub","units":"50","nano":1}},
+                  {"ticker":"BOND","figi":"FIXTURE002","instrumentType":"bond","quantity":{"units":"1"},
+                   "currentPrice":{"currency":"rub","units":"1300"},"currentNkd":{"currency":"rub","nano":9}},
+                  {"ticker":"FUND","figi":"FIXTURE003","instrumentType":"etf","quantity":{"units":"3"},
+                   "currentPrice":{"currency":"rub","units":"10"}},
+                  {"ticker":"FUTURE","figi":"FIXTURE004","instrumentType":"futures","quantity":{"units":"1"}},
+                  {"ticker":"UNKNOWN","figi":"FIXTURE005","instrumentType":null,"quantity":null}]}
+                """));
+        try (var client = new TInvestOperationsClient(endpoint("SANDBOX", base, Duration.ofSeconds(2)))) {
+            var result = JSON.valueToTree(client.readPortfolio("fixture-account", TOKEN, () -> {}));
+            assertEquals(5, result.path("positions").size());
+            assertEquals("50.000000001", result.at("/positions/0/unitPriceRub").asText());
+            assertEquals("100.000000002", result.at("/positions/0/valueRub").asText());
+            assertEquals("1300", result.at("/positions/1/unitPriceRub").asText());
+            assertEquals("0.000000009", result.at("/positions/1/accruedInterestRub").asText());
+            assertTrue(result.at("/positions/1/valueRub").isNull());
+            assertEquals("30", result.at("/positions/2/valueRub").asText());
+            assertTrue(result.at("/positions/4/quantity").isNull());
+            assertEquals("1300.000000009", result.path("bondsRub").asText());
+            assertTrue(result.path("totalRub").isNull(), "Mixed/unsupported holdings must not look complete");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"PRODUCTION", "SANDBOX"})
+    void cashComesFromTheExactAccountRequestNotFromPortfolioCurrencyValuation(String environment) {
+        script.add(ok("""
+                {"accountId":"fixture-account","totalAmountCurrencies":{"currency":"rub","units":"90"}}
+                """));
+        // PositionsResponse in the source proto does not echo the account ID.
+        script.add(ok("""
+                {"money":[{"currency":"rub","units":"42","nano":1},{"currency":"usd","units":"90"}],
+                 "blocked":[{"currency":"rub","units":"7"}]}
+                """));
+        try (var client = new TInvestOperationsClient(endpoint(environment, base, Duration.ofSeconds(2)))) {
+            var result = JSON.valueToTree(client.readPortfolio("fixture-account", TOKEN, () -> {}));
+            assertEquals("42.000000001", result.path("cashRub").asText());
+            assertFalse(Instant.parse(result.path("cashReceivedAt").asText())
+                    .isBefore(Instant.parse(result.path("receivedAt").asText())));
+            assertEquals(JSON.readTree("{\"accountId\":\"fixture-account\"}"), seen.getLast().body());
+            assertTrue(seen.getLast().path().endsWith(environment.equals("PRODUCTION")
+                    ? ".OperationsService/GetPositions" : ".SandboxService/GetSandboxPositions"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"RUB", "USD", "", "wrong-id"})
+    void onlyVerifiedRubCurrencyRowCanCoexistWithFullTotal(String iso) {
+        script.add(ok("""
+                {"accountId":"fixture-account","totalAmountCurrencies":{"currency":"rub","units":"42"},
+                 "totalAmountPortfolio":{"currency":"rub","units":"182"},"positions":[
+                  {"ticker":"STOCK","figi":"FIXTURE001","instrumentType":"share","quantity":{"units":"2"},
+                   "currentPrice":{"currency":"rub","units":"40"}},
+                  {"ticker":"BOND","figi":"FIXTURE002","instrumentType":"bond","quantity":{"units":"1"},
+                   "currentPrice":{"currency":"rub","units":"30"},"currentNkd":{"currency":"rub","units":"0"}},
+                  {"ticker":"FUND","figi":"FIXTURE003","instrumentType":"etf","quantity":{"units":"3"},
+                   "currentPrice":{"currency":"rub","units":"10"}},
+                  {"ticker":"CASH","figi":"FIXTURE-CURRENCY","instrumentType":"currency","quantity":{"units":"42"},
+                   "currentPrice":{"currency":"rub","units":"1"}}]}
+                """));
+        script.add(ok("""
+                {"instrument":{"figi":"%s","ticker":"CASH","currency":"rub","isoCurrencyName":"%s"}}
+                """.formatted("wrong-id".equals(iso) ? "FOREIGN" : "FIXTURE-CURRENCY", "wrong-id".equals(iso) ? "RUB" : iso)));
+        script.add(ok("""
+                {"money":[{"currency":"rub","units":"42"}]}
+                """));
+        try (var client = new TInvestOperationsClient(endpoint("SANDBOX", base, Duration.ofSeconds(2)))) {
+            var result = client.readPortfolio("fixture-account", TOKEN, () -> {});
+            assertEquals("42", result.cashRub());
+            assertEquals("RUB".equals(iso) ? "182" : null, result.totalRub());
+            assertEquals(!"RUB".equals(iso), result.partial());
+            assertEquals(4, result.positions().size());
+            assertNull(result.positions().getLast().valueRub(), "Currency row is not a second cash balance");
+            assertTrue(seen.get(1).path().endsWith(".InstrumentsService/CurrencyBy"));
+        }
+    }
+
+    @Test
     void oneConfirmedPageDoesNotRequestItsContinuation() throws Exception {
         script.addAll(List.of(ok(NEXT), ok("{\"hasNext\":false}")));
         try (var client = new TInvestOperationsClient(endpoint("PRODUCTION", base, Duration.ofSeconds(2), Duration.ofSeconds(5)))) {

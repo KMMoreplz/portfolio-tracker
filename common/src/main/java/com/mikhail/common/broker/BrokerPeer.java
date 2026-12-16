@@ -27,6 +27,7 @@ import java.util.function.Function;
 public final class BrokerPeer implements AutoCloseable {
     private static final String PATH = "/broker-peer/v1";
     private static final int LIMIT = 32_768;
+    public static final int PORTFOLIO_REPLY_LIMIT = 256 * 1024;
     private final HttpClient client;
     private final URI endpoint;
 
@@ -46,11 +47,12 @@ public final class BrokerPeer implements AutoCloseable {
         System.arraycopy(data, 0, fields, 1, data.length);
         try {
             var request = HttpRequest.newBuilder(endpoint).timeout(Duration.ofSeconds(8))
-                    .header("Content-Type", "application/octet-stream").POST(HttpRequest.BodyPublishers.ofByteArray(encode(fields))).build();
+                    .header("Content-Type", "application/octet-stream").POST(HttpRequest.BodyPublishers.ofByteArray(encode(fields, LIMIT))).build();
             // Bound the completed body under the request deadline, including chunked responses.
-            var response = client.send(request, HttpResponse.BodyHandlers.limiting(HttpResponse.BodyHandlers.ofByteArray(), LIMIT));
+            int limit = replyLimit(action);
+            var response = client.send(request, HttpResponse.BodyHandlers.limiting(HttpResponse.BodyHandlers.ofByteArray(), limit));
             if (response.statusCode() != 200) throw unavailable();
-            return decode(response.body());
+            return decode(response.body(), limit);
         } catch (InterruptedException stopped) {
             Thread.currentThread().interrupt();
             throw unavailable();
@@ -103,7 +105,8 @@ public final class BrokerPeer implements AutoCloseable {
                 }
                 byte[] result;
                 try {
-                    result = encode(handler.apply(decode(exchange.getRequestBody().readNBytes(LIMIT + 1))));
+                    var fields = decode(exchange.getRequestBody().readNBytes(LIMIT + 1), LIMIT);
+                    result = encode(handler.apply(fields), fields.length == 0 ? LIMIT : replyLimit(fields[0]));
                 } catch (IOException | RuntimeException failed) {
                     exchange.sendResponseHeaders(503, -1);
                     return;
@@ -126,21 +129,32 @@ public final class BrokerPeer implements AutoCloseable {
         try (var in = Files.newInputStream(path)) { return CertificateFactory.getInstance("X.509").generateCertificate(in); }
     }
 
-    private static byte[] encode(String[] fields) throws IOException {
+    private static int replyLimit(String action) { return "portfolio".equals(action) ? PORTFOLIO_REPLY_LIMIT : LIMIT; }
+
+    /** Split the portfolio JSON below the modified UTF-8 limit per field. Framing still bounds the complete reply. */
+    public static String[] portfolioFields(String json) {
+        if (json.isEmpty() || json.length() > PORTFOLIO_REPLY_LIMIT) throw unavailable();
+        int chunk = 16_384;
+        var fields = new String[(json.length() + chunk - 1) / chunk];
+        for (int i = 0; i < fields.length; i++) fields[i] = json.substring(i * chunk, Math.min(json.length(), (i + 1) * chunk));
+        return fields;
+    }
+
+    private static byte[] encode(String[] fields, int limit) throws IOException {
         if (fields.length > 256) throw unavailable();
         var bytes = new ByteArrayOutputStream();
         try (var out = new DataOutputStream(bytes)) {
             out.writeShort(fields.length);
             for (String field : fields) {
                 out.writeUTF(field);
-                if (bytes.size() > LIMIT) throw unavailable();
+                if (bytes.size() > limit) throw unavailable();
             }
         }
         return bytes.toByteArray();
     }
 
-    private static String[] decode(byte[] raw) throws IOException {
-        if (raw.length > LIMIT) throw unavailable();
+    private static String[] decode(byte[] raw, int limit) throws IOException {
+        if (raw.length > limit) throw unavailable();
         try (var in = new DataInputStream(new ByteArrayInputStream(raw))) {
             var size = in.readUnsignedShort();
             if (size > 256) throw unavailable();

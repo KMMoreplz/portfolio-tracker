@@ -49,3 +49,20 @@ test('failure exposes no upstream payload or secret, and does not retry', async 
   }), { message: 'Передача токена не подтверждена.' })
   assert.equal(calls, 1)
 })
+
+test('a readable receiver rejection is distinguishable from a lost reply', async () => {
+  const { submitBrokerDeposit } = await api()
+  await assert.rejects(submitBrokerDeposit(draft, token, undefined, async () => new Response(null, {status: 403})),
+    { kind: 'REJECTED' })
+  await assert.rejects(submitBrokerDeposit(draft, token, undefined, async () => { throw new TypeError('fetch failed') }),
+    { kind: 'UNCONFIRMED' })
+})
+
+test('the web application origin is never a credential receiver', async () => {
+  const { submitBrokerDeposit } = await api()
+  globalThis.location = new URL(draft.endpoint)
+  try {
+    await assert.rejects(submitBrokerDeposit(draft, token, undefined, () => assert.fail('same-origin send')),
+      { kind: 'NOT_SENT' })
+  } finally { delete globalThis.location }
+})

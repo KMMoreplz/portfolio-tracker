@@ -26,11 +26,18 @@ class DeploymentSettings {
         String profile = profiles[0];
         browserSettings(env, profile);
         if (profile.equals("prod")) {
+            // Validate 256-bit base64url secret here while TelegramLinkService reads UTF-8 bytes for dev/DB compatibility.
             String key = required(env, "app.security.telegram-fingerprint-key", "TELEGRAM_FINGERPRINT_KEY");
             if (!random32(key)) throw invalid("TELEGRAM_FINGERPRINT_KEY", "32 random bytes encoded as unpadded base64url are required");
             serviceKey(env, "TELEGRAM_WORKLOAD_KEY", "e1.telegram.workload-key", "pt-workload-", false);
             serviceKey(env, "PORTFOLIO_EVENTS_KEY", "e1.telegram.portfolio-events-key", "pt-p-event-",
                     !value(env, "notifications.webhook-url").isBlank());
+            String workloadKey = env.getProperty("e1.telegram.workload-key", value(env, "TELEGRAM_WORKLOAD_KEY"));
+            String eventsKey = env.getProperty("e1.telegram.portfolio-events-key", value(env, "PORTFOLIO_EVENTS_KEY"));
+            String trackedKey = env.getProperty("app.market-tracked.read-key", value(env, "MARKET_TRACKED_READ_KEY"));
+            if (!workloadKey.isBlank() && (workloadKey.equals(eventsKey) || workloadKey.equals(trackedKey))) {
+                throw invalid("TELEGRAM_WORKLOAD_KEY", "must differ from event and market-tracked keys");
+            }
         }
         String url = required(env, "spring.datasource.url", "PORTFOLIO_DB_URL (spring.datasource.url)");
         if (!Boolean.TRUE.equals(env.getProperty("spring.flyway.enabled", Boolean.class))) {

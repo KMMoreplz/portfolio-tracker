@@ -16,6 +16,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -31,6 +32,7 @@ import java.util.List;
 public class NotificationService {
 
     private static final Logger log = LoggerFactory.getLogger(NotificationService.class);
+    private static final ZoneId MOSCOW_ZONE = ZoneId.of("Europe/Moscow");
 
     private final ChatBindingStore bindingStore;
     private final SentNotificationStore sentNotificationStore;
@@ -58,7 +60,7 @@ public class NotificationService {
      * @return количество отправленных напоминаний
      */
     public int sendDividendReminders() {
-        LocalDate today = LocalDate.now();
+        LocalDate today = LocalDate.now(MOSCOW_ZONE);
         LocalDate until = today.plusDays(botProperties.reminder().lookaheadDays());
         int delivered = 0;
         for (ChatBinding binding : alertsEnabled()) {
@@ -86,7 +88,7 @@ public class NotificationService {
         return delivered;
     }
 
-    /** Дивидендные выплаты по всем портфелям в интервале [today, until]. */
+    /** Дивидендные выплаты по всем портфелям и объявленным выплатам журнала в интервале [today, until]. */
     List<DividendItem> upcomingDividends(ChatBinding binding, LocalDate today, LocalDate until) {
         List<DividendItem> upcoming = new ArrayList<>();
         for (PortfolioInfo portfolio : portfolioClient.listPortfolios(binding)) {
@@ -98,6 +100,17 @@ public class NotificationService {
                     upcoming.add(item);
                 }
             }
+        }
+        for (PortfolioClient.LedgerAccountInfo account : portfolioClient.listLedgerAccounts(binding)) {
+            portfolioClient.ledgerCalendar(binding, account.accountId()).ifPresent(cal -> {
+                for (PortfolioClient.LedgerDividendEvent ev : cal.events()) {
+                    if ("ANNOUNCED".equals(ev.kind()) && ev.date() != null
+                            && !ev.date().isBefore(today) && !ev.date().isAfter(until)) {
+                        upcoming.add(new DividendItem(ev.ticker(), null, ev.date(), null,
+                                ev.payout(), ev.currency(), null, null));
+                    }
+                }
+            });
         }
         return upcoming;
     }

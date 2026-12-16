@@ -61,11 +61,21 @@ class RestPortfolioClientTest {
         assertThat(client.result(321L, PROOF)).isEmpty();
         assertThat(client.result(322L, PROOF)).get().extracting(LinkResult::token).isEqualTo(GRANT);
         assertThat(client.listPortfolios(binding(GRANT))).isEmpty();
+        var ledgers = client.listLedgerAccounts(binding(GRANT));
+        assertThat(ledgers).hasSize(1);
+        var summary = client.ledgerSummary(binding(GRANT), ledgers.getFirst()).orElseThrow();
+        assertThat(com.mikhail.telegrambot.notification.MessageFormatter.portfolioSummaryWithLedger(List.of(), List.of(summary)))
+                .contains("• SBER — 2.125").contains("• BIG — 12345678901234567890.123456789");
+        assertThat(client.ledgerCalendar(binding(GRANT), ledgers.getFirst().accountId())).isPresent();
         client.revoke(binding(GRANT));
         client.cancel(321L, PROOF);
 
         assertThat(seen).extracting(Seen::path).containsExactly("/api/telegram/link", "/api/telegram/result",
-                "/api/telegram/result", "/api/telegram/portfolios", "/api/telegram/unlink", "/api/telegram/cancel");
+                "/api/telegram/result", "/api/telegram/portfolios",
+                "/api/telegram/ledger-accounts",
+                "/api/telegram/ledger-accounts/" + ledgers.getFirst().accountId() + "/summary",
+                "/api/telegram/ledger-accounts/" + ledgers.getFirst().accountId() + "/calendar",
+                "/api/telegram/unlink", "/api/telegram/cancel");
         assertThat(seen).allSatisfy(event -> {
             assertThat(event.workload()).isEqualTo(WORKLOAD);
             assertThat(event.bearer()).isNull();
@@ -76,8 +86,8 @@ class RestPortfolioClientTest {
     }
 
     @Test
-    void legacyUserTokenIsNeverSentAndInternalRedirectIsNotFollowed() {
-        assertThatThrownBy(() -> client.listPortfolios(binding("legacy.user.bearer"))).isInstanceOf(TokenExpiredException.class);
+    void invalidGrantFormatIsNeverSentAndInternalRedirectIsNotFollowed() {
+        assertThatThrownBy(() -> client.listPortfolios(binding("not-a-valid-grant"))).isInstanceOf(TokenExpiredException.class);
         assertThat(seen).isEmpty();
         assertThatThrownBy(() -> client.priceAlertThreshold(binding(GRANT)))
                 .isInstanceOf(PortfolioServiceUnavailableException.class);
@@ -123,13 +133,13 @@ class RestPortfolioClientTest {
     }
 
     @Test
-    void unlinkRemovesAnAlreadyInvalidLegacyJwtWithoutSendingIt() {
+    void unlinkWithInvalidStoredGrantFailsWithoutCallingAuthority() {
         var bindings = newBindings();
         var handler = commandHandler(bindings);
-        bindings.bind(321L, new LinkResult(7L, "test@example.com", "legacy.user.bearer", 0, null));
+        bindings.bind(321L, new LinkResult(7L, "test@example.com", "invalid-grant-value", 0, null));
         String reply = unlink(handler);
-        assertThat(reply).contains("Чат отвязан");
-        assertThat(bindings.find(321L)).isEmpty();
+        assertThat(reply).contains("/start");
+        assertThat(bindings.find(321L)).isPresent();
         assertThat(seen).isEmpty();
     }
 
@@ -204,6 +214,15 @@ class RestPortfolioClientTest {
                     else respond(exchange, 202, null);
                 }
                 case "/api/telegram/portfolios" -> respond(exchange, 200, "[]");
+                case "/api/telegram/ledger-accounts" -> respond(exchange, 200, """
+                        [{"accountId":"11111111-1111-1111-1111-111111111111","mode":"MANUAL","firstFactDay":"2026-02-01","openConflictsCount":0}]
+                        """);
+                case "/api/telegram/ledger-accounts/11111111-1111-1111-1111-111111111111/summary" -> respond(exchange, 200, """
+                        {"status":"confirmed","reasons":[],"currency":"RUB","cash":{"RUB":"1000"},"payoutCredits":{},"positions":[{"instrumentId":1,"ticker":"SBER","quantity":"2.125","costBasis":"100"},{"instrumentId":2,"ticker":"BIG","quantity":"12345678901234567890.123456789","costBasis":null}]}
+                        """);
+                case "/api/telegram/ledger-accounts/11111111-1111-1111-1111-111111111111/calendar" -> respond(exchange, 200, """
+                        {"status":"confirmed","announcementsAvailable":true,"facts":[],"announcements":[]}
+                        """);
                 case "/api/telegram/unlink" -> respond(exchange, failUnlink ? 503 : 204, null);
                 case "/api/telegram/cancel" -> respond(exchange, 204, null);
                 case "/api/telegram/settings" -> {

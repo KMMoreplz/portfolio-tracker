@@ -1,0 +1,209 @@
+# Synthetic overlay only. Use via run.py, never with the usual dev project.
+x-java: &java
+  image: eclipse-temurin:25-jre
+  build: !reset null
+  user: '10001:10001'
+  working_dir: /app
+  entrypoint: [java, -jar, /app/app.jar]
+services:
+  postgres:
+    ports: !reset []
+  adminer:
+    profiles: !override [not-for-demo]
+  portfolio-service:
+    <<: *java
+    command: [--app.broker-connections.enabled=true]
+    ports: !reset []
+    networks: [database, backend, events, peer, authority]
+    environment:
+      BROWSER_ORIGINS: https://127.0.0.1:${E8_WEB_PORT}
+      DEV_SESSION_COOKIE_NAME: PORTFOLIO_DEV_${COMPOSE_PROJECT_NAME}
+      SERVER_SERVLET_SESSION_COOKIE_SECURE: 'true'
+      SERVER_FORWARD_HEADERS_STRATEGY: framework
+      E52_AUTHORITY_DB_URL: jdbc:postgresql://authority-db:5432/authority_demo
+      E52_AUTHORITY_DB_USER: portfolio_authority
+      E52_AUTHORITY_PASSWORD_FILE: /app/identity/authority-pass
+      E52_PORTFOLIO_TLS_DIR: /app/identity
+      E52_PORTFOLIO_BIND: https://0.0.0.0:8443
+      E52_BROKER_PEER: https://broker-sync-service:8443
+      E52_DEPOSIT_PUBLIC_URL: https://127.0.0.1:${E8_DEPOSIT_PORT}/credential-deposit
+    volumes:
+      - ${E8_ARTIFACTS}/portfolio.jar:/app/app.jar:ro
+      - ${E8_ARTIFACTS}/portfolio:/app/identity:ro
+    depends_on:
+      authority-db: {condition: service_healthy}
+  market-data-service:
+    <<: *java
+    ports: !reset []
+    environment:
+      MOEX_BASE_URL: http://fixtures:8083/iss
+      CBR_BASE_URL: http://fixtures:8083/cbr/
+      SMART_LAB_BASE_URL: http://fixtures:8083/smart-lab
+      T_INVEST_TOKEN: ''
+    volumes: ['${E8_ARTIFACTS}/market.jar:/app/app.jar:ro']
+  telegram-bot-service:
+    <<: *java
+    ports: !reset []
+    environment:
+      TELEGRAM_BOT_TOKEN: e8-demo-telegram-fixture
+      TELEGRAM_BOT_USERNAME: ''
+      TELEGRAM_API_BASE_URL: http://fixtures:8083
+      TELEGRAM_POLL_TIMEOUT_SECONDS: '1'
+      TELEGRAM_POLL_INTERVAL_MS: '250'
+    volumes: ['${E8_ARTIFACTS}/telegram.jar:/app/app.jar:ro']
+    depends_on:
+      fixtures: {condition: service_started}
+      bot-storage: {condition: service_completed_successfully}
+    healthcheck:
+      test: [CMD, bash, -ec, 'exec 3<>/dev/tcp/127.0.0.1/8082']
+      interval: 2s
+      timeout: 2s
+      retries: 25
+  bot-storage:
+    image: busybox:latest
+    profiles: [dev]
+    network_mode: none
+    command: [chown, '10001:10001', /app/data]
+    volumes: ['botdata:/app/data']
+  broker-db:
+    environment:
+      BROKER_RUNTIME_PASSWORD: e8-demo-broker-runtime
+      BROKER_MIGRATOR_PASSWORD: e8-demo-broker-migrator
+    volumes:
+      - ${E8_ARTIFACTS}/broker-init.sh:/docker-entrypoint-initdb.d/10-broker-init.sh:ro
+      - ./infra/kafka/broker-db-bootstrap.sql:/opt/broker-bootstrap.sql:ro
+  authority-db:
+    image: postgres:17-alpine
+    networks: [authority]
+    profiles: [dev]
+    environment:
+      POSTGRES_DB: authority_demo
+      POSTGRES_USER: bootstrap_admin
+      POSTGRES_PASSWORD: e8-demo-authority-bootstrap
+    volumes:
+      - authority-data:/var/lib/postgresql/data
+      - ./portfolio-service/src/main/resources/broker-authority.sql:/docker-entrypoint-initdb.d/10-authority.sql:ro
+      - ./portfolio-service/src/main/resources/broker-authority-e53.sql:/docker-entrypoint-initdb.d/20-import.sql:ro
+      - ${E8_ARTIFACTS}/authority-grants.sql:/docker-entrypoint-initdb.d/30-grants.sql:ro
+    healthcheck:
+      test: [CMD, pg_isready, -h, '127.0.0.1', -U, bootstrap_admin, -d, authority_demo]
+      interval: 2s
+      timeout: 2s
+      retries: 25
+  broker-keys:
+    <<: *java
+    profiles: [dev]
+    networks: [keys]
+    entrypoint: [java, -cp, /app/app.jar, org.springframework.boot.loader.launch.PropertiesLauncher]
+    environment:
+      LOADER_MAIN: com.mikhail.brokersync.credentials.BrokerKeyService
+      E52_KEYS_BIND: 0.0.0.0
+      E52_KEYS_PORT: '8443'
+      E52_KEYS_TLS: /app/identity/keys.p12
+      E52_KEYS_TLS_PASSWORD_FILE: /app/identity/pass
+      E52_KEYS_BROKER_CERT: /app/identity/broker.cer
+      E52_KEYS_MATERIAL: /app/identity/kek.p12
+      E52_KEYS_MATERIAL_PASSWORD_FILE: /app/identity/pass
+      E52_KEYS_SANDBOX_VERSION: v1
+      E52_KEYS_PRODUCTION_VERSION: v1
+    volumes:
+      - ${E8_ARTIFACTS}/broker.jar:/app/app.jar:ro
+      - ${E8_ARTIFACTS}/keys:/app/identity:ro
+    healthcheck:
+      test: [CMD, bash, -ec, 'exec 3<>/dev/tcp/127.0.0.1/8443']
+      interval: 2s
+      timeout: 2s
+      retries: 25
+  broker-sync-service:
+    <<: *java
+    command: [--app.broker-connections.enabled=true]
+    networks: [events, broker-database, peer, keys, deposit, broker-source]
+    environment:
+      SPRING_PROFILES_ACTIVE: dev
+      SPRING_DATASOURCE_URL: jdbc:postgresql://broker-db:5432/broker_dev
+      SPRING_DATASOURCE_USERNAME: broker_runtime
+      SPRING_DATASOURCE_PASSWORD: e8-demo-broker-runtime
+      SPRING_FLYWAY_USER: broker_migrator
+      SPRING_FLYWAY_PASSWORD: e8-demo-broker-migrator
+      SPRING_FLYWAY_LOCATIONS: classpath:db/broker/migration,classpath:db/broker/roles
+      SPRING_FLYWAY_CREATE_SCHEMAS: 'false'
+      E52_BROKER_TLS_DIR: /app/identity
+      E52_PORTFOLIO_PEER: https://portfolio-service:8443
+      E52_BROKER_BIND: https://0.0.0.0:8443
+      E52_DEPOSIT_BIND: https://0.0.0.0:9443
+      E52_BROWSER_ORIGIN: https://127.0.0.1:${E8_WEB_PORT}
+      E52_KEYS_PEER: https://broker-keys:8443
+      JAVA_TOOL_OPTIONS: -Djavax.net.ssl.trustStore=/app/identity/sandbox-trust.p12 -Djavax.net.ssl.trustStorePassword=changeit
+    volumes:
+      - ${E8_ARTIFACTS}/broker.jar:/app/app.jar:ro
+      - ${E8_ARTIFACTS}/broker:/app/identity:ro
+    depends_on:
+      broker-keys: {condition: service_healthy}
+      broker-fixture: {condition: service_started}
+    healthcheck:
+      test: [CMD, bash, -ec, 'exec 3<>/dev/tcp/127.0.0.1/9443']
+      interval: 2s
+      timeout: 2s
+      retries: 25
+  fixtures:
+    image: node:24-alpine
+    profiles: [dev]
+    networks: [backend]
+    command: [node, /fixtures/source.mjs, http]
+    volumes: ['./infra/e8-demo/source.mjs:/fixtures/source.mjs:ro']
+  broker-fixture:
+    image: node:24-alpine
+    profiles: [dev]
+    networks:
+      broker-source:
+        aliases: [sandbox-invest-public-api.tbank.ru]
+    command: [node, /fixtures/source.mjs, broker]
+    volumes:
+      - ./infra/e8-demo/source.mjs:/fixtures/source.mjs:ro
+      - ${E8_ARTIFACTS}/broker-fixture:/fixtures/tls:ro
+  frontend:
+    image: nginx:1.27-alpine
+    build: !reset null
+    ports: !override ['127.0.0.1:${E8_WEB_PORT}:443', '127.0.0.1:${E8_DEPOSIT_PORT}:9443']
+    networks: [backend, deposit, ingress]
+    environment:
+      E8_DEPOSIT_PORT: ${E8_DEPOSIT_PORT}
+    volumes:
+      - ${E8_ARTIFACTS}/dist:/usr/share/nginx/html:ro
+      - ${E8_ARTIFACTS}/frontend/default.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - ${E8_ARTIFACTS}/frontend/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ${E8_ARTIFACTS}/frontend:/app/tls:ro
+    depends_on:
+      broker-sync-service: {condition: service_healthy}
+      telegram-bot-service: {condition: service_healthy}
+networks:
+  backend:
+    internal: true
+    ipam: {config: [{subnet: '${E8_NET_PREFIX}.0/28'}]}
+  peer:
+    internal: true
+    ipam: {config: [{subnet: '${E8_NET_PREFIX}.16/28'}]}
+  keys:
+    internal: true
+    ipam: {config: [{subnet: '${E8_NET_PREFIX}.32/28'}]}
+  authority:
+    internal: true
+    ipam: {config: [{subnet: '${E8_NET_PREFIX}.48/28'}]}
+  deposit:
+    internal: true
+    ipam: {config: [{subnet: '${E8_NET_PREFIX}.64/28'}]}
+  broker-source:
+    internal: true
+    ipam: {config: [{subnet: '${E8_NET_PREFIX}.80/28'}]}
+  database:
+    ipam: {config: [{subnet: '${E8_NET_PREFIX}.96/28'}]}
+  broker-database:
+    ipam: {config: [{subnet: '${E8_NET_PREFIX}.112/28'}]}
+  market-cache:
+    ipam: {config: [{subnet: '${E8_NET_PREFIX}.128/28'}]}
+  events:
+    ipam: {config: [{subnet: '${E8_NET_PREFIX}.144/28'}]}
+  ingress:
+    ipam: {config: [{subnet: '${E8_NET_PREFIX}.160/28'}]}
+volumes:
+  authority-data:

@@ -124,6 +124,7 @@ export interface Settings {
   priceAlertThreshold: number | null
   telegramLinkCode: string | null
   telegramLinkCodeExpiresAt: string | null
+  telegramBotUsername?: string | null
 }
 
 export interface Quote {

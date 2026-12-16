@@ -49,13 +49,15 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 @ActiveProfiles("test")
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
-        "server.address=127.0.0.1", "server.servlet.session.cookie.secure=true", "server.forward-headers-strategy=framework"
+        "server.address=127.0.0.1", "server.servlet.session.cookie.secure=true", "server.forward-headers-strategy=framework",
+        "e1.telegram.workload-key=synthetic-broker-workload-fixture"
 })
 @AutoConfigureMockMvc
 @Testcontainers
 class BrokerLifecycleIntegrationTest {
     private static final String ORIGIN = "https://portfolio.fixture.invalid";
     private static final String TOKEN = "synthetic-e52-lifecycle-token";
+    private static final String NEW_TOKEN = "synthetic-e52-replacement-token";
     private static final String ACCOUNT = "fixture-account";
     private static final String OTHER = "fixture-changed-account";
     private static final String PATH = "/api/broker-connections";
@@ -76,6 +78,7 @@ class BrokerLifecycleIntegrationTest {
     @Autowired org.springframework.transaction.support.TransactionTemplate portfolioTx;
     @Autowired JdbcClient portfolioDb;
     @Autowired com.mikhail.portfolio.ledger.BrokerLedgerService ledger;
+    @Autowired com.mikhail.portfolio.service.TelegramLinkService telegram;
     com.mikhail.portfolio.events.BrokerImportInbox receiver;
     static final JsonMapper JSON = JsonMapper.builder().build();
 
@@ -113,23 +116,61 @@ class BrokerLifecycleIntegrationTest {
         var requests = new AtomicInteger();
         var unexpected = new AtomicBoolean();
         var replacement = new AtomicBoolean();
+        var denyDiscovery = new AtomicBoolean();
         var denyProbe = new AtomicBoolean();
         var revokeOnProbe = new AtomicBoolean();
+        var emptyPortfolio = new AtomicBoolean();
+        var wrongPortfolio = new AtomicBoolean();
+        var revokeOnPortfolio = new AtomicBoolean();
+        var afterPortfolioRequest = new java.util.concurrent.atomic.AtomicReference<Runnable>();
+        var portfolioSize = new AtomicInteger(2);
+        var largeReplyStatus = new AtomicInteger();
         var source = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         source.createContext("/", exchange -> {
             try (exchange) {
                 requests.incrementAndGet();
-                if (!("Bearer " + TOKEN).equals(exchange.getRequestHeaders().getFirst("Authorization"))) unexpected.set(true);
+                if (!("Bearer " + (replacement.get() ? NEW_TOKEN : TOKEN))
+                        .equals(exchange.getRequestHeaders().getFirst("Authorization"))) unexpected.set(true);
                 var method = exchange.getRequestURI().getPath();
                 String body;
                 int code = 200;
                 if (method.endsWith("/GetSandboxAccounts")) {
+                    if (denyDiscovery.get()) code = 401;
                     body = "{\"accounts\":[{\"id\":\"" + (replacement.get() ? OTHER : ACCOUNT)
                             + "\",\"status\":\"ACCOUNT_STATUS_OPEN\",\"accessLevel\":\"ACCOUNT_ACCESS_LEVEL_READ_ONLY\"}]}";
                 } else if (method.endsWith("/GetSandboxOperationsByCursor")) {
                     if (revokeOnProbe.get()) authorityDb.sql("UPDATE broker_authority.connection SET state='REVOKED'").update();
                     if (denyProbe.get()) code = 403;
                     body = "{\"hasNext\":false,\"items\":[]}";
+                } else if (method.endsWith("/GetSandboxPortfolio")) {
+                    var query = JSON.readTree(exchange.getRequestBody());
+                    var expectedAccount = replacement.get() ? OTHER : ACCOUNT;
+                    if (!query.path("accountId").asText().equals(expectedAccount) || query.size() != 1) unexpected.set(true);
+                    if (revokeOnPortfolio.get()) authorityDb.sql("UPDATE broker_authority.connection SET state='REVOKED'").update();
+                    var update = afterPortfolioRequest.getAndSet(null);
+                    if (update!=null) update.run();
+                    body = "{\"accountId\":\"" + (wrongPortfolio.get() ? "foreign" : expectedAccount) + "\""
+                            + (emptyPortfolio.get() ? "}" : """
+                            ,"positions":[{"ticker":"E8SBER","figi":"FIXTURE001","instrumentType":"share",
+                            "quantity":{"units":"9007199254740993","nano":1}},
+                            {"figi":"FIXTURE002","instrumentType":"bond","quantity":{"units":"0","nano":-500000000}}]}
+                            """);
+                    if (portfolioSize.get() != 2) {
+                        var result = JSON.createObjectNode().put("accountId", expectedAccount);
+                        var positions = result.putArray("positions");
+                        for (int i = 0; i < portfolioSize.get(); i++) {
+                            var row = positions.addObject().put("figi", "FIXTURE" + i)
+                                    .put("ticker", "L".repeat(60) + "%04d".formatted(i)).put("instrumentType", "share");
+                            row.putObject("quantity").put("units", "1").put("nano", i);
+                            row.putObject("currentPrice").put("currency", "rub").put("units", "100");
+                        }
+                        body = JSON.writeValueAsString(result);
+                    }
+                } else if (method.endsWith("/GetInstrumentBy")) {
+                    var query = JSON.readTree(exchange.getRequestBody());
+                    if (!"FIXTURE002".equals(query.path("id").asText())
+                            || !"INSTRUMENT_ID_TYPE_FIGI".equals(query.path("idType").asText())) unexpected.set(true);
+                    code = 404; body = "";
                 } else { unexpected.set(true); code = 404; body = ""; }
                 byte[] raw = body.getBytes(StandardCharsets.UTF_8);
                 exchange.sendResponseHeaders(code, raw.length);
@@ -169,6 +210,43 @@ class BrokerLifecycleIntegrationTest {
                 denyProbe.set(false);
                 assertEquals("ACTIVE", choose(a, id, ACCOUNT));
                 var ledger = ledger(account);
+                var snapshot = PATH + "/" + account + "/portfolio";
+                int beforeSnapshot = requests.get();
+                mvc.perform(get(snapshot)).andExpect(status().isUnauthorized());
+                mvc.perform(get(snapshot).session(b)).andExpect(status().isNotFound());
+                assertEquals(beforeSnapshot, requests.get());
+                var payload = mvc.perform(get(snapshot).session(a)).andExpect(status().isOk())
+                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header().string("Cache-Control", "no-store"))
+                        .andReturn().getResponse().getContentAsString();
+                var captured = JSON.readTree(payload);
+                assertEquals("E8SBER", captured.at("/positions/0/ticker").asText());
+                assertEquals("9007199254740993.000000001", captured.at("/positions/0/quantity").asText());
+                assertEquals("FIXTURE002", captured.at("/positions/1/instrumentId").asText());
+                assertEquals("-0.5", captured.at("/positions/1/quantity").asText());
+                assertFalse(payload.contains(ACCOUNT));
+                assertFalse(payload.contains(TOKEN));
+                for (int size : new int[]{80, 320, 3_000}) {
+                    portfolioSize.set(size);
+                    var result = mvc.perform(get(snapshot).session(a)).andReturn().getResponse();
+                    if (size == 3_000) assertEquals(503, result.getStatus(), "A very large reply remains bounded");
+                    else if (size == 80) assertEquals(200, result.getStatus(), "Control below the old peer frame limit");
+                    else if (result.getStatus() == 200) {
+                        assertTrue(result.getContentAsByteArray().length > 65_535, "Cross the old per-field writeUTF limit too");
+                        var rows = JSON.readTree(result.getContentAsString()).path("positions");
+                        assertEquals(size, rows.size());
+                        assertEquals("L".repeat(60) + "0319", rows.get(319).path("ticker").asText());
+                        assertEquals("1.000000319", rows.get(319).path("quantity").asText());
+                    } else assertEquals(503, result.getStatus());
+                    if (size == 320) largeReplyStatus.set(result.getStatus());
+                }
+                portfolioSize.set(2);
+                emptyPortfolio.set(true);
+                mvc.perform(get(snapshot).session(a)).andExpect(status().isOk())
+                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.positions").isEmpty());
+                emptyPortfolio.set(false);
+                wrongPortfolio.set(true);
+                mvc.perform(get(snapshot).session(a)).andExpect(status().isServiceUnavailable());
+                wrongPortfolio.set(false);
                 assertEquals("v1", keyVersion(brokerDb, id));
                 keyV1.close();
                 int beforeKeyRecovery = requests.get();
@@ -181,35 +259,138 @@ class BrokerLifecycleIntegrationTest {
                 assertEquals("v2", keyVersion(brokerDb, id));
                 mvc.perform(post(PATH + "/" + account + "/read-check").session(b).with(csrf().asHeader())).andExpect(status().isNotFound());
                 mvc.perform(post(PATH + "/" + account + "/read-check").session(a).with(csrf().asHeader())).andExpect(status().isNoContent());
+                mvc.perform(delete(PATH + "/" + account).session(a).with(csrf().asHeader())).andExpect(status().isNoContent());
                 replacement.set(true);
                 var next = begin(a, account);
                 id = next.path("depositId").asText();
                 assertEquals(account, next.path("accountId").asText());
-                assertEquals(204, deposit(browser, next, origin));
+                assertEquals(204, deposit(browser, next, origin, NEW_TOKEN));
                 list(a, id, OTHER);
-                assertEquals("REVIEW_REQUIRED", choose(a, id, OTHER));
+                assertEquals("REVIEW_REQUIRED", choose(a, id, ACCOUNT), "Cannot choose an account absent from discovery");
+                denyDiscovery.set(true);
+                mvc.perform(post(PATH + "/drafts/" + id + "/choose").session(a).with(csrf().asHeader())
+                        .contentType("application/json").content("{\"externalRef\":\"" + OTHER + "\"}"))
+                        .andExpect(status().isServiceUnavailable());
+                mvc.perform(get(snapshot).session(a)).andExpect(status().isNotFound());
+                denyDiscovery.set(false);
+                String preview = choose(a, id, OTHER);
+                org.junit.jupiter.api.Assertions.assertAll(
+                        () -> assertEquals("SNAPSHOT_ONLY", preview, "A verified current account can be viewed without joining its history"),
+                        () -> mvc.perform(get(snapshot).session(a)).andExpect(status().isOk()),
+                        () -> assertEquals(200, largeReplyStatus.get(), "A valid portfolio above the old 32 KiB frame limit is readable"));
+                assertEquals("SNAPSHOT_ONLY", getState(a, id));
+                assertEquals("SNAPSHOT_ONLY", choose(a, id, OTHER));
+                assertEquals("REVIEW_REQUIRED", choose(a, id, ACCOUNT));
+                long owner = authorityDb.sql("SELECT owner_id FROM broker_authority.connection WHERE account_id=:account")
+                        .param("account",UUID.fromString(account)).query(Long.class).single();
+                long chat = 621;
+                String proof = "a".repeat(43);
+                var code = telegram.issue(owner);
+                telegram.confirm(owner,telegram.propose(code.code(),chat,proof).confirmationCode());
+                String grant = telegram.result(chat,proof).orElseThrow().token();
+                UUID firstBinding = bindingGeneration(owner);
+                var bot = get("/api/telegram/ledger-accounts/"+account+"/broker-portfolio")
+                        .header("X-Service-Key","synthetic-broker-workload-fixture")
+                        .header("X-Telegram-Chat-Id",chat).header("X-Telegram-Grant",grant);
+                mvc.perform(bot).andExpect(status().isNotFound());
+                var share = PATH+"/"+account+"/telegram";
+                UUID selectedDeposit=UUID.fromString(id);
+                mvc.perform(shareChange(share, b, selectedDeposit, firstBinding, true)).andExpect(status().isNotFound());
+                mvc.perform(put(share).session(a).contentType("application/json")
+                        .content(shareBody(selectedDeposit, firstBinding, true))).andExpect(status().isForbidden());
+                mvc.perform(shareChange(share, a, selectedDeposit, firstBinding, true)).andExpect(status().isOk());
+                var shared = mvc.perform(bot).andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+                assertEquals(captured.path("positions"),JSON.readTree(shared).path("positions"));
+                // A re-enable while the RPC was in flight is a different consent.
+                afterPortfolioRequest.set(() -> {
+                    telegram.changeBrokerSharing(owner,UUID.fromString(account),selectedDeposit,firstBinding,false);
+                    telegram.changeBrokerSharing(owner,UUID.fromString(account),selectedDeposit,firstBinding,true);
+                });
+                mvc.perform(bot).andExpect(status().isNotFound());
+                mvc.perform(bot).andExpect(status().isOk());
+                mvc.perform(shareChange(share, a, selectedDeposit, firstBinding, false)).andExpect(status().isOk());
+                mvc.perform(bot).andExpect(status().isNotFound());
+                mvc.perform(get(snapshot).session(b)).andExpect(status().isNotFound());
+                mvc.perform(shareChange(share, a, selectedDeposit, firstBinding, true)).andExpect(status().isOk());
+                afterPortfolioRequest.set(() -> telegram.revoke(chat,grant));
+                mvc.perform(bot).andExpect(status().isUnauthorized());
+                mvc.perform(shareChange(share, a, selectedDeposit, firstBinding, true)).andExpect(status().isConflict());
+                mvc.perform(shareChange(share, a, selectedDeposit, firstBinding, false)).andExpect(status().isConflict());
+                String secondProof="b".repeat(43);
+                var secondCode=telegram.issue(owner);
+                telegram.confirm(owner,telegram.propose(secondCode.code(),chat,secondProof).confirmationCode());
+                var secondGrant=telegram.result(chat,secondProof).orElseThrow().token();
+                mvc.perform(get("/api/telegram/ledger-accounts/"+account+"/broker-portfolio")
+                        .header("X-Service-Key","synthetic-broker-workload-fixture").header("X-Telegram-Chat-Id",chat)
+                        .header("X-Telegram-Grant",secondGrant)).andExpect(status().isNotFound());
+                assertAll("stale consent after replacing a chat binding",
+                        () -> assertStaleSharing(share, account, a, owner, selectedDeposit, firstBinding, chat, secondGrant),
+                        () -> {
+                            UUID secondBinding = bindingGeneration(owner);
+                            long replacementChat = chat + 1;
+                            String thirdProof = "c".repeat(43);
+                            var thirdCode = telegram.issue(owner);
+                            telegram.confirm(owner, telegram.propose(thirdCode.code(), replacementChat, thirdProof).confirmationCode());
+                            String thirdGrant = telegram.result(replacementChat, thirdProof).orElseThrow().token();
+                            assertStaleSharing(share, account, a, owner, selectedDeposit, secondBinding, replacementChat, thirdGrant);
+                        });
+                mvc.perform(post(PATH + "/drafts").session(a).with(csrf().asHeader()).contentType("application/json")
+                        .content("{\"environment\":\"PRODUCTION\",\"accountId\":\"" + account + "\"}"))
+                        .andExpect(status().isNotFound());
+                mvc.perform(post(PATH + "/" + account + "/read-check").session(a).with(csrf().asHeader())).andExpect(status().isNotFound());
+                mvc.perform(post(PATH + "/" + account + "/imports").session(a).with(csrf().asHeader()).contentType("application/json")
+                        .content("{\"from\":\"2025-01-01T00:00:00Z\",\"to\":\"2025-02-01T00:00:00Z\"}"))
+                        .andExpect(status().isOk());
+                assertEquals(1, authorityDb.sql("SELECT count(*) FROM broker_authority.import_grant").query(Integer.class).single());
                 assertEquals(ledger, ledger(account));
+                assertEquals(1, portfolioDb.sql("SELECT count(*) FROM ledger_broker_account_ref").query(Integer.class).single());
+                revokeOnPortfolio.set(true);
+                mvc.perform(get(snapshot).session(a)).andExpect(status().isServiceUnavailable());
+                revokeOnPortfolio.set(false);
+                mvc.perform(get(snapshot).session(a)).andExpect(status().isNotFound());
+                mvc.perform(get(PATH + "/drafts/" + id).session(a)).andExpect(status().isNotFound());
+
+                var previous = begin(a, account);
+                assertEquals(204, deposit(browser, previous, origin, NEW_TOKEN));
+                var expired = previous.path("depositId").asText();
+                authorityDb.sql("UPDATE broker_authority.connection SET expires_at=now()-interval '1 second' WHERE deposit_id=:id")
+                        .param("id", UUID.fromString(expired)).update();
+                mvc.perform(post(PATH + "/drafts/" + expired + "/choose").session(a).with(csrf().asHeader())
+                        .contentType("application/json").content("{\"externalRef\":\"" + OTHER + "\"}"))
+                        .andExpect(status().isNotFound());
+                var verified = begin(a, account);
+                id = verified.path("depositId").asText();
+                assertEquals(204, deposit(browser, verified, origin, NEW_TOKEN));
+                assertEquals("SNAPSHOT_ONLY", choose(a, id, OTHER));
                 authorityDb.sql("""
                         INSERT INTO broker_authority.continuity_evidence(deposit_id,account_id,generation,external_ref,evidence_ref,expires_at)
-                        VALUES (:deposit,:account,2,:ref,:proof,now()+interval '10 minutes')
+                        VALUES (:deposit,:account,4,:ref,:proof,now()+interval '10 minutes')
                         """).param("deposit", UUID.fromString(id)).param("account", UUID.fromString(account)).param("ref", OTHER)
                         .param("proof", UUID.randomUUID()).update();
                 assertEquals("ACTIVE", choose(a, id, OTHER));
+                assertEquals("ACTIVE", choose(a, id, OTHER));
                 assertEquals(ledger, ledger(account));
+                revokeOnPortfolio.set(true);
+                mvc.perform(get(snapshot).session(a)).andExpect(status().isServiceUnavailable());
+                revokeOnPortfolio.set(false);
+                // A fixture reset lets the original operations-probe revocation test exercise the same active generation.
+                authorityDb.sql("UPDATE broker_authority.connection SET state='ACTIVE' WHERE account_id=:account")
+                        .param("account", UUID.fromString(account)).update();
                 revokeOnProbe.set(true);
                 mvc.perform(post(PATH + "/" + account + "/read-check").session(a).with(csrf().asHeader())).andExpect(status().isServiceUnavailable());
                 revokeOnProbe.set(false);
                 int before = requests.get();
                 mvc.perform(delete(PATH + "/" + account).session(a).with(csrf().asHeader())).andExpect(status().isNoContent());
                 mvc.perform(post(PATH + "/" + account + "/read-check").session(a).with(csrf().asHeader())).andExpect(status().isNotFound());
+                mvc.perform(get(snapshot).session(a)).andExpect(status().isNotFound());
                 assertEquals(before, requests.get());
                 assertEquals(ledger, ledger(account));
                 assertEquals(1, portfolioDb.sql("SELECT count(*) FROM account_ledger").query(Integer.class).single());
-                assertEquals(2, brokerDb.sql("SELECT count(*) FROM broker_sync.credential_envelope").query(Integer.class).single());
+                assertEquals(4, brokerDb.sql("SELECT count(*) FROM broker_sync.credential_envelope").query(Integer.class).single());
                 var abandoned = begin(a, account);
                 mvc.perform(post("/api/auth/logout").session(a).with(csrf().asHeader())).andExpect(status().isNoContent());
                 assertEquals(403, deposit(browser, abandoned, origin));
-                assertEquals(2, brokerDb.sql("SELECT count(*) FROM broker_sync.credential_envelope").query(Integer.class).single());
+                assertEquals(4, brokerDb.sql("SELECT count(*) FROM broker_sync.credential_envelope").query(Integer.class).single());
                 if (browserScript != null) {
                     replacement.set(false);
                     if ("1".equals(System.getenv("E5_BROWSER_IMPORT"))) {
@@ -219,7 +400,7 @@ class BrokerLifecycleIntegrationTest {
                         }
                     } else runBrowser(browserScript, browserPort, addresses[2]);
                     assertEquals(2, portfolioDb.sql("SELECT count(*) FROM account_ledger").query(Integer.class).single());
-                    assertEquals(3, brokerDb.sql("SELECT count(*) FROM broker_sync.credential_envelope").query(Integer.class).single());
+                    assertEquals(5, brokerDb.sql("SELECT count(*) FROM broker_sync.credential_envelope").query(Integer.class).single());
                     assertEquals(1, authorityDb.sql("SELECT count(*) FROM broker_authority.connection WHERE state='REVOKED' AND external_ref IS NOT NULL").query(Integer.class).single());
                 }
                 assertFalse(unexpected.get());
@@ -228,6 +409,57 @@ class BrokerLifecycleIntegrationTest {
                 beanFactory().destroySingleton("fixtureConnections");
             }
         } finally { source.stop(0); }
+    }
+
+    private UUID bindingGeneration(long owner) {
+        return portfolioDb.sql("SELECT generation FROM telegram_binding WHERE user_id=:owner")
+                .param("owner", owner).query(UUID.class).single();
+    }
+
+    private void assertStaleSharing(String share, String account, MockHttpSession session, long owner, UUID selection,
+                                    UUID stale, long chat, String grant) throws Exception {
+        var current = bindingGeneration(owner);
+        assertNotEquals(stale, current);
+        var readback = mvc.perform(get(share).session(session)).andExpect(status().isOk()).andReturn().getResponse();
+        var state = JSON.readTree(readback.getContentAsString());
+        assertEquals(selection.toString(), state.path("selection").asText());
+        assertFalse(state.path("enabled").asBoolean());
+        var bot = get("/api/telegram/ledger-accounts/" + account + "/broker-portfolio")
+                .header("X-Service-Key", "synthetic-broker-workload-fixture")
+                .header("X-Telegram-Chat-Id", chat).header("X-Telegram-Grant", grant);
+        mvc.perform(bot).andExpect(status().isNotFound());
+        int staleEnable = mvc.perform(shareChange(share, session, selection, stale, true)).andReturn().getResponse().getStatus();
+        int readAfterStaleEnable = mvc.perform(bot).andReturn().getResponse().getStatus();
+        mvc.perform(shareChange(share, session, selection, current, true)).andExpect(status().isOk());
+        mvc.perform(bot).andExpect(status().isOk());
+        int staleDisable = mvc.perform(shareChange(share, session, selection, stale, false)).andReturn().getResponse().getStatus();
+        int readAfterStaleDisable = mvc.perform(bot).andReturn().getResponse().getStatus();
+        var missing = put(share).session(session).with(csrf().asHeader()).contentType("application/json")
+                .content("{\"enabled\":false,\"selection\":\"" + selection + "\"}");
+        int missingVersion = mvc.perform(missing).andReturn().getResponse().getStatus();
+        int readAfterMissingVersion = mvc.perform(bot).andReturn().getResponse().getStatus();
+        mvc.perform(shareChange(share, session, selection, current, false)).andExpect(status().isOk());
+        mvc.perform(bot).andExpect(status().isNotFound());
+        assertAll("both writes must use the binding shown to the user",
+                () -> assertEquals(409, staleEnable, "stale enable"),
+                () -> assertEquals(404, readAfterStaleEnable, "no new approval on the replacement chat"),
+                () -> assertEquals(409, staleDisable, "stale disable"),
+                () -> assertEquals(200, readAfterStaleDisable, "fresh approval survives a stale disable"),
+                () -> assertEquals(400, missingVersion, "binding version is required"),
+                () -> assertEquals(200, readAfterMissingVersion, "fresh approval survives a missing version"),
+                () -> assertEquals(current.toString(), state.path("bindingVersion").asText(), "GET exposes the displayed binding version"));
+    }
+
+    private static org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder shareChange(
+            String path, MockHttpSession session, UUID selection, UUID binding, boolean enabled) {
+        return put(path).session(session).with(csrf().asHeader()).contentType("application/json")
+                .content(shareBody(selection, binding, enabled));
+    }
+
+    private static String shareBody(UUID selection, UUID binding, boolean enabled) {
+        return """
+                {"selection":"%s","bindingVersion":"%s","enabled":%s}
+                """.formatted(selection, binding, enabled);
     }
 
     private static Path keyStore() throws Exception {
@@ -326,10 +558,13 @@ class BrokerLifecycleIntegrationTest {
                 .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray());
     }
     private static int deposit(HttpClient browser, tools.jackson.databind.JsonNode draft, String origin) throws Exception {
+        return deposit(browser, draft, origin, TOKEN);
+    }
+    private static int deposit(HttpClient browser, tools.jackson.databind.JsonNode draft, String origin, String token) throws Exception {
         var request = HttpRequest.newBuilder(URI.create(draft.path("endpoint").asText())).timeout(Duration.ofSeconds(5))
                 .header("Origin", origin).header("Authorization", "Bearer " + draft.path("permit").asText())
                 .header("X-Deposit-Session", draft.path("proof").asText()).header("Content-Type", "application/octet-stream")
-                .POST(HttpRequest.BodyPublishers.ofString(TOKEN)).build();
+                .POST(HttpRequest.BodyPublishers.ofString(token)).build();
         var response = browser.send(request, HttpResponse.BodyHandlers.ofByteArray());
         assertEquals(0, response.body().length);
         return response.statusCode();

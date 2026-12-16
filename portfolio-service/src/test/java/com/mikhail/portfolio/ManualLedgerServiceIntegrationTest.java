@@ -126,13 +126,10 @@ class ManualLedgerServiceIntegrationTest {
     void explicitlyRecordedBrokerZeroAppliesOnlyToTheDateOfTheOpening() throws Exception {
         var account = seedBoundBrokerAccount(new Scope("fixture", Environment.SANDBOX, "confirmed-zero-opening"));
         var path = "/api/ledger-accounts/" + account.accountId() + "/positions/" + instrument;
-        var body = """
-                {"commandId":"%s","asOf":"%s","quantity":"0","provenance":"dated statement confirms no holding"}
-                """.formatted(UUID.randomUUID(), TRADE_DAY);
-        for (int i = 0; i < 2; i++) {
-            mvc.perform(post(path + "/opening").with(sessionFor(owner))
-                    .contentType("application/json").content(body)).andExpect(status().isCreated());
-        }
+        var historical = new ManualLedgerService.OpeningPosition(UUID.randomUUID(),TRADE_DAY,BigDecimal.ZERO,
+                "dated statement confirms no holding",null,false,null);
+        assertThat(ledger.recordOpeningPosition(owner,account.accountId(),instrument,historical)).isEqualTo(historical.commandId());
+        assertThat(ledger.recordOpeningPosition(owner,account.accountId(),instrument,historical)).isEqualTo(historical.commandId());
         mvc.perform(get(path).param("asOf", TRADE_DAY.toString()).with(sessionFor(owner)))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.quantity").value("0"))
                 .andExpect(jsonPath("$.quantityStatus").value("ESTABLISHED"))
@@ -208,6 +205,34 @@ class ManualLedgerServiceIntegrationTest {
         assertThat(basis.path("capitalizedPurchaseFeeComplete").asBoolean()).isFalse();
         assertThat(after.path("confirmedQuantity").asString()).isEqualTo("3");
         assertThat(after.hasNonNull("quantity")).isFalse();
+    }
+
+    @Test
+    void brokerPositionWritesAreDeniedButHistoricalReadbackIsKept() throws Exception {
+        var account=seedBoundBrokerAccount(new Scope("fixture",Environment.SANDBOX,"broker-read-only"));
+        var path="/api/ledger-accounts/"+account.accountId()+"/positions/"+instrument;
+        var opening=UUID.randomUUID();
+        var adjust=UUID.randomUUID();
+        ledger.recordOpeningPosition(owner,account.accountId(),instrument,new ManualLedgerService.OpeningPosition(
+                opening,TRADE_DAY,amount("6"),"historical opening",null,false,null));
+        ledger.adjustPosition(owner,account.accountId(),instrument,new ManualLedgerService.PositionAdjustment(
+                adjust,opening,amount("6"),amount("7"),"historical adjustment","historic proof"));
+        var body="""
+                {"commandId":"%s","operationId":"%s","expectedQuantity":"6","quantity":"7",
+                 "reason":"historical adjustment","provenance":"historic proof"}
+                """.formatted(adjust,opening);
+        mvc.perform(post(path+"/adjustments").with(sessionFor(owner)).contentType("application/json").content(body))
+                .andExpect(status().isForbidden());
+        mvc.perform(post(path+"/adjustments/"+adjust+"/cancel").with(sessionFor(owner)).contentType("application/json")
+                .content("{\"commandId\":\""+UUID.randomUUID()+"\",\"reason\":\"manual\"}"))
+                .andExpect(status().isForbidden());
+        mvc.perform(post(path+"/opening").with(sessionFor(owner)).contentType("application/json").content("""
+                {"commandId":"%s","asOf":"%s","quantity":"6","provenance":"historical opening"}
+                """.formatted(opening,TRADE_DAY))).andExpect(status().isForbidden());
+        mvc.perform(get(path+"/events").with(sessionFor(owner))).andExpect(status().isOk())
+                .andExpect(jsonPath("$.opening.id").value(opening.toString()))
+                .andExpect(jsonPath("$.adjustments[0].id").value(adjust.toString()))
+                .andExpect(jsonPath("$.adjustments[0].cancellationId").doesNotExist());
     }
 
     @Test

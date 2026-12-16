@@ -44,7 +44,7 @@ public class LedgerPositionController {
     public ResponseEntity<PositionEvent> openPosition(@AuthenticationPrincipal SessionUser user, @PathVariable UUID accountId,
                                                        @PathVariable long instrument, @RequestBody OpeningPosition command) {
         return positionCall(() -> ResponseEntity.status(HttpStatus.CREATED)
-                .body(new PositionEvent(positions.recordOpeningPosition(owner(user), accountId, instrument, command))));
+                .body(new PositionEvent(positions.recordOpeningPosition(writeOwner(user,accountId), accountId, instrument, command))));
     }
 
     @GetMapping
@@ -67,14 +67,14 @@ public class LedgerPositionController {
     public ResponseEntity<PositionEvent> adjustPosition(@AuthenticationPrincipal SessionUser user, @PathVariable UUID accountId,
             @PathVariable long instrument, @RequestBody ManualLedgerService.PositionAdjustment command) {
         return positionCall(() -> ResponseEntity.status(HttpStatus.CREATED)
-                .body(new PositionEvent(positions.adjustPosition(owner(user), accountId, instrument, command))));
+                .body(new PositionEvent(positions.adjustPosition(writeOwner(user,accountId), accountId, instrument, command))));
     }
 
     @PostMapping("/adjustments/{adjustment}/cancel")
     public ResponseEntity<PositionEvent> cancelPositionAdjustment(@AuthenticationPrincipal SessionUser user, @PathVariable UUID accountId,
             @PathVariable long instrument, @PathVariable UUID adjustment, @RequestBody ManualLedgerService.PositionCancellation command) {
         return positionCall(() -> ResponseEntity.status(HttpStatus.CREATED)
-                .body(new PositionEvent(positions.cancelPositionAdjustment(owner(user), accountId, instrument, adjustment, command))));
+                .body(new PositionEvent(positions.cancelPositionAdjustment(writeOwner(user,accountId), accountId, instrument, adjustment, command))));
     }
 
     @GetMapping("/events")
@@ -138,6 +138,14 @@ public class LedgerPositionController {
         } catch (IllegalArgumentException ex) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, ex.getMessage());
         }
+    }
+
+    private long writeOwner(SessionUser user,UUID account) {
+        long owner=owner(user);
+        if (positions.brokerPositionAccount(owner,account)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN,"Изменение позиции брокерского счёта недоступно");
+        }
+        return owner;
     }
 
     private long owner(SessionUser user) {

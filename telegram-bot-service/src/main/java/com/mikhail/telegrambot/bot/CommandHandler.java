@@ -58,7 +58,7 @@ public class CommandHandler {
         String command = normalizeCommand(parts[0]);
         String argument = parts.length > 1 ? parts[1] : null;
         return switch (command) {
-            case "/start" -> start(update.chatId(), argument);
+            case "/start", "/link" -> start(update.chatId(), argument);
             case "/linkstatus" -> linkStatus(update.chatId());
             case "/help" -> MessageFormatter.help();
             case "/portfolio" -> portfolio(update.chatId());
@@ -129,10 +129,37 @@ public class CommandHandler {
             var binding = activeBinding(chatId);
             if (binding.isEmpty()) return MessageFormatter.notBound();
             List<PortfolioMetrics> metrics = new ArrayList<>();
-            for (PortfolioInfo portfolio : portfolioClient.listPortfolios(binding.get())) {
-                portfolioClient.metrics(binding.get(), portfolio.id()).ifPresent(metrics::add);
+            var accounts = portfolioClient.listLedgerAccounts(binding.get());
+            if (accounts.isEmpty()) {
+                for (PortfolioInfo portfolio : portfolioClient.listPortfolios(binding.get())) {
+                    portfolioClient.metrics(binding.get(), portfolio.id()).ifPresent(metrics::add);
+                }
             }
-            return MessageFormatter.portfolioSummary(metrics);
+            List<PortfolioClient.LedgerAccountView> ledgerViews = new ArrayList<>();
+            var brokerSections = new ArrayList<String>();
+            var sharedAccounts = accounts.stream().filter(a -> "BROKER".equals(a.mode()) && a.brokerShared()).toList();
+            var brokerCount = Math.min(3, sharedAccounts.size());
+            int charsPerBroker = 1900 / (int) Math.max(1, brokerCount);
+            for (var account : sharedAccounts.subList(0,brokerCount)) {
+                var heading = "Счёт " + account.accountId().toString().substring(0, 8);
+                try {
+                    brokerSections.add(MessageFormatter.brokerPositions(heading,
+                            portfolioClient.brokerPortfolio(binding.get(), account.accountId()).orElse(null), charsPerBroker));
+                } catch (PortfolioServiceUnavailableException unavailable) {
+                    brokerSections.add(MessageFormatter.brokerPositions(heading, null, charsPerBroker));
+                }
+            }
+            if (sharedAccounts.size()>brokerCount) brokerSections.add("Остальные брокерские счета доступны на сайте.");
+            if (brokerCount==0 && accounts.stream().anyMatch(a -> "BROKER".equals(a.mode()))) {
+                brokerSections.add("Брокерский состав недоступен в Telegram. Проверьте подключение и разрешение в настройках сайта.");
+            }
+            for (var account : accounts) {
+                if ("MANUAL".equals(account.mode())) portfolioClient.ledgerSummary(binding.get(), account).ifPresent(ledgerViews::add);
+            }
+            if (!accounts.isEmpty() && ledgerViews.isEmpty() && brokerSections.isEmpty()) {
+                return "Счета журнала доступны, но состав не получен. Проверьте данные на сайте.";
+            }
+            return MessageFormatter.portfolioWithBrokerSections(metrics, ledgerViews, brokerSections);
         } catch (TokenExpiredException e) {
             return MessageFormatter.tokenExpired();
         } catch (PortfolioServiceUnavailableException e) {
@@ -152,9 +179,14 @@ public class CommandHandler {
                 marketDataAvailable = marketDataAvailable && calendar.marketDataAvailable();
                 items.addAll(calendar.items());
             }
-            return MessageFormatter.dividends(
+            List<PortfolioClient.LedgerCalendarView> ledgerCalendars = new ArrayList<>();
+            for (PortfolioClient.LedgerAccountInfo account : portfolioClient.listLedgerAccounts(binding.get())) {
+                portfolioClient.ledgerCalendar(binding.get(), account.accountId()).ifPresent(ledgerCalendars::add);
+            }
+            return MessageFormatter.dividendsWithLedger(
                     MessageFormatter.nearest(items, MessageFormatter.maxDividends()),
-                    marketDataAvailable);
+                    marketDataAvailable,
+                    ledgerCalendars);
         } catch (TokenExpiredException e) {
             return MessageFormatter.tokenExpired();
         } catch (PortfolioServiceUnavailableException e) {
@@ -249,7 +281,7 @@ public class CommandHandler {
                 pendingLinks.delete(chatId, pending.get());
             }
             if (binding.isPresent()) {
-                if (!binding.get().hasLegacyJwt()) portfolioClient.revoke(binding.get());
+                portfolioClient.revoke(binding.get());
                 bindingService.unbind(chatId);
             }
             return MessageFormatter.unbound();

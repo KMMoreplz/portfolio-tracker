@@ -23,6 +23,7 @@ spring:
 
 telegram:
   bot-token: ${TELEGRAM_BOT_TOKEN:}
+  bot-username: ${TELEGRAM_BOT_USERNAME:}
   api-base-url: https://api.telegram.org
   poll-timeout-seconds: 30
   poll-interval-ms: 1000

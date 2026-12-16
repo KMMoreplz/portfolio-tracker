@@ -12,8 +12,14 @@ import java.util.Objects;
 import java.util.UUID;
 
 /** Canonical, internal command. Its encoding contains private account metadata, never a Kafka payload. */
-public record BrokerAcquisition(UUID runId, long attempt, BrokerScope scope, String externalRef, Query query) {
+public record BrokerAcquisition(UUID runId, long attempt, BrokerScope scope, String externalRef, Query query, boolean sourceOnly) {
     public static final String MODE = "bootstrap"; // Raw history, never a live economic event.
+    private static final String LEDGER_VERSION = "broker-acquisition-v1";
+    private static final String SOURCE_VERSION = "broker-acquisition-source-v1";
+
+    public BrokerAcquisition(UUID runId, long attempt, BrokerScope scope, String externalRef, Query query) {
+        this(runId, attempt, scope, externalRef, query, false);
+    }
 
     public BrokerAcquisition {
         Objects.requireNonNull(runId);
@@ -46,7 +52,7 @@ public record BrokerAcquisition(UUID runId, long attempt, BrokerScope scope, Str
     private byte[] bytes() {
         var buffer = new ByteArrayOutputStream();
         try (var out = new DataOutputStream(buffer)) {
-            out.writeUTF("broker-acquisition-v1");
+            out.writeUTF(sourceOnly ? SOURCE_VERSION : LEDGER_VERSION);
             out.writeUTF(runId.toString()); out.writeLong(attempt);
             for (var field : scope.fields()) out.writeUTF(field);
             out.writeUTF(externalRef);
@@ -67,7 +73,8 @@ public record BrokerAcquisition(UUID runId, long attempt, BrokerScope scope, Str
         try {
             if (encoded == null || encoded.length() > 22_000) throw invalid();
             try (var in = new DataInputStream(new ByteArrayInputStream(Base64.getDecoder().decode(encoded)))) {
-                if (!"broker-acquisition-v1".equals(in.readUTF())) throw invalid();
+                var version = in.readUTF();
+                if (!LEDGER_VERSION.equals(version) && !SOURCE_VERSION.equals(version)) throw invalid();
                 var run = UUID.fromString(in.readUTF()); var attempt = in.readLong();
                 var fields = new String[6]; for (int i = 0; i < fields.length; i++) fields[i] = in.readUTF();
                 var external = in.readUTF();
@@ -76,7 +83,7 @@ public record BrokerAcquisition(UUID runId, long attempt, BrokerScope scope, Str
                 if (count < 0 || count > 100) throw invalid();
                 var types = new java.util.ArrayList<String>(); for (int i = 0; i < count; i++) types.add(in.readUTF());
                 var query = new Query(from, to, limit, optional(instrument), types, optional(state), flag(in), flag(in), flag(in));
-                var value = new BrokerAcquisition(run, attempt, BrokerScope.parse(fields, 0), external, query);
+                var value = new BrokerAcquisition(run, attempt, BrokerScope.parse(fields, 0), external, query, SOURCE_VERSION.equals(version));
                 if (in.read() != -1 || !encoded.equals(value.encode())) throw invalid();
                 return value;
             }

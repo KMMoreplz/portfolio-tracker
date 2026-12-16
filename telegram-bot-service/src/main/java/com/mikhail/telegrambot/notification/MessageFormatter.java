@@ -1,6 +1,10 @@
 package com.mikhail.telegrambot.notification;
 
+import com.mikhail.common.broker.BrokerPortfolio;
 import com.mikhail.telegrambot.portfolio.DividendItem;
+import com.mikhail.telegrambot.portfolio.PortfolioClient.LedgerAccountView;
+import com.mikhail.telegrambot.portfolio.PortfolioClient.LedgerCalendarView;
+import com.mikhail.telegrambot.portfolio.PortfolioClient.LedgerDividendEvent;
 import com.mikhail.telegrambot.portfolio.PortfolioMetrics;
 import com.mikhail.telegrambot.portfolio.PositionValue;
 
@@ -10,6 +14,8 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
  * Тексты сообщений бота. Чистая функциональная часть без зависимостей —
@@ -28,7 +34,7 @@ public final class MessageFormatter {
     public static String help() {
         return """
                 Команды:
-                /start <код> — привязать чат к аккаунту (код — в веб-приложении, Настройки → «Привязать Telegram»)
+                /start <код> (или /link <код>) — привязать чат к аккаунту (код — в веб-приложении, Настройки → «Привязать Telegram»)
                 /linkstatus — проверить, подтверждена ли привязка на сайте
                 /portfolio — сводка портфеля: стоимость, P&L, крупнейшие позиции
                 /dividends — ближайшие дивидендные выплаты
@@ -133,6 +139,90 @@ public final class MessageFormatter {
         return text.toString();
     }
 
+    /** Сводка портфелей и счетов единого журнала (раздельно, без смешивания итогов). */
+    public static String portfolioSummaryWithLedger(List<PortfolioMetrics> portfolios,
+                                                    List<LedgerAccountView> ledgerAccounts) {
+        if (ledgerAccounts == null || ledgerAccounts.isEmpty()) {
+            return portfolioSummary(portfolios);
+        }
+        StringBuilder text = new StringBuilder();
+        if (!portfolios.isEmpty()) {
+            text.append(portfolioSummary(portfolios)).append("\n\n");
+        }
+        text.append("Счета единого журнала:");
+        for (LedgerAccountView view : ledgerAccounts) {
+            var acc = view.account();
+            String shortId = acc.accountId().toString().substring(0, 8);
+            if (text.length() > 1500) return text.append("\nПродолжение на сайте.").toString();
+            text.append("\n— ").append("MANUAL".equals(acc.mode()) ? "Ручной" : "Брокерский")
+                    .append(" счёт ").append(shortId);
+            if (acc.firstFactDay() != null) {
+                text.append(" (с ").append(acc.firstFactDay().format(DATE_FORMAT)).append(')');
+            }
+            if (!"confirmed".equalsIgnoreCase(view.status()) || !view.reasons().isEmpty()) {
+                text.append(": период частично/не подтверждён");
+            } else {
+                text.append(": подтверждён");
+            }
+            String cashText = formatMoneyMap(view.cash());
+            if (!cashText.isBlank()) {
+                text.append(" · деньги ").append(cashText);
+            }
+            if (view.realizedPnl() != null || view.unrealizedPnl() != null) {
+                text.append(" · реал. ").append(formatSigned(view.realizedPnl()))
+                        .append(" / нереал. ").append(formatSigned(view.unrealizedPnl()))
+                        .append(' ').append(view.currency());
+            }
+            if (acc.brokerImportStatus() != null || acc.brokerReconciliationStatus() != null) {
+                text.append(" · импорт: ").append(acc.brokerImportStatus() == null ? "—" : acc.brokerImportStatus())
+                        .append(", сверка: ").append(acc.brokerReconciliationStatus() == null ? "—" : acc.brokerReconciliationStatus());
+            }
+            if (acc.openConflictsCount() > 0) {
+                text.append(" · открытых конфликтов: ").append(acc.openConflictsCount());
+            }
+            if ("MANUAL".equals(acc.mode())) {
+                if (view.positions().isEmpty()) {
+                    text.append(view.reasons().isEmpty() && "confirmed".equalsIgnoreCase(view.status())
+                            ? "\nОткрытых позиций нет." : "\nСостав не подтверждён.");
+                }
+                for (var position : view.positions()) {
+                    String row = "\n• " + (position.ticker() == null ? "Код не получен" : position.ticker())
+                            + " — " + (position.quantity() == null ? "количество неизвестно" : position.quantity().toPlainString());
+                    if (text.length() + row.length() > 1800) return text.append("\nПродолжение на сайте.").toString();
+                    text.append(row);
+                }
+            }
+        }
+        return text.toString();
+    }
+
+    public static String brokerPositions(String account, BrokerPortfolio snapshot, int maxLength) {
+        var text = new StringBuilder(account);
+        if (snapshot == null) return text.append(": состав недоступен в Telegram. Проверьте подключение на сайте.").toString();
+        text.append(" · получено ").append(snapshot.receivedAt());
+        if (snapshot.positions().isEmpty()) return text.append("\nБрокер не вернул открытых позиций.").toString();
+        String overflow = "\nВсего позиций: " + snapshot.positions().size() + ". Полный состав — на сайте.";
+        for (var position : snapshot.positions()) {
+            String label = position.ticker() != null ? position.ticker() : position.instrumentId();
+            String row = "\n• " + (label == null ? "Код не получен" : label)
+                    + " — " + (position.quantity() == null ? "количество неизвестно" : position.quantity());
+            if (text.length() + row.length() + overflow.length() > maxLength) return text.append(overflow).toString();
+            text.append(row);
+        }
+        return text.toString();
+    }
+
+    public static String portfolioWithBrokerSections(List<PortfolioMetrics> portfolios, List<LedgerAccountView> ledger,
+                                                     List<String> brokerSections) {
+        if (brokerSections.isEmpty()) return portfolioSummaryWithLedger(portfolios, ledger);
+        var text = "Текущий состав по данным Т-Инвестиций (не журнал):\n" + String.join("\n\n", brokerSections);
+        if (!portfolios.isEmpty() || !ledger.isEmpty()) {
+            var combined = text + "\n\n" + portfolioSummaryWithLedger(portfolios, ledger);
+            return combined.length() <= 4000 ? combined : text + "\n\nСводка журнала доступна на сайте.";
+        }
+        return text;
+    }
+
     /** Ближайшие дивидендные выплаты; unavailable — источник данных недоступен. */
     public static String dividends(List<DividendItem> items, boolean marketDataAvailable) {
         if (!marketDataAvailable) {
@@ -155,6 +245,50 @@ public final class MessageFormatter {
             }
         }
         return text.toString();
+    }
+
+    /** Ближайшие дивиденды и подтверждённые/объявленные выплаты счетов единого журнала. */
+    public static String dividendsWithLedger(List<DividendItem> items,
+                                             boolean marketDataAvailable,
+                                             List<LedgerCalendarView> ledgerCalendars) {
+        if (ledgerCalendars == null || ledgerCalendars.isEmpty()) {
+            return dividends(items, marketDataAvailable);
+        }
+        StringBuilder text = new StringBuilder();
+        if (!items.isEmpty() || !marketDataAvailable) {
+            text.append(dividends(items, marketDataAvailable)).append("\n\n");
+        }
+        text.append("Выплаты по счетам журнала:");
+        boolean partial = ledgerCalendars.stream().anyMatch(c -> "partial_history".equals(c.status()) || !c.announcementsAvailable());
+        if (partial) {
+            text.append("\nПо части счетов история или объявления неполны (показаны только подтверждённые записи).");
+        }
+        List<LedgerDividendEvent> events = ledgerCalendars.stream()
+                .flatMap(c -> c.events().stream())
+                .sorted(Comparator.comparing(LedgerDividendEvent::date, Comparator.nullsLast(Comparator.naturalOrder())))
+                .limit(MAX_DIVIDENDS)
+                .toList();
+        if (events.isEmpty()) {
+            text.append("\nБлижайших или зачисленных выплат по журналу нет.");
+        } else {
+            for (LedgerDividendEvent ev : events) {
+                text.append("\n• ").append(ev.ticker() == null ? "—" : ev.ticker());
+                if (ev.date() != null) text.append(" — ").append(ev.date().format(DATE_FORMAT));
+                if (ev.payout() != null) {
+                    text.append(": ").append(formatAmount(ev.payout()));
+                    if (ev.currency() != null) text.append(' ').append(ev.currency());
+                }
+                text.append(" (").append("ANNOUNCED".equals(ev.kind()) ? "объявлено" : "зачислено").append(')');
+            }
+        }
+        return text.toString();
+    }
+
+    private static String formatMoneyMap(Map<String, String> values) {
+        if (values == null || values.isEmpty()) return "";
+        return values.entrySet().stream()
+                .map(e -> e.getValue() + " " + e.getKey())
+                .collect(Collectors.joining(", "));
     }
 
     /** Список дивидендов для одной сводки — не больше {@value #MAX_DIVIDENDS} строк. */

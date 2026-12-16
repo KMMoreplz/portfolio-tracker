@@ -5,37 +5,42 @@ import { request } from '../api/client'
 import { formatDate } from '../api/format'
 import { ledgerAnalyticsQuery, ledgerComparisonChartPoints, ledgerDecimal, ledgerPercent, ledgerPercentagePoints, ledgerReason, payoutMatchLabel } from '../api/ledgerAnalytics'
 import type { LedgerAccount, LedgerBenchmark, LedgerCalendar, LedgerHistory, LedgerSummary, LedgerXirr, NativeMoney } from '../api/ledgerAnalytics'
+import { useSelectedLedger } from '../SelectedLedger'
 
 const displayDate = (date: string | null) => date ? formatDate(date) : 'Неизвестна'
 const label = (account: LedgerAccount) => `${account.mode === 'MANUAL' ? 'Ручной' : 'Брокерский'} · ${account.accountId.slice(0, 8)}`
 const endpoint = (id: string) => `/ledger-accounts/${encodeURIComponent(id)}/analytics`
 const native = (values: NativeMoney) => Object.entries(values).map(([currency, value]) => ledgerDecimal(value, currency)).join('; ') || 'Нет подтверждённых сумм'
 
-export default function LedgerAnalyticsPanel({ view, ticker }: { view: 'dashboard' | 'calendar' | 'security'; ticker?: string }) {
+export default function LedgerAnalyticsPanel({ view, ticker, accountId }: { view: 'dashboard' | 'calendar' | 'security'; ticker?: string; accountId?: string }) {
+  const { select: rememberAccount } = useSelectedLedger()
   const [accounts, setAccounts] = useState<LedgerAccount[]>([])
   const [selection, select] = useState('')
   const [error, setError] = useState('')
   useEffect(() => {
+    if (accountId) { rememberAccount(accountId); return }
     const abort = new AbortController()
     request<LedgerAccount[]>('/ledger-accounts', { signal: abort.signal }).then(next => {
       if (!abort.signal.aborted) { setAccounts(next); select(next[0]?.accountId ?? '') }
     }).catch(() => { if (!abort.signal.aborted) setError('Не удалось загрузить журналы счетов.') })
     return () => abort.abort()
-  }, [])
+  }, [accountId, rememberAccount])
 
   if (error) return <p role="alert">{error}</p>
-  if (!selection) return null
+  const current = accountId ?? selection
+  if (!current) return null
   return <section className="card" aria-label="Аналитика журнала">
     <h2 className="card-title">{view === 'calendar' ? 'Выплаты по журналу счёта' : 'Аналитика журнала счёта'}</h2>
     <p className="muted">Отдельно от старого портфеля; суммы и позиции не складываются.</p>
-    <label className="portfolio-select">Журнал счёта:{' '}
+    {!accountId && <label className="portfolio-select">Журнал счёта:{' '}
       <select value={selection} onChange={event => select(event.target.value)}>
         {accounts.map(account => <option key={account.accountId} value={account.accountId}>{label(account)}</option>)}
       </select>
-    </label>{' '}
-    <Link className="btn btn-small" to={`/rebalance?accountId=${encodeURIComponent(selection)}`}>Ребалансировка</Link>
-    {view === 'calendar' ? <Calendar key={selection} account={selection} /> :
-      <Financials key={selection} account={selection} ticker={ticker} dashboard={view === 'dashboard'} />}
+    </label>}{' '}
+    <Link className="btn btn-small" to={`/accounts/${encodeURIComponent(current)}`}>Журнал и конфликты</Link>{' '}
+    <Link className="btn btn-small" to={`/rebalance?accountId=${encodeURIComponent(current)}`}>Ребалансировка</Link>
+    {view === 'calendar' ? <Calendar key={current} account={current} /> :
+      <Financials key={current} account={current} ticker={ticker} dashboard={view === 'dashboard'} />}
   </section>
 }
 
@@ -53,6 +58,9 @@ function Financials({ account, ticker, dashboard }: { account: string; ticker?: 
   if (!result) return <p>Загрузка журнала…</p>
   const positions = result.positions.filter(position => !ticker || position.ticker === ticker)
   return <>
+    <p className="muted small">
+      Начало подтверждённой истории: {displayDate(result.firstFactDay)} · Расчёт на {displayDate(result.asOf)} · Валюта {result.currency}
+    </p>
     {result.reasons.length > 0 && <p className="muted">{result.reasons.map(ledgerReason).join(' ')}</p>}
     {dashboard && <dl>
       <dt>Себестоимость открытых позиций</dt><dd>{ledgerDecimal(result.costBasis, result.currency)}</dd>
@@ -70,8 +78,8 @@ function Financials({ account, ticker, dashboard }: { account: string; ticker?: 
       <dt>Учтённый НКД</dt><dd>{native(result.accruedInterest)}</dd>
       <dt>Денежный возврат номинала</dt><dd>{native(result.principalCredits)}</dd>
     </dl>}
-    {positions.length === 0 ? <p data-e6="holds">{result.reasons.includes('account_history_unconfirmed')
-      ? 'Остаток не установлен.' : 'Открытых позиций нет.'}</p> : <ul>{positions.map(position =>
+    {positions.length === 0 ? <p data-e6="holds">{result.reasons.length || result.status !== 'confirmed'
+      ? 'Состав не подтверждён.' : ticker ? 'Позиции по этой бумаге нет.' : 'Открытых позиций нет.'}</p> : <ul>{positions.map(position =>
       <li key={position.instrumentId}>
         <Link to={`/security/${encodeURIComponent(position.ticker)}`}>{position.ticker}</Link>{' · '}{ledgerDecimal(position.quantity)} шт.
         {' · себестоимость '}{ledgerDecimal(position.costBasis, result.currency)}
@@ -179,7 +187,8 @@ function Period({ account, firstDay, asOf }: { account: string; firstDay: string
         </>}
       </p>
     ))}
-    {history && <>
+    {history && history.points.length === 0 && <p>Нет данных за выбранный период.</p>}
+    {history && history.points.length > 0 && <>
       <div style={{ width: '100%', height: 220 }} aria-label="Дневная стоимость в RUB по МСК">
         <ResponsiveContainer width="100%" height="100%">
           <LineChart data={ledgerComparisonChartPoints(history.points, benchmark?.status === 'available' ? benchmark.points : null)}>

@@ -21,6 +21,8 @@ app:
   security:
     browser-origins: ${BROWSER_ORIGINS:}
     telegram-fingerprint-key: ${TELEGRAM_FINGERPRINT_KEY:}
+  telegram:
+    bot-username: ${TELEGRAM_BOT_USERNAME:}
 
 server:
   port: 8080

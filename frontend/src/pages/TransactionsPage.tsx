@@ -27,9 +27,9 @@ export default function TransactionsPage() {
   if (!selected) {
     return (
       <section className="page">
-        <h1 className="page-title">Сделки</h1>
-        <EmptyState title="Нет портфеля" hint="Сначала создайте портфель на дашборде."
-          action={<Link className="btn btn-primary" to="/">К дашборду</Link>} />
+        <h1 className="page-title">Прежние сделки</h1>
+        <EmptyState title="Нет прежнего портфеля" hint="Прежние портфели доступны отдельно от журналов счетов."
+          action={<Link className="btn btn-primary" to="/legacy">Прежние портфели</Link>} />
       </section>
     )
   }
@@ -115,7 +115,7 @@ function PortfolioTransactions({ portfolioId, name }: { portfolioId: number; nam
   return (
     <section className="page">
       <div className="page-header">
-        <h1 className="page-title">Сделки — {name}</h1>
+        <h1 className="page-title">Прежние сделки — {name}</h1>
         <div className="page-actions">
           <button type="button" className="btn btn-primary" onClick={() => setModal({ mode: 'create' })}>
             Добавить операцию
