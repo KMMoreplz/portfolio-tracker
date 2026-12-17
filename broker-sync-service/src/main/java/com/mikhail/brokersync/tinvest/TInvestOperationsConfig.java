@@ -25,6 +25,10 @@ public final class TInvestOperationsConfig {
     private static final String RPC_PREFIX = "tinkoff.public.invest.api.contract.v1.";
     private final URI operationsEndpoint;
     private final URI accountsEndpoint;
+    private final URI portfolioEndpoint;
+    private final URI positionsEndpoint;
+    private final URI instrumentEndpoint;
+    private final URI currencyEndpoint;
     private final Environment environment;
     private final boolean loopback;
     private final Duration requestTimeout;
@@ -33,6 +37,12 @@ public final class TInvestOperationsConfig {
     private TInvestOperationsConfig(Environment environment, URI base, Duration requestTimeout, Duration readBudget, boolean loopback) {
         this.operationsEndpoint = base.resolve(RPC_PREFIX + Objects.requireNonNull(environment).rpc);
         this.accountsEndpoint = base.resolve(RPC_PREFIX + environment.accountsRpc);
+        this.portfolioEndpoint = base.resolve(RPC_PREFIX + (environment == Environment.PRODUCTION
+                ? "OperationsService/GetPortfolio" : "SandboxService/GetSandboxPortfolio"));
+        this.positionsEndpoint = base.resolve(RPC_PREFIX + (environment == Environment.PRODUCTION
+                ? "OperationsService/GetPositions" : "SandboxService/GetSandboxPositions"));
+        this.instrumentEndpoint = base.resolve(RPC_PREFIX + "InstrumentsService/GetInstrumentBy");
+        this.currencyEndpoint = base.resolve(RPC_PREFIX + "InstrumentsService/CurrencyBy");
         this.environment = environment;
         this.loopback = loopback;
         this.requestTimeout = positive(requestTimeout);
@@ -54,6 +64,10 @@ public final class TInvestOperationsConfig {
 
     URI operationsEndpoint() { return operationsEndpoint; }
     URI accountsEndpoint() { return accountsEndpoint; }
+    URI portfolioEndpoint() { return portfolioEndpoint; }
+    URI positionsEndpoint() { return positionsEndpoint; }
+    URI instrumentEndpoint() { return instrumentEndpoint; }
+    URI currencyEndpoint() { return currencyEndpoint; }
     Environment environment() { return environment; }
     boolean loopback() { return loopback; }
     Duration requestTimeout() { return requestTimeout; }

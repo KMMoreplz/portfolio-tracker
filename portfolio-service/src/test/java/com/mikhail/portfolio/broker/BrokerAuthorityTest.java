@@ -56,6 +56,9 @@ class BrokerAuthorityTest {
         assertEquals(true, call("markStored", draft));
         assertEquals(false, call("permits", "DEPOSIT", draft, null, null));
         assertEquals(true, call("permits", "DISCOVER", draft, deposit, null));
+        assertEquals(false, call("activate", draft, "fixture-account"));
+        assertEquals(true, call("preflight", draft, "fixture-account"));
+        assertEquals(false, call("activate", draft, "other-account"));
         assertEquals(true, call("activate", draft, "fixture-account"));
         var run = call("startRead", OWNER, account);
         assertNotNull(run);
@@ -81,6 +84,7 @@ class BrokerAuthorityTest {
         var account = (UUID) field(draft, "accountId");
         assertEquals(true, call("reserve", draft));
         assertEquals(true, call("markStored", draft));
+        assertEquals(true, call("preflight", draft, "fixture-account"));
         assertEquals(true, call("activate", draft, "fixture-account"));
         var probe = call("startRead", OWNER, account);
         var probeId = (UUID) field(probe, "runId");

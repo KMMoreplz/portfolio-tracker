@@ -691,6 +691,17 @@ class MarketDataServiceIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$").value(org.hamcrest.Matchers.not(
                         org.hamcrest.Matchers.hasItem("LKOH"))));
+
+        mockMvc.perform(get("/api/tickers").header("X-Service-Key", "synthetic-market-events-fixture"))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/api/tickers")
+                        .header("X-Service-Key", "synthetic-market-ops-fixture")
+                        .header("Authorization", "Bearer unused-fixture-value"))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(get("/api/tickers")
+                        .header("X-Service-Key", "synthetic-market-ops-fixture")
+                        .header("X-Service-Key", "synthetic-market-ops-fixture"))
+                .andExpect(status().isUnauthorized());
     }
 
     @Test

@@ -20,17 +20,21 @@ class EventWebhookSecurity implements WebMvcConfigurer {
 
     private final String portfolioKey;
     private final String marketKey;
+    private final String workloadKey;
 
     EventWebhookSecurity(
             @Value("${e1.telegram.portfolio-events-key:${PORTFOLIO_EVENTS_KEY:}}") String portfolioKey,
-            @Value("${e1.telegram.market-events-key:${MARKET_EVENTS_KEY:}}") String marketKey) {
+            @Value("${e1.telegram.market-events-key:${MARKET_EVENTS_KEY:}}") String marketKey,
+            @Value("${e1.telegram.workload-key:${TELEGRAM_WORKLOAD_KEY:}}") String workloadKey) {
         this.portfolioKey = portfolioKey;
         this.marketKey = marketKey;
+        this.workloadKey = workloadKey;
     }
 
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
-        registry.addInterceptor(requireKey(portfolioKey)).addPathPatterns("/api/events", "/api/events/payout");
+        registry.addInterceptor(requireKey(portfolioKey))
+                .addPathPatterns("/api/events", "/api/events/payout", "/api/events/bot-info");
         registry.addInterceptor(requireKey(marketKey)).addPathPatterns("/api/events/price");
     }
 
@@ -40,7 +44,11 @@ class EventWebhookSecurity implements WebMvcConfigurer {
             public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
                 var headers = request.getHeaders(SERVICE_KEY_HEADER);
                 String presentedKey = headers.hasMoreElements() ? headers.nextElement() : "";
-                if (!expectedKey.isBlank() && !portfolioKey.equals(marketKey) && !headers.hasMoreElements()
+                boolean distinctRoleKeys = !portfolioKey.equals(marketKey)
+                        && (workloadKey.isBlank() || !expectedKey.equals(workloadKey));
+                if (!expectedKey.isBlank() && distinctRoleKeys
+                        && request.getHeader(HttpHeaders.AUTHORIZATION) == null
+                        && !headers.hasMoreElements()
                         && MessageDigest.isEqual(expectedKey.getBytes(StandardCharsets.UTF_8),
                         presentedKey.getBytes(StandardCharsets.UTF_8))) {
                     return true;

@@ -1,5 +1,6 @@
 package com.mikhail.brokersync.credentials;
 
+import com.mikhail.common.broker.BrokerPortfolio;
 import com.mikhail.brokersync.tinvest.TInvestOperationsClient;
 import com.mikhail.common.broker.BrokerAcquisition;
 import org.springframework.dao.DataAccessException;
@@ -155,6 +156,14 @@ public final class BrokerCredentialVault {
         });
     }
 
+    public BrokerPortfolio readPortfolio(Scope scope, String account, TInvestOperationsClient client) {
+        if (!scope.environment().name().equals(client.environment().name()) || account == null || account.isBlank()) {
+            throw failure(Code.DENIED);
+        }
+        return withSecret(Action.PORTFOLIO, scope, scope.depositId(), account, plaintext -> client.readPortfolio(account,
+                new String(plaintext, StandardCharsets.UTF_8), () -> require(Action.PORTFOLIO, scope, scope.depositId(), account)));
+    }
+
     /** A separate, pending-connection permission; discovery does not authorize an operations run. */
     public List<String> discoverAccounts(Scope scope, UUID requestId, TInvestOperationsClient client) {
         Objects.requireNonNull(scope);
@@ -297,7 +306,7 @@ public final class BrokerCredentialVault {
     }
 
     public enum Environment { PRODUCTION, SANDBOX }
-    public enum Action { DEPOSIT, ROTATE, DISCOVER, PROBE, READ, IMPORT }
+    public enum Action { DEPOSIT, ROTATE, DISCOVER, PROBE, READ, IMPORT, PORTFOLIO }
     public enum DepositResult { STORED, ALREADY_STORED }
     public enum RotationResult { ROTATED, STALE, ALREADY_CURRENT }
     public enum Code { DENIED, INVALID_INPUT, INVALID_ENVELOPE, KEY_UNAVAILABLE, AUTHORITY_UNAVAILABLE,

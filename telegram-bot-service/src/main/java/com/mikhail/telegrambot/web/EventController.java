@@ -1,7 +1,12 @@
 package com.mikhail.telegrambot.web;
 
+import com.mikhail.telegrambot.bot.TelegramApiGateway;
+import com.mikhail.telegrambot.bot.TelegramGateway;
 import jakarta.validation.Valid;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -12,8 +17,29 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/api/events")
 public class EventController {
     private final com.mikhail.telegrambot.notification.PayoutCandidateInbox payouts;
+    private final TelegramGateway telegramGateway;
+    private final String configuredUsername;
 
-    public EventController(com.mikhail.telegrambot.notification.PayoutCandidateInbox payouts) { this.payouts=payouts; }
+    @Autowired
+    public EventController(com.mikhail.telegrambot.notification.PayoutCandidateInbox payouts,
+                           TelegramGateway telegramGateway,
+                           @Value("${telegram.bot-username:}") String configuredUsername) {
+        this.payouts = payouts;
+        this.telegramGateway = telegramGateway;
+        this.configuredUsername = TelegramApiGateway.normalizeUsername(configuredUsername);
+    }
+
+    public EventController(com.mikhail.telegrambot.notification.PayoutCandidateInbox payouts) {
+        this(payouts, null, "");
+    }
+
+    @GetMapping("/bot-info")
+    public BotInfoDto botInfo() {
+        String username = configuredUsername != null
+                ? configuredUsername
+                : (telegramGateway == null ? null : telegramGateway.botUsername().orElse(null));
+        return new BotInfoDto(username);
+    }
 
     @PostMapping("/payout")
     public ResponseEntity<DeliveryResultDto> receivePayout(@RequestBody com.mikhail.common.events.PayoutCandidateV1 candidate) {
@@ -35,4 +61,5 @@ public class EventController {
     }
 
     public record DeliveryResultDto(int delivered) {}
+    public record BotInfoDto(String username) {}
 }

@@ -100,7 +100,7 @@ def verify(work):
                                  'volumes': ['volume','ls','-q']}.items()}
 
     want(not any(resources().values()), 'project collision')
-    actual_names = {'postgres','portfolio-service','market-data-service','telegram-bot-service','frontend','fixtures'}
+    actual_names = {'postgres','market-cache','portfolio-service','market-data-service','telegram-bot-service','frontend','fixtures'}
     expected_keys = {'portfolio-service': {'TELEGRAM_FINGERPRINT_KEY','TELEGRAM_WORKLOAD_KEY','PORTFOLIO_EVENTS_KEY'},
                      'market-data-service': {'MARKET_OPERATIONS_KEY','MARKET_EVENTS_KEY'},
                      'telegram-bot-service': {'TELEGRAM_WORKLOAD_KEY','PORTFOLIO_EVENTS_KEY','MARKET_EVENTS_KEY'}}
@@ -133,7 +133,7 @@ def verify(work):
         changed = True
         up = dc('up','-d','--no-build','--pull','never', check=False)
         if up.returncode:
-            for name in ('postgres','portfolio-service','market-data-service','telegram-bot-service','frontend','fixtures'):
+            for name in ('postgres','market-cache','portfolio-service','market-data-service','telegram-bot-service','frontend','fixtures'):
                 # Keep only diagnostic type names, never a log line or property value.
                 log = dc('logs','--no-color','--tail','70',name,check=False).stdout
                 if log:
@@ -158,7 +158,7 @@ def verify(work):
             headers = {'Accept':'application/json'}
             if session and session.get('cookie'):
                 headers['Cookie'] = session['cookie']
-            if session and method in ('POST', 'PUT', 'DELETE'):
+            if session is not None and method in ('POST', 'PUT', 'DELETE'):
                 csrf = json.loads(edge('GET','/api/auth/csrf',200,session=session)[1])
                 headers['Cookie'] = session['cookie']
                 headers[csrf['headerName']] = csrf['token']
@@ -265,6 +265,9 @@ def verify(work):
                   ('GET','/market/news?tickers=PORTTEST&tickers='),('GET','/market/news?%74ickers=PORTTEST'),
                   ('POST','/market/news?tickers=PORTTEST'),('POST','/market/quotes/PORTTEST'),
                   ('GET','/actuator/health'),('GET','/market/actuator/health'),('GET','/v3/api-docs'),
+                  ('GET','/api/ledger-demo'),('GET','/broker-peer'),('GET','/credential-deposit'),
+                  ('GET','/market/instruments/SBER'),('GET','/api/telegram/ledger-accounts'),
+                  ('GET','/api/ledger-accounts/not-a-uuid'),('GET','/api/broker-connections/not-a-uuid/imports'),
                   ('POST','/api/broker/connections'),('POST','/api/broker/token'),('POST','/api/settings/broker'),
                   ('GET','/api/settings/telegram/link-code'),('PUT','/api/auth/me'),('GET','/api/telegram%2Fsettings')]
         for method, path in denied:
@@ -330,7 +333,7 @@ def verify(work):
         emit('disabled-integration', no_ops_fallback=True)
     except Exception:
         if changed:
-            for name in ('postgres','portfolio-service','market-data-service','telegram-bot-service','frontend','fixtures'):
+            for name in ('postgres','market-cache','portfolio-service','market-data-service','telegram-bot-service','frontend','fixtures'):
                 log = dc('logs','--no-color','--tail','60',name,check=False).stdout
                 states = sorted(set(re.findall(r'SQL\s*state\s*\[?(\d{5})',log,re.IGNORECASE)))
                 permissions = sorted(set(re.findall(r'permission denied for (?:table|schema|sequence) [a-z_]+',log)))

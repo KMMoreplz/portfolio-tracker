@@ -11,6 +11,7 @@ import java.util.UUID;
 import java.util.function.Function;
 
 public final class BrokerWorkload {
+    private static final tools.jackson.databind.json.JsonMapper JSON = tools.jackson.databind.json.JsonMapper.shared();
     private final BrokerPeer portfolio;
     private final ImportAcquisition imports;
     private final BrokerCredentialVault vault;
@@ -52,11 +53,13 @@ public final class BrokerWorkload {
         if (request.length == 7 && request[0].equals("stored")) return outcome(vault.stored(scope));
         if (request.length == 7 && request[0].equals("rotate")) return outcome(vault.rotateCurrent(scope) != BrokerCredentialVault.RotationResult.STALE);
         if (!((request.length == 7 && request[0].equals("discover")) || (request.length == 8 && request[0].equals("probe"))
+                || (request.length == 8 && request[0].equals("portfolio"))
                 || (request.length == 9 && request[0].equals("read-check")))) return outcome(false);
         try (var client = clients.apply(TInvestOperationsConfig.Environment.valueOf(scope.environment().name()))) {
             return switch (request[0]) {
                 case "discover" -> vault.discoverAccounts(scope, scope.depositId(), client).toArray(String[]::new);
                 case "probe" -> { vault.probeOperations(scope, null, request[7], client); yield outcome(true); }
+                case "portfolio" -> BrokerPeer.portfolioFields(JSON.writeValueAsString(vault.readPortfolio(scope, request[7], client)));
                 case "read-check" -> { vault.probeOperations(scope, UUID.fromString(request[7]), request[8], client); yield outcome(true); }
                 default -> throw new IllegalStateException("Unexpected workload operation");
             };

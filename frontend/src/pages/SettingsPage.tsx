@@ -3,10 +3,12 @@ import { ApiError, request } from '../api/client'
 import { formatDateTime } from '../api/format'
 import type { Settings } from '../api/types'
 import ErrorBanner from '../components/ErrorBanner'
+import AccountSelector from '../components/AccountSelector'
 import BrokerConnectionsCard from './BrokerConnectionsCard'
 
 /** Настройки: порог алертов на изменение цены и привязка Telegram-бота. */
 export default function SettingsPage() {
+  const demoBot = document.querySelector<HTMLMetaElement>('meta[name="portfolio-e8-demo"]')
   const [threshold, setThreshold] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -18,12 +20,15 @@ export default function SettingsPage() {
   const [codeBusy, setCodeBusy] = useState(false)
   const [codeError, setCodeError] = useState<string | null>(null)
   const [issuedCode, setIssuedCode] = useState<{ code: string; expiresAt: string | null } | null>(null)
+  const [botUsername, setBotUsername] = useState<string | null>(null)
   const [confirmation, setConfirmation] = useState('')
   const [confirming, setConfirming] = useState(false)
   const [linkConfirmed, setLinkConfirmed] = useState(false)
+  const [linkRevision, setLinkRevision] = useState(0)
 
   function apply(next: Settings) {
     setThreshold(next.priceAlertThreshold === null ? '' : String(next.priceAlertThreshold))
+    setBotUsername(next.telegramBotUsername?.trim() ? next.telegramBotUsername.trim() : null)
   }
 
   useEffect(() => {
@@ -72,6 +77,7 @@ export default function SettingsPage() {
     try {
       const next = await request<Settings>('/settings/telegram/link-code', { method: 'POST' })
       if (!next.telegramLinkCode) throw new Error('Сервер не вернул код привязки')
+      if (next.telegramBotUsername?.trim()) setBotUsername(next.telegramBotUsername.trim())
       setIssuedCode({ code: next.telegramLinkCode, expiresAt: next.telegramLinkCodeExpiresAt })
       setConfirmation('')
       setLinkConfirmed(false)
@@ -90,6 +96,7 @@ export default function SettingsPage() {
     try {
       await request<void>('/settings/telegram/confirm', { method: 'POST', body: { code: confirmation } })
       setLinkConfirmed(true)
+      setLinkRevision(value => value + 1)
       setConfirmation('')
       setIssuedCode(null)
     } catch (e) {
@@ -107,15 +114,46 @@ export default function SettingsPage() {
   return (
     <section className="page">
       <h1 className="page-title">Настройки</h1>
+      <AccountSelector compact />
 
-      <BrokerConnectionsCard />
+      <BrokerConnectionsCard demo={demoBot !== null} linkRevision={linkRevision} />
 
       <div className="card">
         <h2 className="card-title">Привязка Telegram-бота</h2>
-        <p className="muted">
-          Получите код и отправьте <code>/start КОД</code> в личном чате с ботом.
-          Затем введите здесь код подтверждения из ответа бота. На оба шага — 15 минут.
-        </p>
+        {demoBot ? <p className="muted">
+          Здесь привязка проверяется на локальной заглушке.{' '}
+          <a href={`https://t.me/${encodeURIComponent(demoBot.content)}`} target="_blank" rel="noopener noreferrer">
+            Рабочий бот @{demoBot.content}
+          </a>{' '}не подключён к этому демостенду.
+        </p> : <p className="muted">
+          Получите код и отправьте <code>/start КОД</code> (или <code>/link КОД</code>) в личном чате с ботом
+          {botUsername ? (
+            <>
+              {' '}
+              <a
+                href={`https://t.me/${encodeURIComponent(botUsername)}`}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                @{botUsername}
+              </a>
+            </>
+          ) : null}
+          . Затем введите здесь код подтверждения из ответа бота. На оба шага — 15 минут.
+        </p>}
+
+        {!demoBot && botUsername && !issuedCode && (
+          <p className="muted small">
+            Ссылка на бота:{' '}
+            <a
+              href={`https://t.me/${encodeURIComponent(botUsername)}`}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              https://t.me/{botUsername}
+            </a>
+          </p>
+        )}
 
         {issuedCode ? (
           <div className="link-code-box">
@@ -123,6 +161,23 @@ export default function SettingsPage() {
             <div className="muted small">
               Действует до {formatDateTime(issuedCode.expiresAt)}
             </div>
+            {demoBot ? <p className="muted small">Этот демо-код нельзя отправлять в рабочий Telegram.</p> : botUsername ? (
+              <p className="small">
+                <a
+                  className="btn"
+                  href={`https://t.me/${encodeURIComponent(botUsername)}?start=${encodeURIComponent(issuedCode.code)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Открыть @{botUsername} в Telegram
+                </a>
+              </p>
+            ) : (
+              <p className="muted small">
+                Если ссылка на бота не отображается, откройте вашего бота в Telegram вручную и отправьте{' '}
+                <code>/start {issuedCode.code}</code> (или убедитесь, что задан <code>TELEGRAM_BOT_TOKEN</code>).
+              </p>
+            )}
           </div>
         ) : (
           null

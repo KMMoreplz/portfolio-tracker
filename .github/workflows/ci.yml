@@ -58,7 +58,9 @@ jobs:
               'portfolio-service': (
                   'com.mikhail.portfolio.AuthApiIntegrationTest',
                   'com.mikhail.portfolio.BotAuthorizationIntegrationTest',
+                  'com.mikhail.portfolio.LedgerAccountControllerIntegrationTest',
                   'com.mikhail.portfolio.MarketDataIntegrationTest',
+                  'com.mikhail.portfolio.RebalanceApiIntegrationTest',
                   'com.mikhail.portfolio.TrackedInstrumentSnapshotIntegrationTest',
                   'com.mikhail.portfolio.events.KafkaDeliveryIntegrationTest',
                   'com.mikhail.portfolio.TrackedInstrumentsRecoveryTest',
@@ -125,6 +127,35 @@ jobs:
           lock_sha=$(sha256sum package-lock.json)
           npm ci
           npm run build
-          node --test tests/browser-session.test.mjs
+          node --test tests/*.mjs
           test -s dist/index.html
           printf '%s\n' "$lock_sha" | sha256sum -c -
+
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: corretto
+          java-version: '25'
+          overwrite-settings: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Check Docker
+        run: docker info --format '{{.OSType}} {{.ServerVersion}}'
+      - name: Build services and frontend bundle
+        run: |
+          mvn -B -pl portfolio-service,telegram-bot-service -am package -DskipTests
+          cd frontend && npm ci && npm run build
+      - name: Run browser E2E stand
+        run: |
+          python3 -m venv /tmp/e2e-venv
+          /tmp/e2e-venv/bin/pip install --quiet playwright
+          /tmp/e2e-venv/bin/playwright install chromium
+          /tmp/e2e-venv/bin/python frontend/e2e/run_e8_stand.py

@@ -32,9 +32,14 @@ public class StubPortfolioClient implements PortfolioClient {
     public final List<PortfolioInfo> portfolios = new ArrayList<>();
     public final Map<Long, PortfolioMetrics> metrics = new HashMap<>();
     public final Map<Long, DividendCalendar> calendars = new HashMap<>();
+    public final List<LedgerAccountInfo> ledgerAccounts = new ArrayList<>();
+    public final Map<java.util.UUID, LedgerAccountView> ledgerSummaries = new HashMap<>();
+    public final Map<java.util.UUID, LedgerCalendarView> ledgerCalendars = new HashMap<>();
     public BigDecimal threshold;
     public boolean tokenExpired;
     public boolean unavailable;
+    public boolean legacyMetricsForbidden;
+    public int legacyMetricCalls;
 
     /** Удобный помощник: портфель с одной позицией-тикером. */
     public void addPortfolioWithTicker(long portfolioId, String ticker) {
@@ -87,6 +92,8 @@ public class StubPortfolioClient implements PortfolioClient {
     @Override
     public Optional<PortfolioMetrics> metrics(ChatBinding binding, long portfolioId) {
         check();
+        legacyMetricCalls++;
+        if (legacyMetricsForbidden) throw new PortfolioServiceUnavailableException("legacy unavailable", null);
         return Optional.ofNullable(metrics.get(portfolioId));
     }
 
@@ -101,6 +108,24 @@ public class StubPortfolioClient implements PortfolioClient {
     public Optional<BigDecimal> priceAlertThreshold(ChatBinding binding) {
         check();
         return Optional.ofNullable(threshold);
+    }
+
+    @Override
+    public List<LedgerAccountInfo> listLedgerAccounts(ChatBinding binding) {
+        check();
+        return List.copyOf(ledgerAccounts);
+    }
+
+    @Override
+    public Optional<LedgerAccountView> ledgerSummary(ChatBinding binding, LedgerAccountInfo account) {
+        check();
+        return Optional.ofNullable(ledgerSummaries.get(account.accountId()));
+    }
+
+    @Override
+    public Optional<LedgerCalendarView> ledgerCalendar(ChatBinding binding, java.util.UUID accountId) {
+        check();
+        return Optional.ofNullable(ledgerCalendars.get(accountId));
     }
 
     private void check() {

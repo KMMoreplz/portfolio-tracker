@@ -126,11 +126,11 @@ with ThreadingHTTPServer(('127.0.0.1', 0), LocalIngress) as ingress:
             page.get_by_role('link', name='Ребалансировка').first.click()
             expect(page.get_by_role('heading', name='Ребалансировка')).to_be_visible(timeout=12_000)
 
-            selector = page.get_by_label('Журнал счёта')
+            selector = page.get_by_label('Текущий счёт')
             selector.select_option(MULTI)
             page.get_by_label('Дата оценки (Москва)').fill(EVAL_DAY)
 
-            expect(page.locator('[data-e7=blocked-reason]')).to_contain_text('target_not_configured', timeout=10_000)
+            expect(page.locator('[data-e7=blocked-reason]')).to_contain_text('Сначала сохраните целевое правило', timeout=10_000)
 
             # Save target 60/40, threshold 5.00, minAmount 1000.00 (verifies CSRF PUT -> 200)
             page.get_by_label('Акции, %').fill('60')
@@ -144,7 +144,7 @@ with ThreadingHTTPServer(('127.0.0.1', 0), LocalIngress) as ingress:
 
             # Reload and re-set date to verify persistence
             page.reload()
-            selector = page.get_by_label('Журнал счёта')
+            selector = page.get_by_label('Текущий счёт')
             selector.select_option(MULTI)
             page.get_by_label('Дата оценки (Москва)').fill(EVAL_DAY)
             expect(page.get_by_label('Акции, %')).to_have_value('60')
@@ -165,12 +165,12 @@ with ThreadingHTTPServer(('127.0.0.1', 0), LocalIngress) as ingress:
 
             # Switch to CASH_ONLY account
             selector.select_option(CASH_ONLY)
-            expect(page.locator('[data-e7=blocked-reason]')).to_contain_text('no_securities', timeout=10_000)
+            expect(page.locator('[data-e7=blocked-reason]')).to_contain_text('свободные денежные средства', timeout=10_000)
             expect(page.locator('[data-e7=free-cash]')).to_contain_text('50')
 
             # Switch to BROKER_PARTIAL account
             selector.select_option(BROKER_PARTIAL)
-            expect(page.locator('[data-e7=blocked-reason]')).to_contain_text('broker_import_partial', timeout=10_000)
+            expect(page.locator('[data-e7=blocked-reason]')).to_contain_text('Текущий состав брокера недоступен', timeout=10_000)
 
             # Responsive check at 375 px width
             page.set_viewport_size({'width': 375, 'height': 812})

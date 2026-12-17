@@ -125,12 +125,17 @@ public class RebalanceBrokerImportGuard {
         boolean hasUnresolvedDecision = jdbc.sql("""
                 SELECT EXISTS (
                     SELECT 1 FROM (
-                        SELECT DISTINCT ON (observation_id) status
-                        FROM ledger_broker_decision
-                        WHERE ledger_id = :ledger
-                        ORDER BY observation_id, decided_at DESC, id DESC
+                        SELECT DISTINCT ON (d.observation_id) d.status,
+                            EXISTS (
+                                SELECT 1 FROM ledger_broker_decision r
+                                WHERE r.resolves_gap_id = d.id
+                            ) AS gap_resolved
+                        FROM ledger_broker_decision d
+                        WHERE d.ledger_id = :ledger
+                        ORDER BY d.observation_id, d.decided_at DESC, d.id DESC
                     ) latest
                     WHERE status IN ('PARTIAL', 'CONFLICT', 'UNSUPPORTED')
+                      AND NOT gap_resolved
                 )
                 """).param("ledger", scope.ledger()).query(Boolean.class).single();
         if (hasUnresolvedDecision) {

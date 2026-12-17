@@ -15,6 +15,28 @@ map "$request_method:$uri" $web_backend {
     "~^POST:/api/broker-connections/drafts/[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}/(accounts|choose)$" portfolio_backend;
     "~^DELETE:/api/broker-connections/[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$" portfolio_backend;
     "~^POST:/api/broker-connections/[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}/(read-check|rotate-key)$" portfolio_backend;
+    "~^(GET|POST|OPTIONS):/api/broker-connections/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/imports$" portfolio_backend;
+    "~^(GET|OPTIONS):/api/broker-connections/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/portfolio$" portfolio_backend;
+    "~^(GET|OPTIONS):/api/broker-connections/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/(history|legacy-history)$" portfolio_backend;
+    "~^(GET|PUT|OPTIONS):/api/broker-connections/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/telegram$" portfolio_backend;
+    "~^(POST|OPTIONS):/api/broker-connections/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/imports/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/advance$" portfolio_backend;
+    "~^(GET|OPTIONS):/api/broker-connections/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/imports/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/observations$" portfolio_backend;
+    ~^(GET|POST|OPTIONS):/api/ledger-accounts$ portfolio_backend;
+    "~^GET:/api/ledger-accounts/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}$" portfolio_backend;
+    "~^GET:/api/ledger-accounts/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/analytics(/(xirr|history|calendar|benchmark))?$" portfolio_backend;
+    "~^(POST|OPTIONS):/api/ledger-accounts/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/analytics/recheck$" portfolio_backend;
+    "~^GET:/api/ledger-accounts/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/rebalance$" portfolio_backend;
+    "~^(GET|PUT|OPTIONS):/api/ledger-accounts/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/rebalance/target$" portfolio_backend;
+    "~^(GET|POST|OPTIONS):/api/ledger-accounts/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/operations$" portfolio_backend;
+    "~^GET:/api/ledger-accounts/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/operations/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/evidence$" portfolio_backend;
+    "~^(GET|POST|OPTIONS):/api/ledger-accounts/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/operations/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/revisions$" portfolio_backend;
+    "~^GET:/api/ledger-accounts/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/(observations|decisions)/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}$" portfolio_backend;
+    "~^GET:/api/ledger-accounts/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/cash$" portfolio_backend;
+    "~^GET:/api/ledger-accounts/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/positions/[0-9]+(/events)?$" portfolio_backend;
+    "~^(POST|OPTIONS):/api/ledger-accounts/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/positions/[0-9]+/(opening|adjustments)$" portfolio_backend;
+    "~^(POST|OPTIONS):/api/ledger-accounts/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/positions/[0-9]+/adjustments/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/cancel$" portfolio_backend;
+    "~^GET:/api/ledger-accounts/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/conflicts$" portfolio_backend;
+    "~^(POST|OPTIONS):/api/ledger-accounts/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/conflicts/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/resolve$" portfolio_backend;
     ~^(GET|POST|OPTIONS):/api/portfolios$ portfolio_backend;
     ~^(GET|PUT|DELETE|OPTIONS):/api/portfolios/[0-9]+$ portfolio_backend;
     ~^(GET|OPTIONS):/api/portfolios/[0-9]+/(metrics|value-history|dividend-calendar)$ portfolio_backend;
@@ -66,6 +88,7 @@ server {
         proxy_set_header X-Service-Key "";
         proxy_set_header X-Telegram-Chat-Id "";
         proxy_set_header X-Telegram-Grant "";
+        proxy_set_header X-Session-User "";
     }
 
     location ~ ^/(actuator|internal|swagger-ui|v3/api-docs)(/|$) { return 404; }

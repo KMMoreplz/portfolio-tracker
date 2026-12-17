@@ -52,7 +52,8 @@ test('previousTradingDateCandidate skips Saturday and Sunday', () => {
 test('labels and formatters present explicit honest statuses without synthetic fallbacks', () => {
   assert.equal(rebalanceStatusLabel('blocked'), 'Расчёт заблокирован')
   assert.equal(rebalanceStatusLabel('partial_alignment'), 'Частичное выравнивание без продаж')
-  assert.match(rebalanceReasonLabel('broker_import_partial'), /импорт/i)
+  assert.match(rebalanceReasonLabel('current_snapshot_only'), /текущему составу/i)
+  assert.match(rebalanceReasonLabel('broker_valuation_unavailable'), /нулём/i)
   assert.match(rebalanceReasonLabel('no_securities'), /свободные денежные средства/i)
   assert.match(rebalanceReasonLabel('instrument_metadata_unavailable'), /lotSize = 1/)
   assert.equal(assetClassLabel('EQUITY'), 'Акции')

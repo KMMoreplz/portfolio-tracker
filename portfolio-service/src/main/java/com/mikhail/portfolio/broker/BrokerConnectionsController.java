@@ -1,5 +1,6 @@
 package com.mikhail.portfolio.broker;
 
+import com.mikhail.common.broker.BrokerPortfolio;
 import com.mikhail.portfolio.security.SessionUser;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpSession;
@@ -70,9 +71,58 @@ public class BrokerConnectionsController {
         return ResponseEntity.noContent().cacheControl(CacheControl.noStore()).build();
     }
 
+    @GetMapping("/{account}/portfolio") ResponseEntity<BrokerPortfolio> portfolio(@AuthenticationPrincipal SessionUser user,
+            @PathVariable UUID account) {
+        return safe(found(attempt(() -> required().currentPortfolio(user.userId(), account))));
+    }
+
     @GetMapping("/{account}/imports") ResponseEntity<BrokerConnections.ImportView> importStatus(@AuthenticationPrincipal SessionUser user,
             @PathVariable UUID account) {
-        return safe(found(attempt(() -> required().ownerImport(user.userId(),account,null))));
+        return safe(found(attempt(() -> required().sourceImport(user.userId(),account))));
+    }
+
+    @GetMapping("/{account}/legacy-history") ResponseEntity<com.mikhail.portfolio.events.BrokerImportInbox.ImportedObservations> legacyHistory(
+            @AuthenticationPrincipal SessionUser user,@PathVariable UUID account,@RequestParam(defaultValue="0") int offset,
+            @RequestParam(defaultValue="25") int limit) {
+        requirePage(offset,limit);
+        return safe(found(attempt(() -> required().legacyHistory(user.userId(),account,offset,limit))));
+    }
+
+    @GetMapping("/{account}/history") ResponseEntity<?> sourceHistory(
+            @AuthenticationPrincipal SessionUser user,@PathVariable UUID account,@RequestParam(defaultValue="0") int offset,
+            @RequestParam(defaultValue="25") int limit,@RequestParam(required=false) String from,
+            @RequestParam(required=false) String to,@RequestParam(required=false) String type,
+            @RequestParam(required=false) String instrument,@RequestParam(required=false) String status,
+            @RequestParam(required=false) String month,@RequestParam(required=false) Boolean calendar,
+            @RequestParam(required=false) UUID operationId) {
+        if (month != null || Boolean.TRUE.equals(calendar)) return sourceCalendar(user, account, month);
+        requirePage(offset,limit);
+        var filter=historyFilter(from,to,type,instrument,status,operationId);
+        return safe(found(attempt(() -> required().sourceHistory(user.userId(),account,offset,limit,filter))));
+    }
+
+    private ResponseEntity<com.mikhail.portfolio.events.BrokerImportInbox.SourceCalendar> sourceCalendar(
+            @AuthenticationPrincipal SessionUser user,@PathVariable UUID account,String month) {
+        java.time.YearMonth selected=null;
+        try { if (month!=null && !month.isBlank()) selected=java.time.YearMonth.parse(month); }
+        catch (RuntimeException invalid) { throw new ResponseStatusException(HttpStatus.BAD_REQUEST); }
+        var requested=selected;
+        return safe(found(attempt(() -> required().sourceCalendar(user.userId(),account,requested))));
+    }
+
+    private static com.mikhail.portfolio.events.BrokerImportInbox.HistoryFilter historyFilter(
+            String from,String to,String type,String instrument,String status,UUID operationId) {
+        try {
+            var zone=com.mikhail.common.marketdata.MarketCalendar.MOSCOW;
+            var start=from==null || from.isBlank() ? null : java.time.LocalDate.parse(from).atStartOfDay(zone).toInstant();
+            var end=to==null || to.isBlank() ? null : java.time.LocalDate.parse(to).plusDays(1).atStartOfDay(zone).toInstant();
+            if (start!=null && end!=null && !start.isBefore(end) || type!=null && !type.matches("[A-Z0-9_]{1,100}")
+                    || status!=null && !status.matches("[A-Z0-9_]{1,100}")
+                    || instrument!=null && (instrument.isBlank() || instrument.length()>128)) throw new IllegalArgumentException();
+            return new com.mikhail.portfolio.events.BrokerImportInbox.HistoryFilter(start,end,
+                    type==null || type.isBlank() ? null : type,instrument==null || instrument.isBlank() ? null : instrument.trim(),
+                    status==null || status.isBlank() ? null : status,operationId);
+        } catch (RuntimeException invalid) { throw new ResponseStatusException(HttpStatus.BAD_REQUEST); }
     }
 
     @PostMapping("/{account}/imports") ResponseEntity<BrokerConnections.ImportView> startImport(@AuthenticationPrincipal SessionUser user,
@@ -83,7 +133,7 @@ public class BrokerConnectionsController {
             if (!from.isBefore(to)) throw new IllegalArgumentException();
             query=new com.mikhail.common.broker.BrokerAcquisition.Query(from,to,100,null,null,null,false,false,false);
         } catch (RuntimeException invalid) { throw new ResponseStatusException(HttpStatus.BAD_REQUEST); }
-        return safe(found(attempt(() -> required().requestOwnerImport(user.userId(),account,query))));
+        return safe(found(attempt(() -> required().requestOwnerImport(user.userId(),account,query,request.selection()))));
     }
 
     @PostMapping("/{account}/imports/{run}/advance") ResponseEntity<BrokerConnections.ImportView> advanceImport(@AuthenticationPrincipal SessionUser user,
@@ -91,9 +141,17 @@ public class BrokerConnectionsController {
         return safe(found(attempt(() -> required().advanceOwnerImport(user.userId(),account,run))));
     }
 
-    @PostMapping("/{account}/imports/{run}/reconcile") ResponseEntity<BrokerConnections.ImportView> reconcileImport(@AuthenticationPrincipal SessionUser user,
-            @PathVariable UUID account,@PathVariable UUID run) {
-        return safe(found(attempt(() -> required().reconcileImport(user.userId(),account,run))));
+
+    @GetMapping("/{account}/imports/{run}/observations")
+    ResponseEntity<com.mikhail.portfolio.events.BrokerImportInbox.ImportedObservations> observations(@AuthenticationPrincipal SessionUser user,
+            @PathVariable UUID account, @PathVariable UUID run, @RequestParam(defaultValue="0") int offset,
+            @RequestParam(defaultValue="25") int limit) {
+        requirePage(offset,limit);
+        return safe(found(attempt(() -> required().importedObservations(user.userId(),account,run,offset,limit))));
+    }
+
+    private static void requirePage(int offset,int limit) {
+        if (offset<0 || limit<1 || limit>100) throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
     }
 
     private BrokerConnections required() {
@@ -118,7 +176,7 @@ public class BrokerConnectionsController {
         catch (RuntimeException unavailable) { throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE); }
     }
     private static <T> ResponseEntity<T> safe(T value) { return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(value); }
-    record ImportStart(String from,String to) {}
+    record ImportStart(String from,String to,UUID selection) {}
     record Start(String environment, UUID accountId) {}
     record Choose(String externalRef) {}
 }

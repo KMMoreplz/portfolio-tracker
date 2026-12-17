@@ -113,6 +113,47 @@ class CommandHandlerTest {
     }
 
     @Test
+    void portfolio_prefersLedgerToLegacy() {
+        bindDefault();
+        portfolioClient.addPortfolioWithTicker(999L, "LEGACY");
+        portfolioClient.legacyMetricsForbidden = true;
+        var id = java.util.UUID.fromString("11111111-1111-4111-8111-111111111111");
+        var account = new com.mikhail.telegrambot.portfolio.PortfolioClient.LedgerAccountInfo(id, "MANUAL", null, 0, null, null);
+        portfolioClient.ledgerAccounts.add(account);
+        portfolioClient.ledgerSummaries.put(id, new com.mikhail.telegrambot.portfolio.PortfolioClient.LedgerAccountView(
+                account, "confirmed", "RUB", List.of(), null, null, java.util.Map.of(), java.util.Map.of(), 0));
+        assertThat(commandHandler.handle(new BotUpdate(1L, 100L, "/portfolio")))
+                .contains("Ручной счёт").doesNotContain("LEGACY").doesNotContain("Стоимость: 1000");
+        assertThat(portfolioClient.legacyMetricCalls).isZero();
+    }
+
+    @Test
+    void portfolio_manualRowsAndUnavailableBrokerRemainSeparateAndBounded() {
+        bindDefault();
+        var a = new com.mikhail.telegrambot.portfolio.PortfolioClient.LedgerAccountInfo(
+                java.util.UUID.fromString("11111111-1111-4111-8111-111111111111"), "MANUAL", null, 0, null, null);
+        var b = new com.mikhail.telegrambot.portfolio.PortfolioClient.LedgerAccountInfo(
+                java.util.UUID.fromString("22222222-2222-4222-8222-222222222222"), "MANUAL", null, 0, null, null);
+        var broker = new com.mikhail.telegrambot.portfolio.PortfolioClient.LedgerAccountInfo(
+                java.util.UUID.fromString("33333333-3333-4333-8333-333333333333"), "BROKER", null, 0, null, null, true);
+        portfolioClient.ledgerAccounts.addAll(List.of(a, b, broker));
+        var positions = new java.util.ArrayList<com.mikhail.telegrambot.portfolio.PortfolioClient.LedgerPosition>();
+        positions.add(new com.mikhail.telegrambot.portfolio.PortfolioClient.LedgerPosition("SBER", new BigDecimal("2")));
+        positions.add(new com.mikhail.telegrambot.portfolio.PortfolioClient.LedgerPosition("FUND", new BigDecimal("0.125")));
+        portfolioClient.ledgerSummaries.put(a.accountId(), new com.mikhail.telegrambot.portfolio.PortfolioClient.LedgerAccountView(
+                a, "confirmed", "RUB", List.of(), null, null, java.util.Map.of("RUB", "10"), java.util.Map.of(), 2, positions));
+        portfolioClient.ledgerSummaries.put(b.accountId(), new com.mikhail.telegrambot.portfolio.PortfolioClient.LedgerAccountView(
+                b, "confirmed", "RUB", List.of(), null, null, java.util.Map.of(), java.util.Map.of(), 0, List.of()));
+        String reply = commandHandler.handle(new BotUpdate(1L, 100L, "/portfolio"));
+        assertThat(reply).contains("• SBER — 2", "• FUND — 0.125", "10 RUB", "Открытых позиций нет.",
+                "состав недоступен в Telegram").doesNotContain("null");
+        for (int i = 0; i < 200; i++) positions.add(new com.mikhail.telegrambot.portfolio.PortfolioClient.LedgerPosition("ITEM" + i, BigDecimal.ONE));
+        String longReply = commandHandler.handle(new BotUpdate(2L, 100L, "/portfolio"));
+        assertThat(longReply.length()).isLessThanOrEqualTo(4000);
+        assertThat(longReply).contains("Продолжение на сайте.");
+    }
+
+    @Test
     void portfolio_showsTotalValueProfitAndTopPositions() {
         bindDefault();
         portfolioClient.portfolios.clear();
@@ -229,6 +270,39 @@ class CommandHandlerTest {
         String reply = commandHandler.handle(new BotUpdate(1L, 100L, "/unlink"));
         assertThat(reply).contains("временно недоступен");
         assertThat(bindingService.find(100L)).isPresent();
+    }
+
+    @Test
+    void linkAliasAndLedgerCommandsRenderLedgerSummaryAndConflicts() {
+        portfolioClient.challenge = new com.mikhail.telegrambot.portfolio.PortfolioClient.PendingLink(
+                "654321", java.time.OffsetDateTime.now().plusMinutes(15));
+        assertThat(commandHandler.handle(new BotUpdate(1L, 100L, "/link 123456"))).contains("654321");
+        portfolioClient.linkResult = new LinkResult(7L, "user@example.com", "jwt-token", 2592000, null);
+        commandHandler.completeConfirmedLinks();
+
+        java.util.UUID accId = java.util.UUID.randomUUID();
+        var accInfo = new com.mikhail.telegrambot.portfolio.PortfolioClient.LedgerAccountInfo(
+                accId, "BROKER", java.time.LocalDate.of(2026, 2, 1), 2, "partial", "partial");
+        portfolioClient.ledgerAccounts.add(accInfo);
+        portfolioClient.ledgerSummaries.put(accId, new com.mikhail.telegrambot.portfolio.PortfolioClient.LedgerAccountView(
+                accInfo, "partial", "RUB", java.util.List.of("account_history_unconfirmed"),
+                null, null, java.util.Map.of("RUB", "5000"), java.util.Map.of(), 1));
+        portfolioClient.ledgerCalendars.put(accId, new com.mikhail.telegrambot.portfolio.PortfolioClient.LedgerCalendarView(
+                accId, "partial_history", true, java.util.List.of(
+                        new com.mikhail.telegrambot.portfolio.PortfolioClient.LedgerDividendEvent(
+                                "CONFIRMED", "SBER", java.time.LocalDate.of(2026, 2, 10),
+                                new java.math.BigDecimal("250"), "RUB", "DIVIDEND"))));
+
+        String portfolioReply = commandHandler.handle(new BotUpdate(2L, 100L, "/portfolio"));
+        assertThat(portfolioReply)
+                .contains("Брокерский состав недоступен в Telegram")
+                .doesNotContain("5000 RUB");
+
+        String dividendsReply = commandHandler.handle(new BotUpdate(3L, 100L, "/dividends"));
+        assertThat(dividendsReply)
+                .contains("Выплаты по счетам журнала")
+                .contains("SBER")
+                .contains("250 RUB");
     }
 
     private void bindDefault() {

@@ -1,7 +1,10 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { Link, useSearchParams } from 'react-router-dom'
+import { Link } from 'react-router-dom'
 import { ApiError, request } from '../api/client'
-import type { LedgerAccount } from '../api/ledgerAnalytics'
+import { onBrokerConnectionsChanged } from '../api/brokerConnections'
+import { moscowDateTimeText } from '../api/decimal'
+import AccountSelector from '../components/AccountSelector'
+import { useSelectedLedger } from '../SelectedLedger'
 import {
   assetClassLabel,
   formatPercent,
@@ -19,9 +22,6 @@ import {
   type RebalanceTargetView,
 } from '../api/rebalance'
 
-const accountLabel = (account: LedgerAccount) =>
-  `${account.mode === 'MANUAL' ? 'Ручной' : 'Брокерский'} · ${account.accountId.slice(0, 8)}`
-
 function statusBadgeClass(status: RebalanceEvaluation['status']): string {
   switch (status) {
     case 'blocked':
@@ -37,13 +37,8 @@ function statusBadgeClass(status: RebalanceEvaluation['status']): string {
 }
 
 export default function RebalancePage() {
-  const [searchParams, setSearchParams] = useSearchParams()
   const todayMoscow = moscowTodayIso()
-
-  const [accounts, setAccounts] = useState<LedgerAccount[]>([])
-  const [accountsLoaded, setAccountsLoaded] = useState(false)
-  const [accountsError, setAccountsError] = useState('')
-  const [accountId, setAccountId] = useState('')
+  const { accounts, selected: accountId, selectedAccount, sourceKey, loaded: accountsLoaded, error: accountsError } = useSelectedLedger()
 
   const [equityInput, setEquityInput] = useState('60')
   const [bondInput, setBondInput] = useState('40')
@@ -65,29 +60,10 @@ export default function RebalancePage() {
   const [evalError, setEvalError] = useState('')
   const [reloadNonce, setReloadNonce] = useState(0)
 
-  useEffect(() => {
-    const abort = new AbortController()
-    request<LedgerAccount[]>('/ledger-accounts', { signal: abort.signal })
-      .then(list => {
-        if (abort.signal.aborted) return
-        setAccounts(list)
-        setAccountsLoaded(true)
-        const requested = searchParams.get('accountId')
-        const matched = requested && list.some(item => item.accountId === requested)
-        setAccountId(matched ? requested : (list[0]?.accountId ?? ''))
-      })
-      .catch(() => {
-        if (!abort.signal.aborted) {
-          setAccountsError('Не удалось загрузить список журналов счетов.')
-          setAccountsLoaded(true)
-        }
-      })
-    return () => abort.abort()
-  }, [])
+  useEffect(() => onBrokerConnectionsChanged(() => setReloadNonce(n => n + 1)), [])
 
   useEffect(() => {
-    if (!accountId) return
-    setTargetConfigured(null)
+    if (!accountId) { setTargetConfigured(null); return }
     setTargetSaveMsg('')
     setTargetError('')
     const abort = new AbortController()
@@ -113,10 +89,10 @@ export default function RebalancePage() {
         setTargetError(error instanceof ApiError ? error.message : 'Не удалось загрузить правило ребалансировки.')
       })
     return () => abort.abort()
-  }, [accountId])
+  }, [accountId, sourceKey])
 
   useEffect(() => {
-    if (!accountId) return
+    if (!accountId) { setEvaluation(null); setEvalLoading(false); return }
     setEvaluation(null)
     setEvalError('')
     setEvalLoading(true)
@@ -137,12 +113,7 @@ export default function RebalancePage() {
         setEvalLoading(false)
       })
     return () => abort.abort()
-  }, [accountId, mode, asOf, budgetRub, ticker, isin, reloadNonce])
-
-  function selectAccount(nextId: string) {
-    setAccountId(nextId)
-    setSearchParams({ accountId: nextId }, { replace: true })
-  }
+  }, [accountId, sourceKey, mode, asOf, budgetRub, ticker, isin, reloadNonce])
 
   function handleEquityChange(value: string) {
     setEquityInput(value)
@@ -226,25 +197,8 @@ export default function RebalancePage() {
             Расчёт целевой структуры по классам активов в базовой валюте RUB (ИИС/брокерские и ручные журналы счетов).
           </p>
         </div>
-        {accounts.length > 0 && (
-          <div className="page-actions">
-            <label className="portfolio-select">
-              Счёт:{' '}
-              <select
-                aria-label="Журнал счёта"
-                value={accountId}
-                onChange={e => selectAccount(e.target.value)}
-              >
-                {accounts.map(acc => (
-                  <option key={acc.accountId} value={acc.accountId}>
-                    {accountLabel(acc)}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </div>
-        )}
       </div>
+      <AccountSelector />
 
       {accountsError && (
         <div className="error-banner" role="alert">
@@ -259,9 +213,14 @@ export default function RebalancePage() {
             <p className="empty-state-hint">
               Откройте счёт в журнале на дашборде или в настройках, чтобы задать правила ребалансировки.
             </p>
-            <Link className="btn btn-primary" to="/">
-              Перейти на дашборд
-            </Link>
+            <div className="page-actions">
+              <Link className="btn btn-primary" to="/accounts">
+                Перейти к счетам и журналу
+              </Link>
+              <Link className="btn" to="/">
+                Перейти на дашборд
+              </Link>
+            </div>
           </div>
         </section>
       )}
@@ -432,7 +391,7 @@ export default function RebalancePage() {
                   <span className="small muted">Позиции счёта:</span>
                   {evaluation.holdings.map(h => (
                     <button
-                      key={`${h.instrumentId}-${h.ticker}`}
+                      key={`${h.sourceInstrumentId ?? h.instrumentId}-${h.ticker}`}
                       type="button"
                       className="btn btn-small"
                       onClick={() => pickHeldInstrument(h.ticker, h.isin)}
@@ -473,6 +432,7 @@ export default function RebalancePage() {
 
       {evaluation && (
         <>
+          {selectedAccount?.mode === 'BROKER' && <p className="muted">Расчёт по текущему составу брокера{evaluation.snapshotAt ? ` на ${moscowDateTimeText(evaluation.snapshotAt)}` : ''}. Он не зависит от запусков загрузки истории.</p>}
           <section className="stats-grid" aria-label="Сводка оценки">
             <div className="stat-card">
               <div className="stat-label">Статус</div>
@@ -483,12 +443,13 @@ export default function RebalancePage() {
               </div>
             </div>
             <div className="stat-card">
-              <div className="stat-label">Ценные бумаги (100% долей)</div>
+              <div className="stat-label">{evaluation.accountMode === 'BROKER' ? 'Ценные бумаги' : 'Ценные бумаги (100% долей)'}</div>
               <div className="stat-value" data-e7="securities-value">
                 {formatRub(evaluation.securitiesValueRub)}
               </div>
               <div className="small muted">
                 Акции: {formatRub(evaluation.equityValueRub)} · Облигации: {formatRub(evaluation.bondValueRub)}
+                {evaluation.accountMode === 'BROKER' && evaluation.fundsValueRub != null && <> · Фонды: {formatRub(evaluation.fundsValueRub)}</>}
               </div>
             </div>
             <div className="stat-card">
@@ -517,8 +478,10 @@ export default function RebalancePage() {
             <section className="card" aria-label="Причина блокировки">
               <div className="error-banner" data-e7="blocked-reason">
                 <div>
-                  <strong>Расчёт заблокирован ({evaluation.reason}):</strong>{' '}
-                  {rebalanceReasonLabel(evaluation.reason)}
+                  <strong>Расчёт заблокирован:</strong>{' '}
+                  {evaluation.accountMode === 'BROKER' && evaluation.reason === 'unknown_asset_class'
+                    ? 'В составе есть инструменты неподтверждённого класса. Источники не сообщают состав активов фондов, поэтому доли и рекомендации для всего счёта не рассчитаны.'
+                    : rebalanceReasonLabel(evaluation.reason)}
                 </div>
                 {evaluation.reason === 'missing_close' && (
                   <button
@@ -655,7 +618,7 @@ export default function RebalancePage() {
 
           {evaluation.holdings.length > 0 && (
             <section className="card" aria-label="Позиции на дату оценки">
-              <h2 className="card-title">Позиции счёта на {evaluation.asOf}</h2>
+              <h2 className="card-title">{selectedAccount?.mode === 'BROKER' ? 'Текущие позиции брокера' : `Позиции счёта на ${evaluation.asOf}`}</h2>
               <div className="table-wrap">
                 <table className="data-table">
                   <thead>
@@ -670,7 +633,7 @@ export default function RebalancePage() {
                   </thead>
                   <tbody>
                     {evaluation.holdings.map(h => (
-                      <tr key={`${h.instrumentId}-${h.ticker}`}>
+                      <tr key={`${h.instrumentId ?? h.sourceInstrumentId ?? 'local'}-${h.ticker}`}>
                         <td>
                           <Link className="ticker-link" to={`/security/${encodeURIComponent(h.ticker)}`}>
                             {h.ticker}

@@ -35,9 +35,26 @@ public final class RebalanceRuleEngine {
             LedgerValuation.DayBreakdown breakdown,
             Function<List<RebalanceEvaluation.ClassRecommendation>, RebalanceEvaluation.InstrumentLotEstimate> lotEstimator
     ) {
+        return evaluate(accountId, accountMode, asOf, mode, explicitBudgetRub, target, breakdown, lotEstimator, null);
+    }
+
+    static RebalanceEvaluation evaluateBroker(UUID accountId, String accountMode, LocalDate asOf, RebalanceMode mode,
+                                              BigDecimal budget, RebalanceTargetView target,
+                                              BrokerRebalancePortfolio.Result snapshot) {
+        return evaluate(accountId, accountMode, asOf, mode, budget, target, snapshot.breakdown(), null, snapshot.totals())
+                .withBrokerSnapshot(snapshot.receivedAt(), scale2Nullable(snapshot.totals().funds()));
+    }
+
+    private static RebalanceEvaluation evaluate(
+            UUID accountId, String accountMode, LocalDate asOf, RebalanceMode mode, BigDecimal explicitBudgetRub,
+            RebalanceTargetView target, LedgerValuation.DayBreakdown breakdown,
+            Function<List<RebalanceEvaluation.ClassRecommendation>, RebalanceEvaluation.InstrumentLotEstimate> lotEstimator,
+            BrokerRebalancePortfolio.Totals brokerTotals
+    ) {
         List<RebalanceEvaluation.HoldingItem> holdingItems = breakdown.holdings().stream()
                 .map(h -> new RebalanceEvaluation.HoldingItem(
                         h.instrumentId(),
+                        h.sourceInstrumentId(),
                         h.ticker(),
                         h.isin(),
                         h.assetClass(),
@@ -47,12 +64,20 @@ public final class RebalanceRuleEngine {
                 .toList();
 
         if (breakdown.gapReason() != null) {
+            if (brokerTotals != null) {
+                return blockedWithTotals(accountId, accountMode, asOf, mode, breakdown.gapReason(), target,
+                        scale2Nullable(brokerTotals.equity()), scale2Nullable(brokerTotals.bond()),
+                        scale2Nullable(brokerTotals.securities()), scale2Nullable(breakdown.freeCashRub()),
+                        scale2Nullable(brokerTotals.account()), holdingItems);
+            }
             boolean cashOnly = "no_securities".equals(breakdown.gapReason());
             BigDecimal freeCash = breakdown.freeCashRub() == null ? null : scale2(breakdown.freeCashRub());
-            BigDecimal equity = cashOnly ? ZERO_2 : null;
-            BigDecimal bond = cashOnly ? ZERO_2 : null;
-            BigDecimal securities = cashOnly ? ZERO_2 : null;
-            BigDecimal total = cashOnly ? freeCash : null;
+            BigDecimal equity = knownClassTotal(breakdown.holdings(), AssetClass.EQUITY);
+            BigDecimal bond = knownClassTotal(breakdown.holdings(), AssetClass.BOND);
+            boolean completeSecurities = !breakdown.holdings().isEmpty() && breakdown.holdings().stream()
+                    .allMatch(h -> h.assetClass() != AssetClass.UNKNOWN && h.valueRub() != null);
+            BigDecimal securities = completeSecurities ? scale2(equity.add(bond)) : cashOnly ? ZERO_2 : null;
+            BigDecimal total = securities != null && freeCash != null ? securities.add(freeCash) : cashOnly ? freeCash : null;
             List<String> warnings = cashOnly
                     ? List.of("На счёте есть только свободные денежные средства без открытых позиций; доли классов активов не определены.")
                     : List.of();
@@ -66,15 +91,21 @@ public final class RebalanceRuleEngine {
 
         BigDecimal equityRaw = BigDecimal.ZERO;
         BigDecimal bondRaw = BigDecimal.ZERO;
-        for (var holding : breakdown.holdings()) {
-            if (holding.assetClass() == AssetClass.EQUITY) {
-                equityRaw = equityRaw.add(holding.valueRub());
-            } else if (holding.assetClass() == AssetClass.BOND) {
-                bondRaw = bondRaw.add(holding.valueRub());
-            } else {
-                return blockedWithTotals(accountId, accountMode, asOf, mode, "unknown_asset_class", target,
-                        null, null, null, scale2Nullable(breakdown.freeCashRub()), null, holdingItems);
+        if (brokerTotals != null) {
+            equityRaw = brokerTotals.equity();
+            bondRaw = brokerTotals.bond();
+        } else {
+            for (var holding : breakdown.holdings()) {
+                if (holding.assetClass() == AssetClass.EQUITY) {
+                    equityRaw = equityRaw.add(holding.valueRub());
+                } else if (holding.assetClass() == AssetClass.BOND) {
+                    bondRaw = bondRaw.add(holding.valueRub());
+                } else {
+                    return blockedWithTotals(accountId, accountMode, asOf, mode, "unknown_asset_class", target,
+                            null, null, null, scale2Nullable(breakdown.freeCashRub()), null, holdingItems);
+                }
             }
+
         }
 
         BigDecimal securitiesRaw = equityRaw.add(bondRaw);
@@ -83,12 +114,12 @@ public final class RebalanceRuleEngine {
         BigDecimal equity2 = scale2(equityRaw);
         BigDecimal bond2 = scale2(bondRaw);
         BigDecimal securities2 = equity2.add(bond2);
-        BigDecimal totalAccount2 = securities2.add(freeCash2);
+        BigDecimal totalAccount2 = brokerTotals == null ? securities2.add(freeCash2) : scale2Nullable(brokerTotals.account());
 
         if (securitiesRaw.signum() <= 0) {
             String reason = freeCashRaw.signum() > 0 ? "no_securities" : "empty_portfolio";
             return blockedWithTotals(accountId, accountMode, asOf, mode, reason, target,
-                    ZERO_2, ZERO_2, ZERO_2, freeCash2, freeCash2, holdingItems);
+                    ZERO_2, ZERO_2, ZERO_2, freeCash2, brokerTotals == null ? freeCash2 : totalAccount2, holdingItems);
         }
 
         if (target == null || !target.configured() || target.equityPercent() == null || target.bondPercent() == null) {
@@ -310,6 +341,13 @@ public final class RebalanceRuleEngine {
                 equity, bond, securities, freeCash, total,
                 null, false, false, false, false, null,
                 List.of(), List.of(), holdingItems, null, List.of());
+    }
+
+    private static BigDecimal knownClassTotal(List<LedgerValuation.HoldingBreakdown> holdings, AssetClass assetClass) {
+        var rows = holdings.stream().filter(h -> h.assetClass() == assetClass).toList();
+        if (rows.stream().anyMatch(h -> h.valueRub() == null)) return null;
+        return scale2(rows.stream().map(LedgerValuation.HoldingBreakdown::valueRub)
+                .reduce(BigDecimal.ZERO, BigDecimal::add));
     }
 
     private static BigDecimal computeExtraBudgetForExactTarget(

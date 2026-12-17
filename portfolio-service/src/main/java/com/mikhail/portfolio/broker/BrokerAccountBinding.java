@@ -78,6 +78,11 @@ public final class BrokerAccountBinding {
         return Result.BOUND;
     }
 
+    boolean hasLedger(long owner, Environment environment, UUID accountId) {
+        return scoped("SELECT EXISTS (SELECT 1 " + LEDGERS + " AND a.id=:account)", owner, environment)
+                .param("account", accountId).query(Boolean.class).single();
+    }
+
     private boolean refConflicts(long owner, Environment environment, String ref, UUID permittedLedger) {
         var sql = "SELECT EXISTS (SELECT 1 " + LEDGERS + """
                 AND EXISTS (SELECT 1 FROM ledger_broker_account_ref r WHERE r.ledger_id=l.id AND r.external_account_ref=:ref)

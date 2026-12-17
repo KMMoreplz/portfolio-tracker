@@ -1,5 +1,6 @@
 package com.mikhail.telegrambot.portfolio;
 
+import com.mikhail.common.broker.BrokerPortfolio;
 import com.mikhail.telegrambot.db.ChatBinding;
 import com.mikhail.telegrambot.error.PortfolioServiceUnavailableException;
 import org.springframework.http.MediaType;
@@ -20,9 +21,11 @@ import java.time.Duration;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 
 /**
  * REST-клиент portfolio-service: привязка по коду, метрики портфелей,
@@ -141,6 +144,10 @@ public class RestPortfolioClient implements PortfolioClient {
             var response = restClient.post().uri("/api/telegram/unlink")
                     .headers(h -> grantHeaders(h, binding)).retrieve().toBodilessEntity();
             if (response.getStatusCode().value() != 204) throw unavailable();
+        } catch (TokenExpiredException e) {
+            throw e;
+        } catch (HttpClientErrorException.Unauthorized | HttpClientErrorException.Forbidden e) {
+            throw new TokenExpiredException();
         } catch (RuntimeException e) {
             throw unavailable();
         }
@@ -228,6 +235,88 @@ public class RestPortfolioClient implements PortfolioClient {
         return Optional.ofNullable(nullableDecimal(node, "priceAlertThreshold"));
     }
 
+    @Override
+    public List<LedgerAccountInfo> listLedgerAccounts(ChatBinding binding) {
+        JsonNode array = parseArray(get("/api/telegram/ledger-accounts", binding), "/api/telegram/ledger-accounts");
+        List<LedgerAccountInfo> accounts = new ArrayList<>();
+        for (JsonNode node : array) {
+            accounts.add(new LedgerAccountInfo(
+                    UUID.fromString(node.path("accountId").asText()),
+                    node.path("mode").asText(),
+                    localDate(node, "firstFactDay"),
+                    node.path("openConflictsCount").asInt(0),
+                    nullableText(node, "brokerImportStatus"),
+                    nullableText(node, "brokerReconciliationStatus"),node.path("brokerShared").asBoolean(false)));
+        }
+        return accounts;
+    }
+
+    @Override
+    public Optional<LedgerAccountView> ledgerSummary(ChatBinding binding, LedgerAccountInfo account) {
+        JsonNode node = objectMapper.readTree(
+                get("/api/telegram/ledger-accounts/" + account.accountId() + "/summary", binding));
+        List<String> reasons = new ArrayList<>();
+        for (JsonNode r : node.path("reasons")) {
+            if (r.isTextual()) reasons.add(r.asText());
+        }
+        List<LedgerPosition> positions = new ArrayList<>();
+        for (JsonNode position : node.path("positions")) {
+            positions.add(new LedgerPosition(nullableText(position, "ticker"), nullableDecimal(position, "quantity")));
+        }
+        return Optional.of(new LedgerAccountView(
+                account,
+                node.path("status").asText(),
+                node.path("currency").asText("RUB"),
+                reasons,
+                nullableDecimal(node, "realizedPnl"),
+                nullableDecimal(node, "unrealizedPnl"),
+                moneyMap(node.path("cash")),
+                moneyMap(node.path("payoutCredits")),
+                node.path("positions").size(), List.copyOf(positions)));
+    }
+
+    @Override
+    public Optional<BrokerPortfolio> brokerPortfolio(ChatBinding binding, UUID accountId) {
+        var uri = "/api/telegram/ledger-accounts/" + accountId + "/broker-portfolio";
+        try {
+            var snapshot = objectMapper.readValue(get(uri, binding), BrokerPortfolio.class);
+            if (snapshot == null) throw unavailable();
+            return Optional.of(snapshot);
+        } catch (tools.jackson.core.JacksonException invalid) {
+            throw unavailable();
+        }
+    }
+
+    @Override
+    public Optional<LedgerCalendarView> ledgerCalendar(ChatBinding binding, UUID accountId) {
+        JsonNode node = objectMapper.readTree(
+                get("/api/telegram/ledger-accounts/" + accountId + "/calendar", binding));
+        List<LedgerDividendEvent> events = new ArrayList<>();
+        for (JsonNode item : node.path("facts")) {
+            events.add(new LedgerDividendEvent(
+                    "CONFIRMED",
+                    nullableText(item, "instrumentTicker"),
+                    localDate(item, "cashDate"),
+                    nullableDecimal(item, "amount"),
+                    nullableText(item, "currency"),
+                    nullableText(item, "cashType")));
+        }
+        for (JsonNode item : node.path("announcements")) {
+            events.add(new LedgerDividendEvent(
+                    "ANNOUNCED",
+                    nullableText(item, "ticker"),
+                    localDate(item, "paymentDate"),
+                    nullableDecimal(item, "amountPerShare"),
+                    nullableText(item, "currency"),
+                    nullableText(item, "kind")));
+        }
+        return Optional.of(new LedgerCalendarView(
+                accountId,
+                node.path("status").asText(),
+                node.path("announcementsAvailable").asBoolean(false),
+                events));
+    }
+
     private String get(String uri, ChatBinding binding) {
         try {
             requireWorkload();
@@ -261,7 +350,23 @@ public class RestPortfolioClient implements PortfolioClient {
 
     private static BigDecimal nullableDecimal(JsonNode node, String field) {
         JsonNode value = node.path(field);
-        return value.isNumber() ? value.decimalValue() : null;
+        if (value.isNumber()) return value.decimalValue();
+        if (value.isTextual() && !value.asText().isBlank()) {
+            try { return new BigDecimal(value.asText()); } catch (NumberFormatException ignored) { return null; }
+        }
+        return null;
+    }
+
+    private static String nullableText(JsonNode node, String field) {
+        JsonNode value = node.path(field);
+        return value.isTextual() && !value.asText().isBlank() ? value.asText() : null;
+    }
+
+    private static Map<String, String> moneyMap(JsonNode node) {
+        if (!node.isObject()) return Map.of();
+        Map<String, String> result = new LinkedHashMap<>();
+        node.properties().forEach(entry -> result.put(entry.getKey(), entry.getValue().asText()));
+        return result;
     }
 
     private static LocalDate localDate(JsonNode node, String field) {

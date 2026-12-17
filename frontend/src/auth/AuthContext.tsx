@@ -26,8 +26,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const controller = new AbortController()
-    // One-way cleanup of credentials left by older builds; never read or send them.
-    try { localStorage.removeItem('pt.token') } catch { /* Storage is optional. */ }
     restoreBrowserSession(controller.signal)
       .then((authenticated) => authenticated ? request<AuthUser>('/auth/me', { signal: controller.signal }) : null)
       .then((me) => {

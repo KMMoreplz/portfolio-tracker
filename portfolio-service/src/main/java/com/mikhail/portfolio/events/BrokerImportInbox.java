@@ -158,8 +158,12 @@ public class BrokerImportInbox {
         return Boolean.TRUE.equals(tx.execute(status -> {
             if (!authorize(command.scope().ownerId(),command.scope().accountId(),command.runId(),command.attempt(),
                     command.digest(),BrokerAcquisition.MODE,true)) return false;
-            jdbc.sql("INSERT INTO broker_import_job(run_id,account_id) VALUES (:run,:account) ON CONFLICT DO NOTHING")
-                    .param("run",command.runId()).param("account",command.scope().accountId()).update();
+            jdbc.sql("""
+                    INSERT INTO broker_import_job(run_id,account_id,source_environment,source_ref)
+                    VALUES (:run,:account,:environment,:ref) ON CONFLICT DO NOTHING
+                    """).param("run",command.runId()).param("account",command.scope().accountId())
+                    .param("environment",command.sourceOnly() ? command.scope().environment() : null)
+                    .param("ref",command.sourceOnly() ? command.externalRef() : null).update();
             return true;
         }));
     }
@@ -170,6 +174,15 @@ public class BrokerImportInbox {
     }
 
     public Optional<OwnerRun> ownerRun(long owner,UUID account,UUID run) {
+        return ownerRun(owner,account,run,null,null,false);
+    }
+
+    public Optional<OwnerRun> sourceRun(long owner,UUID account,UUID run,String environment,String ref) {
+        return ownerRun(owner,account,run,environment,ref,true);
+    }
+
+
+    private Optional<OwnerRun> ownerRun(long owner,UUID account,UUID run,String environment,String ref,boolean filterSource) {
         return jdbc.sql("""
                 SELECT j.run_id,j.source_step,j.reviewed_through,j.reviewed_pending,j.reviewed_conflicts,j.retry_count,j.retry_at>clock_timestamp(),
                        p.received,p.observed,applied.c,CASE WHEN r.terminal_payload IS NULL THEN NULL
@@ -181,15 +194,18 @@ public class BrokerImportInbox {
                     FROM broker_import_page p WHERE p.run_id=j.run_id) p
                 CROSS JOIN LATERAL (SELECT count(*) c FROM broker_import_application f WHERE f.run_id=j.run_id) applied
                 WHERE j.account_id=:account AND a.owner_id=:owner AND (CAST(:run AS uuid) IS NULL OR j.run_id=:run)
+                  AND (NOT :filterSource OR (j.source_environment IS NOT DISTINCT FROM :environment
+                                            AND j.source_ref IS NOT DISTINCT FROM :ref))
                 ORDER BY j.created_at DESC,j.run_id DESC LIMIT 1
                 """).param("run",run,java.sql.Types.OTHER).param("account",account).param("owner",owner)
+                .param("filterSource",filterSource).param("environment",environment).param("ref",ref)
                 .query((row,i) -> new OwnerRun(row.getObject(1,UUID.class),row.getString(2),row.getInt(3),row.getInt(4),row.getInt(5),
                         row.getInt(6),row.getBoolean(7),row.getLong(8),row.getLong(9),row.getLong(10),row.getObject(11,Integer.class),row.getBoolean(12))).optional();
     }
 
     public Optional<BrokerReconciliation> reconcile(BrokerAcquisition command,OwnerRun job) {
         var live=connectorAuthority.get();
-        if (live==null || ledger==null) return Optional.empty();
+        if (live==null || ledger==null || command.sourceOnly()) return Optional.empty();
         return live.withinImport(command.scope().accountId(),command.runId(),command.attempt(),command.digest(),Optional.empty(),
                 () -> {
                     var compareTx=new TransactionTemplate(tx.getTransactionManager());
@@ -219,6 +235,232 @@ public class BrokerImportInbox {
         return jdbc.sql("SELECT status,reason,compared,mismatches,last_success FROM broker_import_reconciliation WHERE run_id=:run")
                 .param("run",run).query((r,i) -> new BrokerReconciliation(r.getString(1),r.getString(2),r.getInt(3),r.getInt(4),
                         r.getObject(5,java.time.OffsetDateTime.class))).optional();
+    }
+
+    public record ImportedObservation(UUID id, String type, String sourceStatus, String sourceTime,
+                                      String figi, String ticker, String instrumentName,
+                                      String quantity, String unitPrice, String priceCurrency,
+                                      String paymentAmount, String paymentCurrency, boolean applied) {}
+
+    public record ImportedObservations(List<ImportedObservation> items, boolean hasMore,
+                                       long total, long executed, long canceled, long filtered) {
+        public ImportedObservations(List<ImportedObservation> items, boolean hasMore) {
+            this(items, hasMore, items.size(), 0, 0, items.size());
+        }
+    }
+
+    public record HistoryFilter(java.time.Instant from, java.time.Instant to,
+                                String type, String instrument, String status, UUID operationId) {
+        public HistoryFilter(java.time.Instant from, java.time.Instant to, String type, String instrument, String status) {
+            this(from, to, type, instrument, status, null);
+        }
+        public static HistoryFilter all() { return new HistoryFilter(null, null, null, null, null); }
+    }
+
+    public record SourceCalendarItem(UUID id, String day, String type, String ticker, String instrumentName,
+                                     String amount, String currency) {}
+    public record SourceCalendarTotal(String type, String currency, String amount) {}
+    public record SourceCalendar(String month, List<SourceCalendarItem> payments, List<SourceCalendarItem> taxes,
+                                 List<SourceCalendarTotal> totals, java.time.OffsetDateTime lastSynchronization) {}
+
+    public ImportedObservations legacyHistory(long owner,UUID account,int offset,int limit) {
+        var rows=jdbc.sql("""
+                SELECT o.id,o.payload,o.original_payment_text,o.original_payment_currency,
+                       EXISTS(SELECT FROM broker_import_application f WHERE f.observation_id=o.id) AS applied
+                FROM ledger_broker_observation o JOIN account_ledger l ON l.id=o.ledger_id
+                JOIN ledger_account a ON a.id=l.account_id
+                WHERE a.id=:account AND a.owner_id=:owner AND a.mode='BROKER'
+                  AND EXISTS(SELECT FROM broker_import_evidence e WHERE e.observation_id=o.id)
+                ORDER BY o.received_at DESC,o.id DESC OFFSET :offset LIMIT :fetch
+                """).param("account",account).param("owner",owner).param("offset",offset).param("fetch",limit+1)
+                .query((r,i) -> observation(r.getObject("id",UUID.class),json.readTree(r.getBytes("payload")),
+                        r.getString("original_payment_text"),r.getString("original_payment_currency"),r.getBoolean("applied"))).list();
+        return new ImportedObservations(List.copyOf(rows.subList(0,Math.min(rows.size(),limit))),rows.size()>limit);
+    }
+
+    public ImportedObservations sourceHistory(long owner,UUID account,String environment,String ref,int offset,int limit) {
+        return sourceHistory(owner,account,environment,ref,offset,limit,HistoryFilter.all());
+    }
+
+    public ImportedObservations sourceHistory(long owner,UUID account,String environment,String ref,int offset,int limit,
+                                               HistoryFilter filter) {
+        var all=readSourceHistory(owner,account,environment,ref);
+        long executed=all.stream().filter(row -> "OPERATION_STATE_EXECUTED".equals(row.sourceStatus())).count();
+        long canceled=all.stream().filter(row -> "OPERATION_STATE_CANCELED".equals(row.sourceStatus())).count();
+        var rows=all.stream().filter(row -> matches(row,filter)).toList();
+        int from=Math.min(offset,rows.size());
+        int through=Math.min(from+limit,rows.size());
+        return new ImportedObservations(List.copyOf(rows.subList(from,through)),through<rows.size(),
+                all.size(),executed,canceled,rows.size());
+    }
+
+    public SourceCalendar sourceCalendar(long owner,UUID account,String environment,String ref,java.time.YearMonth requested) {
+        var all=readSourceHistory(owner,account,environment,ref);
+        var zone=com.mikhail.common.marketdata.MarketCalendar.MOSCOW;
+        var month=requested;
+        if (month==null) {
+            month=all.stream().filter(row -> calendarType(row.type()) && "OPERATION_STATE_EXECUTED".equals(row.sourceStatus()))
+                    .map(row -> operationInstant(row.sourceTime()))
+                    .filter(Objects::nonNull).max(java.util.Comparator.naturalOrder())
+                    .map(instant -> java.time.YearMonth.from(instant.atZone(zone)))
+                    .orElseGet(() -> java.time.YearMonth.now(zone));
+        }
+        var payments=new java.util.ArrayList<SourceCalendarItem>();
+        var taxes=new java.util.ArrayList<SourceCalendarItem>();
+        var totals=new java.util.TreeMap<String,java.math.BigDecimal>();
+        for (var row:all) {
+            if (!calendarType(row.type()) || !"OPERATION_STATE_EXECUTED".equals(row.sourceStatus())) continue;
+            var instant=operationInstant(row.sourceTime());
+            if (instant==null || !month.equals(java.time.YearMonth.from(instant.atZone(zone)))) continue;
+            var item=new SourceCalendarItem(row.id(),instant.atZone(zone).toLocalDate().toString(),row.type(),
+                    row.ticker(),row.instrumentName(),row.paymentAmount(),row.paymentCurrency());
+            if ("OPERATION_TYPE_DIVIDEND_TAX".equals(row.type())) taxes.add(item); else payments.add(item);
+            if (row.paymentAmount()!=null && row.paymentCurrency()!=null) {
+                totals.merge(row.type()+"\n"+row.paymentCurrency(),new java.math.BigDecimal(row.paymentAmount()),java.math.BigDecimal::add);
+            }
+        }
+        var totalRows=totals.entrySet().stream().map(entry -> {
+            var key=entry.getKey().split("\\n",2);
+            return new SourceCalendarTotal(key[0],key[1],entry.getValue().stripTrailingZeros().toPlainString());
+        }).toList();
+        return new SourceCalendar(month.toString(),List.copyOf(payments),List.copyOf(taxes),totalRows,
+                lastSynchronization(account,environment,ref));
+    }
+
+    private static boolean calendarType(String type) {
+        return "OPERATION_TYPE_DIVIDEND".equals(type) || "OPERATION_TYPE_COUPON".equals(type)
+                || "OPERATION_TYPE_DIVIDEND_TAX".equals(type);
+    }
+
+    private record SourceRow(ImportedObservation observation,String identity) {}
+
+    private List<ImportedObservation> readSourceHistory(long owner,UUID account,String environment,String ref) {
+        var rows=jdbc.sql("""
+                SELECT o.id,o.payload FROM broker_source_observation o JOIN ledger_account a ON a.id=o.account_id
+                WHERE a.id=:account AND a.owner_id=:owner AND a.mode='BROKER' AND o.environment=:environment AND o.source_ref=:ref
+                ORDER BY o.id
+                """).param("account",account).param("owner",owner).param("environment",environment).param("ref",ref)
+                .query((r,i) -> {
+                    var bytes=r.getBytes("payload");
+                    var source=json.readTree(bytes);
+                    var payment=BrokerCashReview.payment(source).orElse(null);
+                    var row=observation(r.getObject("id",UUID.class),source,payment==null ? null : payment.amountText(),
+                            payment==null ? null : payment.currency(),false);
+                    // Cursor is transport state, not economic identity. Keep every other source field significant.
+                    var normalized=(tools.jackson.databind.node.ObjectNode)source.deepCopy();
+                    normalized.remove("cursor");
+                    return new SourceRow(row,json.writeValueAsString(normalized));
+                }).list();
+        var unique=new java.util.LinkedHashMap<String,ImportedObservation>();
+        for (var row:rows) unique.putIfAbsent(row.identity(),row.observation());
+        return unique.values().stream().sorted((left,right) -> {
+            var a=operationInstant(left.sourceTime()); var b=operationInstant(right.sourceTime());
+            int byTime=a==null ? (b==null ? 0 : 1) : b==null ? -1 : b.compareTo(a);
+            return byTime!=0 ? byTime : right.id().compareTo(left.id());
+        }).toList();
+    }
+
+    private static boolean matches(ImportedObservation row,HistoryFilter filter) {
+        if (filter.operationId()!=null && !filter.operationId().equals(row.id())) return false;
+        var instant=operationInstant(row.sourceTime());
+        if (filter.from()!=null && (instant==null || instant.isBefore(filter.from()))) return false;
+        if (filter.to()!=null && (instant==null || !instant.isBefore(filter.to()))) return false;
+        if (filter.type()!=null && !filter.type().equals(row.type())) return false;
+        if (filter.status()!=null && !filter.status().equals(row.sourceStatus())) return false;
+        if (filter.instrument()!=null) {
+            var needle=filter.instrument().toLowerCase(java.util.Locale.ROOT);
+            if (java.util.stream.Stream.of(row.ticker(),row.instrumentName(),row.figi()).filter(Objects::nonNull)
+                    .noneMatch(value -> value.toLowerCase(java.util.Locale.ROOT).contains(needle))) return false;
+        }
+        return true;
+    }
+
+    private static java.time.Instant operationInstant(String value) {
+        if (value==null) return null;
+        try { return java.time.OffsetDateTime.parse(value).toInstant(); }
+        catch (java.time.format.DateTimeParseException invalid) { return null; }
+    }
+
+    public java.time.OffsetDateTime lastSynchronization(UUID account,String environment,String ref) {
+        return jdbc.sql("""
+                SELECT synchronized_at FROM broker_import_job WHERE account_id=:account AND source_environment=:environment
+                  AND source_ref=:ref AND synchronized_at IS NOT NULL ORDER BY synchronized_at DESC LIMIT 1
+                """).param("account",account).param("environment",environment).param("ref",ref)
+                .query(java.time.OffsetDateTime.class).optional().orElse(null);
+    }
+
+    public Optional<ImportedObservations> importedObservations(long owner, UUID account, UUID run, int offset, int limit) {
+        var owned = jdbc.sql("""
+                SELECT EXISTS(SELECT FROM broker_import_run r JOIN broker_acquisition_ingress k USING(run_id)
+                  JOIN ledger_account a ON a.id=r.account_id WHERE r.run_id=:run AND a.id=:account AND a.owner_id=:owner)
+                """).param("run",run).param("account",account).param("owner",owner).query(Boolean.class).single();
+        if (!owned) return Optional.empty();
+        var rows = jdbc.sql("""
+                SELECT o.id,o.source_status,o.source_time_text,o.original_payment_text,o.original_payment_currency,o.payload,
+                       EXISTS(SELECT FROM broker_import_application f WHERE f.run_id=e.run_id
+                                AND f.sequence=e.sequence AND f.observation_id=e.observation_id) AS applied
+                FROM broker_import_evidence e JOIN ledger_broker_observation o ON o.id=e.observation_id
+                JOIN account_ledger l ON l.id=o.ledger_id JOIN ledger_account a ON a.id=l.account_id
+                WHERE e.run_id=:run AND a.id=:account AND a.owner_id=:owner
+                ORDER BY e.sequence,e.source_observation_id OFFSET :offset LIMIT :fetch
+                """).param("run",run).param("account",account).param("owner",owner).param("offset",offset).param("fetch",limit+1)
+                .query((r,i) -> {
+                    var source = json.readTree(r.getBytes("payload"));
+                    return observation(r.getObject("id",UUID.class),source,r.getString("original_payment_text"),
+                            r.getString("original_payment_currency"),r.getBoolean("applied"));
+                }).list();
+        return Optional.of(new ImportedObservations(List.copyOf(rows.subList(0,Math.min(rows.size(),limit))), rows.size()>limit));
+    }
+
+    private static ImportedObservation observation(UUID id,tools.jackson.databind.JsonNode source,String amount,String currency,boolean applied) {
+        var price=moneyField(source,"price");
+        return new ImportedObservation(id,summaryField(source,"type","[A-Z0-9_]{1,100}"),
+                summaryField(source,"state","[A-Z0-9_]{1,100}"),summaryField(source,"date","[0-9TtZz+:.\\-]{1,64}"),
+                summaryField(source,"figi","[A-Z0-9]{1,24}"),summaryField(source,"ticker","[A-Za-z0-9._+&-]{1,64}"),
+                firstText(source,"instrumentName","name"),decimalField(source.path("quantity")),
+                price==null ? null : price.amountText(),price==null ? null : price.currency(),amount,currency,applied);
+    }
+
+    private static String firstText(tools.jackson.databind.JsonNode source,String... fields) {
+        for (var field:fields) {
+            var value=source.path(field);
+            if (value.isString() && !value.asText().isBlank() && value.asText().length()<=256 && value.asText().indexOf(0)<0) {
+                return value.asText();
+            }
+        }
+        return null;
+    }
+
+    private static String decimalField(tools.jackson.databind.JsonNode value) {
+        if (value==null || value.isNull()) return null;
+        try {
+            if (value.isIntegralNumber() || value.isString() && value.asText().matches("-?[0-9]{1,38}")) {
+                return new java.math.BigDecimal(value.asText()).toPlainString();
+            }
+            if (value.isObject()) {
+                var money=moneyValue(value);
+                return money==null ? null : money.amountText();
+            }
+        } catch (NumberFormatException invalid) { return null; }
+        return null;
+    }
+
+    private static com.mikhail.portfolio.ledger.BrokerLedgerObservationStore.OriginalPayment moneyField(
+            tools.jackson.databind.JsonNode source,String field) {
+        var value=source.path(field);
+        return value.isObject() ? moneyValue(value) : null;
+    }
+
+    private static com.mikhail.portfolio.ledger.BrokerLedgerObservationStore.OriginalPayment moneyValue(
+            tools.jackson.databind.JsonNode value) {
+        var wrapped=tools.jackson.databind.node.JsonNodeFactory.instance.objectNode();
+        wrapped.set("payment",value);
+        return BrokerCashReview.payment(wrapped).orElse(null);
+    }
+
+    private static String summaryField(tools.jackson.databind.JsonNode source,String field,String format) {
+        var value=source.path(field);
+        return value.isString() && value.asText().matches(format) ? value.asText() : null;
     }
 
     public void ownerStep(UUID run,String step,boolean retry) {
@@ -365,6 +607,18 @@ public class BrokerImportInbox {
         if (current.isEmpty() || !current.orElseThrow().equals(command.runId()) || deliveredForTransfer(command,sequence).stream()
                 .noneMatch(page -> page.observations().contains(pointer))) return false;
         if (evidenceStored(command,sequence,pointer)) return true;
+        if (command.sourceOnly()) {
+            return jdbc.sql("""
+                    INSERT INTO broker_source_observation(id,account_id,environment,source_ref,evidence_digest,first_run,payload)
+                    SELECT :id,j.account_id,j.source_environment,j.source_ref,:digest,j.run_id,:payload
+                    FROM broker_import_job j WHERE j.run_id=:run AND j.account_id=:account
+                      AND j.source_environment=:environment AND j.source_ref=:ref
+                    ON CONFLICT (account_id,environment,source_ref,evidence_digest) DO NOTHING
+                    """).param("id",UUID.randomUUID()).param("account",command.scope().accountId())
+                    .param("environment",command.scope().environment()).param("ref",command.externalRef())
+                    .param("digest",pointer.evidenceDigest()).param("run",command.runId()).param("payload",input.payload())
+                    .update()==1 || evidenceStored(command,sequence,pointer);
+        }
         evidenceStore.append(command.scope().ownerId(),command.scope().accountId(),scope,input,pointer.observationId());
         jdbc.sql("""
                 INSERT INTO broker_import_evidence(run_id,sequence,source_observation_id,observation_id)
@@ -374,6 +628,13 @@ public class BrokerImportInbox {
     }
 
     private boolean evidenceStored(BrokerAcquisition command,int sequence,BrokerImportV1.Observation pointer) {
+        if (command.sourceOnly()) {
+            return jdbc.sql("""
+                    SELECT EXISTS(SELECT FROM broker_source_observation WHERE account_id=:account
+                        AND environment=:environment AND source_ref=:ref AND evidence_digest=:digest)
+                    """).param("account",command.scope().accountId()).param("environment",command.scope().environment())
+                    .param("ref",command.externalRef()).param("digest",pointer.evidenceDigest()).query(Boolean.class).single();
+        }
         return jdbc.sql("""
                 SELECT EXISTS(SELECT FROM broker_import_evidence e JOIN ledger_broker_observation o ON o.id=e.observation_id
                     WHERE e.run_id=:run AND e.sequence=:sequence AND e.source_observation_id=:observation
@@ -411,7 +672,7 @@ public class BrokerImportInbox {
     /** Independently proved booking/revision. Authority and the local fence protect the transaction, not just the fetch. */
     public Optional<PageReview> adjudicate(BrokerAcquisition command,int sequence) {
         var live=connectorAuthority.get();
-        if (live==null || ledger==null) return Optional.empty();
+        if (live==null || !command.sourceOnly() && ledger==null) return Optional.empty();
         return live.withinImport(command.scope().accountId(),command.runId(),command.attempt(),command.digest(),Optional.empty(),
                 () -> tx.execute(st -> adjudicatePage(command,sequence)));
     }
@@ -423,6 +684,18 @@ public class BrokerImportInbox {
         if (current.isEmpty() || !current.orElseThrow().equals(run)) return Optional.empty();
         var page=deliveredForTransfer(command,sequence);
         if (page.isEmpty()) return Optional.empty();
+        if (command.sourceOnly()) {
+            var pointers=page.orElseThrow().observations();
+            if (!pointers.stream().allMatch(pointer -> evidenceStored(command,sequence,pointer))) return Optional.empty();
+            var result=new PageReview(0,pointers.size(),0);
+            ownerReview(run,sequence,result);
+            var job=ownerRun(command.scope().ownerId(),account,run).orElseThrow();
+            if (job.completeScan() && !job.transportConflict()) {
+                jdbc.sql("UPDATE broker_import_job SET synchronized_at=clock_timestamp() WHERE run_id=:run AND synchronized_at IS NULL")
+                        .param("run",run).update();
+            }
+            return Optional.of(result);
+        }
         var cash=new BrokerCashReview(jdbc,ledger);
         int applied=0,pending=0,conflicts=0; boolean changed=false;
         for (var pointer:page.orElseThrow().observations()) {

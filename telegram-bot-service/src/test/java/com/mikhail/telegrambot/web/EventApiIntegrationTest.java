@@ -20,6 +20,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import java.math.BigDecimal;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -98,6 +99,24 @@ class EventApiIntegrationTest {
         assertThat(gateway.messages()).hasSize(1);
     }
 
+    @Test
+    void payoutTimeoutLeavesUnconfirmedAndDoesNotResendAutomatically() {
+        var link = link();
+        bindingService.bind(100L, link);
+        var live = new com.mikhail.common.events.PayoutCandidateV1(
+                1, java.util.UUID.randomUUID(), link.userId(), java.util.UUID.randomUUID(), "dividend", "live");
+        payouts.accept(live);
+        gateway.failNextPayout = true;
+        delivery.tick();
+        assertThat(payoutOutcome(live.effectId())).isEqualTo("unconfirmed");
+        assertThat(gateway.messages()).hasSize(1);
+        gateway.failNextPayout = false;
+        delivery.tick();
+        delivery.tick();
+        assertThat(payoutOutcome(live.effectId())).isEqualTo("unconfirmed");
+        assertThat(gateway.messages()).hasSize(1);
+    }
+
     private String payoutOutcome(java.util.UUID effect) {
         return jdbc.sql("SELECT outcome FROM payout_delivery_result WHERE effect_id=:id").param("id",effect)
                 .query(String.class).optional().orElse("");
@@ -128,6 +147,9 @@ class EventApiIntegrationTest {
         portfolioClient.portfolios.clear();
         portfolioClient.metrics.clear();
         portfolioClient.calendars.clear();
+        portfolioClient.ledgerAccounts.clear();
+        portfolioClient.ledgerSummaries.clear();
+        portfolioClient.ledgerCalendars.clear();
         portfolioClient.threshold = null;
         portfolioClient.tokenExpired = false;
         portfolioClient.unavailable = false;
@@ -159,6 +181,16 @@ class EventApiIntegrationTest {
     void marketWebhookRejectsPortfolioWorkloadKeyBeforeParsingBody() throws Exception {
         mockMvc.perform(post("/api/events/price").header("X-Service-Key", PORTFOLIO_KEY)
                         .contentType(MediaType.APPLICATION_JSON).content("{"))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(post("/api/events/price")
+                        .header("X-Service-Key", MARKET_KEY)
+                        .header("X-Service-Key", MARKET_KEY)
+                        .contentType(MediaType.APPLICATION_JSON).content("{}"))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(post("/api/events/payout")
+                        .header("X-Service-Key", PORTFOLIO_KEY)
+                        .header("Authorization", "Bearer unused-fixture-value")
+                        .contentType(MediaType.APPLICATION_JSON).content("{}"))
                 .andExpect(status().isUnauthorized());
         assertThat(gateway.messages()).isEmpty();
     }
@@ -194,6 +226,21 @@ class EventApiIntegrationTest {
             pendingLinks.delete(chatId, proof);
         }
         assertThat(pendingLinks.find(chatId)).isEmpty();
+    }
+
+    @Test
+    void botInfoRequiresPortfolioServiceKeyAndReturnsUsername() throws Exception {
+        gateway.botUsername = "PortfolioTestBot";
+        try {
+            mockMvc.perform(get("/api/events/bot-info")).andExpect(status().isUnauthorized());
+            mockMvc.perform(get("/api/events/bot-info").header("X-Service-Key", MARKET_KEY))
+                    .andExpect(status().isUnauthorized());
+            mockMvc.perform(get("/api/events/bot-info").header("X-Service-Key", PORTFOLIO_KEY))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.username").value("PortfolioTestBot"));
+        } finally {
+            gateway.botUsername = null;
+        }
     }
 
     private static LinkResult link() {

@@ -45,8 +45,9 @@ public class SettingsController {
     @PostMapping("/telegram/link-code")
     public ResponseEntity<SettingsDto> generateLinkCode(@AuthenticationPrincipal SessionUser principal) {
         var user = settingsService.requireUser(PortfolioPrincipal.ownerIdentity(principal));
+        var current = settingsService.get(user);
         var code = telegramLinks.issue(user.getId());
-        var dto = new SettingsDto(settingsService.get(user).priceAlertThreshold(), code.code(), code.expiresAt());
+        var dto = new SettingsDto(current.priceAlertThreshold(), code.code(), code.expiresAt(), current.telegramBotUsername());
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(dto);
     }
 

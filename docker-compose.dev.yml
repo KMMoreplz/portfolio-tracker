@@ -33,9 +33,10 @@ services:
       PORTFOLIO_RUNTIME_PASSWORD: ${PORTFOLIO_RUNTIME_PASSWORD:-local-portfolio-runtime}
       PORTFOLIO_MIGRATOR_PASSWORD: ${PORTFOLIO_MIGRATOR_PASSWORD:-local-portfolio-migrator}
       MARKET_DATA_BASE_URL: http://market-data-service:8081
-      NOTIFICATIONS_WEBHOOK_URL: ${NOTIFICATIONS_WEBHOOK_URL:-}
-      TELEGRAM_WORKLOAD_KEY: ${TELEGRAM_WORKLOAD_KEY:-}
-      PORTFOLIO_EVENTS_KEY: ${PORTFOLIO_EVENTS_KEY:-}
+      NOTIFICATIONS_WEBHOOK_URL: ${NOTIFICATIONS_WEBHOOK_URL:-http://telegram-bot-service:8082/api/events}
+      TELEGRAM_WORKLOAD_KEY: ${TELEGRAM_WORKLOAD_KEY:-pt-workload-dev-local-only-not-for-production}
+      PORTFOLIO_EVENTS_KEY: ${PORTFOLIO_EVENTS_KEY:-pt-p-event-dev-local-only-not-for-production}
+      TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
     ports: ['127.0.0.1:18080:8080']
 
   market-cache:
@@ -49,8 +50,8 @@ services:
       MARKET_RUNTIME_PASSWORD: ${MARKET_RUNTIME_PASSWORD:-local-market-runtime}
       MARKET_MIGRATOR_PASSWORD: ${MARKET_MIGRATOR_PASSWORD:-local-market-migrator}
       MARKET_OPERATIONS_KEY: ${MARKET_OPERATIONS_KEY:-}
-      MARKET_EVENTS_KEY: ${MARKET_EVENTS_KEY:-}
-      MARKET_DATA_WEBHOOK_URL: ${MARKET_DATA_WEBHOOK_URL:-}
+      MARKET_EVENTS_KEY: ${MARKET_EVENTS_KEY:-pt-m-event-dev-local-only-not-for-production}
+      MARKET_DATA_WEBHOOK_URL: ${MARKET_DATA_WEBHOOK_URL:-http://telegram-bot-service:8082/api/events/price}
       T_INVEST_TOKEN: ${T_INVEST_TOKEN:-}
     ports: ['127.0.0.1:18081:8081']
 
@@ -60,10 +61,11 @@ services:
       SPRING_PROFILES_ACTIVE: dev
       BOT_DB_URL: 'jdbc:h2:file:/app/data/dev-bot;DB_CLOSE_ON_EXIT=FALSE'
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
-      PORTFOLIO_SERVICE_URL: ${BOT_PORTFOLIO_URL:-}
-      TELEGRAM_WORKLOAD_KEY: ${TELEGRAM_WORKLOAD_KEY:-}
-      PORTFOLIO_EVENTS_KEY: ${PORTFOLIO_EVENTS_KEY:-}
-      MARKET_EVENTS_KEY: ${MARKET_EVENTS_KEY:-}
+      TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
+      PORTFOLIO_SERVICE_URL: ${BOT_PORTFOLIO_URL:-http://portfolio-service:8080}
+      TELEGRAM_WORKLOAD_KEY: ${TELEGRAM_WORKLOAD_KEY:-pt-workload-dev-local-only-not-for-production}
+      PORTFOLIO_EVENTS_KEY: ${PORTFOLIO_EVENTS_KEY:-pt-p-event-dev-local-only-not-for-production}
+      MARKET_EVENTS_KEY: ${MARKET_EVENTS_KEY:-pt-m-event-dev-local-only-not-for-production}
     ports: ['127.0.0.1:18082:8082']
 
   frontend:

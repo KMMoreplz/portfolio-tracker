@@ -47,8 +47,8 @@ class RoleProbe {
             deny(m, "alter-table", "ALTER TABLE market_data.price_quotes ADD COLUMN invalid_e14 int");
             deny(pm, "migrator-cross-ddl", "CREATE TABLE market_data.invalid_e14 (i int)");
             deny(mm, "migrator-cross-ddl", "CREATE TABLE public.invalid_e14 (i int)");
-            ok(pm, "portfolio-flyway-versions", "SELECT count(*)=6 AND bool_and(success) FROM public.flyway_schema_history");
-            ok(mm, "market-flyway-versions", "SELECT count(*)=2 AND bool_and(success) FROM market_data.flyway_schema_history");
+            ok(pm, "portfolio-flyway-versions", "SELECT count(*)=69 AND bool_and(success) FROM public.flyway_schema_history");
+            ok(mm, "market-flyway-versions", "SELECT count(*)=17 AND bool_and(success) FROM market_data.flyway_schema_history");
             ok(p, "portfolio-runtime-read", "SELECT EXISTS(SELECT 1 FROM position WHERE ticker='PORTTEST')");
             ok(m, "market-runtime-read", "SELECT EXISTS(SELECT 1 FROM price_quotes WHERE ticker='PORTTEST')");
             deny(p, "users-email-update", "UPDATE users SET email='invalid@fixture.invalid'");

@@ -8,6 +8,8 @@ CREATE ROLE broker_migrator LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT 
 SELECT current_database() AS database_name \gset
 REVOKE ALL ON DATABASE :"database_name" FROM PUBLIC;
 GRANT CONNECT ON DATABASE :"database_name" TO broker_runtime,broker_migrator;
+-- V1 issues CREATE SCHEMA IF NOT EXISTS; PostgreSQL checks the database CREATE privilege even when it exists.
+GRANT CREATE ON DATABASE :"database_name" TO broker_migrator;
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 CREATE SCHEMA broker_sync AUTHORIZATION broker_migrator;
 GRANT USAGE ON SCHEMA broker_sync TO broker_runtime;

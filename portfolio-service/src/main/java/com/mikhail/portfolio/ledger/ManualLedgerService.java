@@ -201,6 +201,11 @@ public class ManualLedgerService {
         return ownedPositionAccount(owner, account).id();
     }
 
+    /** The historical ledger projection remains readable, but browser writes are manual-account only. */
+    public boolean brokerPositionAccount(long owner, UUID account) {
+        return ownedPositionAccount(owner, account).broker();
+    }
+
     private ManualLedgerRepository.PositionLedger ownedPositionAccount(long owner, UUID account) {
         return repository.findPositionLedger(owner, account)
                 .orElseThrow(() -> new NoSuchElementException("Account not found"));

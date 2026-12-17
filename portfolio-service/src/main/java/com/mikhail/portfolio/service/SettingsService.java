@@ -8,6 +8,7 @@ import com.mikhail.portfolio.repository.UserSettingsRepository;
 import com.mikhail.portfolio.service.PortfolioService.OwnerIdentity;
 import com.mikhail.portfolio.web.SettingsDto;
 import com.mikhail.portfolio.web.UpdateSettingsRequestDto;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -16,16 +17,27 @@ public class SettingsService {
 
     private final UserSettingsRepository settings;
     private final UserRepository users;
+    private final TelegramBotProfileClient botProfileClient;
 
-    public SettingsService(UserSettingsRepository settings, UserRepository users) {
+    @Autowired
+    public SettingsService(UserSettingsRepository settings, UserRepository users,
+                           TelegramBotProfileClient botProfileClient) {
         this.settings = settings;
         this.users = users;
+        this.botProfileClient = botProfileClient;
+    }
+
+    public SettingsService(UserSettingsRepository settings, UserRepository users) {
+        this(settings, users, null);
     }
 
     @Transactional(readOnly = true)
     public SettingsDto get(User user) {
         return new SettingsDto(settings.findByUserId(user.getId())
-                .map(UserSettings::priceAlertThreshold).orElse(null), null, null);
+                .map(UserSettings::priceAlertThreshold).orElse(null),
+                null,
+                null,
+                botProfileClient == null ? null : botProfileClient.botUsername());
     }
 
     @Transactional

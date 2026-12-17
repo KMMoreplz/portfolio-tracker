@@ -38,6 +38,11 @@ public class TelegramLinkService {
     private final TelegramRateLimiter rateLimiter;
     private final UserRepository users;
 
+    /**
+     * Derives the HMAC key from UTF-8 bytes of the configured secret.
+     * In {@code prod}, {@code DeploymentSettings} requires a 32-byte unpadded base64url secret (256-bit entropy);
+     * UTF-8 encoding is preserved for compatibility with existing DB fingerprints and dev/test string defaults.
+     */
     public TelegramLinkService(JdbcClient jdbc,
                                @Value("${app.security.telegram-fingerprint-key}") String fingerprintKey,
                                TelegramRateLimiter rateLimiter, UserRepository users) {
@@ -169,6 +174,57 @@ public class TelegramLinkService {
                 """).param("chat", chatId).param("grant", fingerprint("active", token)).query(Long.class)
                 .optional().orElseThrow(InvalidCredentialsException::new);
         return users.findById(owner).orElseThrow(InvalidCredentialsException::new);
+    }
+
+    public record BrokerSharing(UUID selection, UUID bindingVersion, boolean chatLinked, boolean enabled) {}
+
+    @Transactional(readOnly = true)
+    public BrokerSharing brokerSharing(long owner,UUID account,UUID selection) {
+        return jdbc.sql("""
+                SELECT b.generation,s.version IS NOT NULL AS enabled FROM telegram_binding b LEFT JOIN telegram_broker_share s
+                  ON s.user_id=b.user_id AND s.binding_generation=b.generation AND s.account_id=:account AND s.deposit_id=:deposit
+                WHERE b.user_id=:owner AND b.expires_at>clock_timestamp()
+                """).param("account",account).param("deposit",selection).param("owner",owner).query((rs,n) ->
+                new BrokerSharing(selection,rs.getObject("generation",UUID.class),true,rs.getBoolean("enabled")))
+                .optional().orElse(new BrokerSharing(selection,null,false,false));
+    }
+
+    @Transactional
+    public BrokerSharing changeBrokerSharing(long owner,UUID account,UUID selection,UUID expectedBinding,boolean enabled) {
+        // Both intents must act on the binding the user saw, not whatever binding exists on arrival.
+        var binding=jdbc.sql("""
+                SELECT generation FROM telegram_binding WHERE user_id=:owner AND expires_at>clock_timestamp() FOR UPDATE
+                """).param("owner",owner).query(UUID.class).optional().filter(version -> version.equals(expectedBinding))
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.CONFLICT,"Привязка Telegram изменилась"));
+        if (!enabled) {
+            jdbc.sql("""
+                    DELETE FROM telegram_broker_share WHERE user_id=:owner AND account_id=:account AND deposit_id=:deposit
+                      AND binding_generation=:binding
+                    """).param("owner",owner).param("account",account).param("deposit",selection).param("binding",binding).update();
+            return brokerSharing(owner,account,selection);
+        }
+        int changed=jdbc.sql("""
+                INSERT INTO telegram_broker_share AS prior(account_id,user_id,binding_generation,deposit_id,version)
+                SELECT id,owner_id,:binding,:deposit,:version FROM ledger_account
+                WHERE id=:account AND owner_id=:owner AND mode='BROKER'
+                ON CONFLICT(account_id) DO UPDATE SET binding_generation=EXCLUDED.binding_generation,
+                  deposit_id=EXCLUDED.deposit_id,version=EXCLUDED.version WHERE prior.user_id=EXCLUDED.user_id
+                """).param("account",account).param("owner",owner).param("binding",binding).param("deposit",selection)
+                .param("version",UUID.randomUUID()).update();
+        if (changed!=1) throw new ResponseStatusException(HttpStatus.NOT_FOUND);
+        return brokerSharing(owner,account,selection);
+    }
+
+    @Transactional(readOnly = true)
+    public UUID brokerShareVersion(long owner,long chatId,String token,UUID account,UUID deposit) {
+        return jdbc.sql("""
+                SELECT s.version FROM telegram_broker_share s JOIN telegram_binding b
+                  ON b.user_id=s.user_id AND b.generation=s.binding_generation
+                JOIN ledger_account a ON a.id=s.account_id AND a.owner_id=b.user_id AND a.mode='BROKER'
+                WHERE a.id=:account AND s.deposit_id=:deposit AND b.user_id=:owner AND b.chat_id=:chat
+                  AND b.grant_fingerprint=:grant AND b.expires_at>clock_timestamp()
+                """).param("account",account).param("deposit",deposit).param("owner",owner).param("chat",chatId)
+                .param("grant",fingerprint("active",token)).query(UUID.class).optional().orElse(null);
     }
 
     @Transactional

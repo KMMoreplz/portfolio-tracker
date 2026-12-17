@@ -50,7 +50,10 @@ public class SecurityConfig {
                                 .requestMatchers(HttpMethod.POST, "/api/telegram/link", "/api/telegram/result",
                                         "/api/telegram/resume", "/api/telegram/unlink", "/api/telegram/cancel").permitAll()
                                 .requestMatchers(HttpMethod.GET, "/api/telegram/portfolios", "/api/telegram/settings",
-                                        "/api/telegram/portfolios/*/metrics", "/api/telegram/portfolios/*/dividend-calendar").permitAll();
+                                        "/api/telegram/portfolios/*/metrics", "/api/telegram/portfolios/*/dividend-calendar",
+                                        "/api/telegram/ledger-accounts", "/api/telegram/ledger-accounts/*/summary",
+                                        "/api/telegram/ledger-accounts/*/calendar",
+                                        "/api/telegram/ledger-accounts/*/broker-portfolio").permitAll();
                     }
                     auth.anyRequest().denyAll();
                 })

@@ -127,11 +127,7 @@ class BrokerAcquisitionIntegrationTest {
             x.source.set((body,n) -> Reply.ok(ending(raw)));
             var close=Instant.parse("2026-01-02T20:59:59.999999999Z");
             var query=new BrokerAcquisition.Query(FROM,close,100,null,null,null,false,false,false);
-            var request=x.connections().requestOwnerImport(x.owner,x.account,query);
-            assertNotNull(request); x.run=request.runId();
-            assertEquals("running",x.connections().advanceOwnerImport(x.owner,x.account,x.run).status());
-            x.exchangeKafka(false);
-            var initial=x.connections().advanceOwnerImport(x.owner,x.account,x.run);
+            var initial=x.trustedLedgerImport(query);
             assertEquals("partial",initial.status()); assertEquals("coverage_unproved",initial.reason());
             assertEquals(1,initial.applied());
             x.snapshot(close.minusNanos(1),"12.25",true);
@@ -156,11 +152,7 @@ class BrokerAcquisitionIntegrationTest {
             var raw=cashItem("intraday-cut-fixture",250_000_000,false);
             x.statement(raw,UUID.randomUUID(),1,"BOOK",LocalDate.of(2026,1,2),"12.25");
             x.source.set((body,n) -> Reply.ok(ending(raw)));
-            var request=x.connections().requestOwnerImport(x.owner,x.account,QUERY);
-            assertNotNull(request); x.run=request.runId();
-            x.connections().advanceOwnerImport(x.owner,x.account,x.run);
-            x.exchangeKafka(false);
-            var reviewed=x.connections().advanceOwnerImport(x.owner,x.account,x.run);
+            var reviewed=x.trustedLedgerImport(QUERY);
             assertEquals(1,reviewed.applied(),"Fixture must have a proven day-level effect");
             x.snapshot(TO,"12.25",true);
             var result=x.connections().reconcileImport(x.owner,x.account,x.run);
@@ -168,6 +160,222 @@ class BrokerAcquisitionIntegrationTest {
             assertEquals("cut_unproved",result.reason());
             assertEquals(0,result.reconciliation().compared());
             assertNull(result.reconciliation().lastSuccess());
+        }
+    }
+
+    @Test void reconnectImportsTheSelectedSourceWithoutWritingTheOldJournal() throws Exception {
+        try (var x=new Fixture(false)) {
+            var oldItem=cashItem("legacy-operation",250_000_000,false);
+            x.source.set((body,n) -> Reply.ok(ending(oldItem)));
+            x.trustedLedgerImport(QUERY);
+            var old=x.run;
+            assertEquals("12.25",x.connections().legacyHistory(x.owner,x.account,0,25).items().getFirst().paymentAmount());
+            x.requests.clear();
+            UUID oldSelection=x.connections().sourceSelection(x.owner,x.account);
+            x.reconnectSnapshot("another-source");
+            assertNull(x.connections().advanceOwnerImport(x.owner,x.account,old));
+            assertNull(x.connections().requestOwnerImport(x.owner,x.account,QUERY,oldSelection));
+            assertTrue(x.connections().sourceHistory(x.owner,x.account,0,25).items().isEmpty());
+            assertNull(x.connections().sourceHistory(x.owner+1,x.account,0,25));
+            var item=cashItem("new-source-operation",500_000_000,false);
+            x.source.set((body,n) -> Reply.ok(ending(item)));
+            UUID observation=null;
+            for (int repeat=0;repeat<2;repeat++) {
+                var started=x.connections().requestOwnerImport(x.owner,x.account,QUERY);
+                assertNotNull(started,"The current source must be readable without continuity proof");
+                x.run=started.runId();
+                assertNotEquals(old,x.run);
+                x.connections().advanceOwnerImport(x.owner,x.account,x.run);
+                x.exchangeKafka(true);
+                var done=x.connections().advanceOwnerImport(x.owner,x.account,x.run);
+                assertEquals("success",done.status());
+                assertNull(done.reason());
+                assertEquals("closed",done.stage());
+                assertNotNull(done.lastSynchronization());
+                var rows=x.connections().sourceHistory(x.owner,x.account,0,25).items();
+                assertEquals(1,rows.size());
+                if (observation!=null) assertEquals(observation,rows.getFirst().id());
+                observation=rows.getFirst().id();
+                assertEquals("12.5",rows.getFirst().paymentAmount());
+                assertFalse(rows.getFirst().applied());
+                assertEquals(0,x.ledgerEffects());
+            }
+            assertEquals(List.of("another-source","another-source"),x.requests.stream().map(r -> r.path("accountId").asText()).toList());
+            x.reconnectSnapshot("another-source");
+            assertEquals(observation,x.connections().sourceHistory(x.owner,x.account,0,25).items().getFirst().id());
+            x.reconnectSnapshot(EXT);
+            assertTrue(x.connections().sourceHistory(x.owner,x.account,0,25).items().isEmpty());
+            assertTrue(x.connections().revoke(x.owner,x.account));
+            assertNull(x.connections().sourceHistory(x.owner,x.account,0,25));
+            assertEquals("12.25",x.connections().legacyHistory(x.owner,x.account,0,25).items().getFirst().paymentAmount());
+            assertNull(x.connections().legacyHistory(x.owner+1,x.account,0,25));
+        }
+    }
+
+    @org.junit.jupiter.api.Timeout(240)
+    @Test void sourceHistoryIsCompletePagedAndCalendarUsesMoscowDatesWithoutPosting() throws Exception {
+        try (var x=new Fixture(false)) {
+            var query=new BrokerAcquisition.Query(Instant.parse("2026-01-01T00:00:00Z"),
+                    Instant.parse("2026-12-17T00:00:00Z"),100,null,null,null,false,false,false);
+            x.source.set((body,n) -> Reply.ok(syntheticHistoryPage(n%7)));
+            long effects=portfolioAdmin.sql("SELECT count(*) FROM ledger_operation").query(Long.class).single();
+            for (int repeat=0;repeat<2;repeat++) {
+                var started=x.connections().requestOwnerImport(x.owner,x.account,query);
+                assertNotNull(started); x.run=started.runId();
+                for (int page=0;page<7;page++) x.connections().advanceOwnerImport(x.owner,x.account,x.run);
+                x.exchangeKafka(false);
+                BrokerConnections.ImportView done=null;
+                for (int attempt=0;attempt<40;attempt++) {
+                    done=x.connections().advanceOwnerImport(x.owner,x.account,x.run);
+                    if (!"running".equals(done.status())) break;
+                    Thread.sleep(done.retryable()?1100:20);
+                }
+                assertNotNull(done); assertEquals("success",done.status(),"run did not close: "+done); assertNull(done.reason());
+                assertEquals(604,done.observed()); assertEquals(7,done.received()); assertNotNull(done.lastSynchronization());
+                assertEquals(604,x.connections().sourceHistory(x.owner,x.account,0,100).total());
+            }
+            // Existing rows retain the old transport outcome; the source-only API derives the successful saved scan.
+            portfolioAdmin.sql("UPDATE broker_import_run SET status='partial',reason='observations_need_adjudication' WHERE run_id=:run")
+                    .param("run",x.run).update();
+            assertEquals("success",x.connections().sourceImport(x.owner,x.account).status());
+            assertEquals(604,portfolioAdmin.sql("SELECT count(*) FROM broker_source_observation WHERE account_id=:account")
+                    .param("account",x.account).query(Integer.class).single(),"Changed transport cursors do not create economic duplicates");
+
+            var first=x.connections().sourceHistory(x.owner,x.account,0,100);
+            assertEquals(604,first.total()); assertEquals(526,first.executed()); assertEquals(78,first.canceled());
+            assertEquals(100,first.items().size()); assertTrue(first.hasMore());
+            var last=x.connections().sourceHistory(x.owner,x.account,600,100);
+            assertEquals(4,last.items().size()); assertFalse(last.hasMore());
+            var dividends=x.connections().sourceHistory(x.owner,x.account,0,100,
+                    new BrokerImportInbox.HistoryFilter(null,null,"OPERATION_TYPE_DIVIDEND",null,null));
+            assertEquals(42,dividends.filtered()); assertEquals(604,dividends.total());
+            assertEquals(84,x.connections().sourceHistory(x.owner,x.account,0,100,
+                    new BrokerImportInbox.HistoryFilter(null,null,null,"DIV",null)).filtered());
+            assertEquals(78,x.connections().sourceHistory(x.owner,x.account,0,100,
+                    new BrokerImportInbox.HistoryFilter(null,null,null,null,"OPERATION_STATE_CANCELED")).filtered());
+            var calendar=x.connections().sourceCalendar(x.owner,x.account,java.time.YearMonth.of(2026,12));
+            assertEquals(121,calendar.payments().size()); assertEquals(42,calendar.taxes().size());
+            assertTrue(calendar.payments().stream().filter(p -> p.type().equals("OPERATION_TYPE_COUPON"))
+                    .allMatch(p -> p.day().equals("2026-12-16")));
+            assertTrue(calendar.payments().stream().filter(p -> p.type().equals("OPERATION_TYPE_DIVIDEND"))
+                    .allMatch(p -> p.day().equals("2026-12-15")));
+            assertCalendarTotal(calendar,"OPERATION_TYPE_DIVIDEND","RUB",new java.math.BigDecimal("10.25").multiply(java.math.BigDecimal.valueOf(42)));
+            assertCalendarTotal(calendar,"OPERATION_TYPE_COUPON","RUB",new java.math.BigDecimal("20.50").multiply(java.math.BigDecimal.valueOf(79)));
+            assertCalendarTotal(calendar,"OPERATION_TYPE_DIVIDEND_TAX","RUB",new java.math.BigDecimal("-1.33").multiply(java.math.BigDecimal.valueOf(42)));
+            assertEquals(effects,portfolioAdmin.sql("SELECT count(*) FROM ledger_operation").query(Long.class).single());
+
+            var mvc=org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
+                    new BrokerConnectionsController(new org.springframework.beans.factory.support.StaticListableBeanFactory(
+                            Map.of("connections",x.connections())).getBeanProvider(BrokerConnections.class)))
+                    .setCustomArgumentResolvers(new org.springframework.security.web.method.annotation.AuthenticationPrincipalArgumentResolver()).build();
+            var security=org.springframework.security.core.context.SecurityContextHolder.getContext();
+            try {
+                security.setAuthentication(new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
+                        new com.mikhail.portfolio.security.SessionUser(x.owner,"fixture@invalid","unused"),null,List.of()));
+                String base="/api/broker-connections/"+x.account+"/history";
+                mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(base)
+                                .param("offset","600").param("limit","100"))
+                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.total").value(604))
+                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.items.length()").value(4));
+                var sameDay = calendar.payments().stream().filter(p -> p.type().equals("OPERATION_TYPE_DIVIDEND"))
+                        .limit(2).toList();
+                assertEquals(2, sameDay.size());
+                assertEquals(sameDay.get(0).ticker(), sameDay.get(1).ticker());
+                for (var payout : sameDay) {
+                    mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(base)
+                                    .param("operationId", payout.id().toString()))
+                            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.filtered").value(1))
+                            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.items.length()").value(1))
+                            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.items[0].id").value(payout.id().toString()));
+                }
+                mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(base).param("calendar","true"))
+                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.month").exists())
+                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.payments").isArray());
+                mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(base).param("month","2026-12"))
+                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.payments.length()").value(121))
+                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.taxes.length()").value(42));
+                mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(base)
+                                .param("type","OPERATION_TYPE_DIVIDEND").param("from","2026-12-15").param("to","2026-12-15"))
+                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.filtered").value(42));
+                assertEquals(400,mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(base)
+                        .param("month","not-a-month")).andReturn().getResponse().getStatus());
+                security.setAuthentication(new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
+                        new com.mikhail.portfolio.security.SessionUser(x.owner+1,"other@invalid","unused"),null,List.of()));
+                assertEquals(404,mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(base)
+                        .param("month","2026-12")).andReturn().getResponse().getStatus());
+            } finally { org.springframework.security.core.context.SecurityContextHolder.clearContext(); }
+
+            x.source.set((body,n) -> Reply.ok(EMPTY_END));
+            var empty=x.connections().requestOwnerImport(x.owner,x.account,query); x.run=empty.runId();
+            x.connections().advanceOwnerImport(x.owner,x.account,x.run); x.exchangeKafka(false);
+            empty=x.connections().advanceOwnerImport(x.owner,x.account,x.run);
+            for (int attempt=0;attempt<40 && "running".equals(empty.status());attempt++) {
+                Thread.sleep(empty.retryable()?1100:20);
+                empty=x.connections().advanceOwnerImport(x.owner,x.account,x.run);
+            }
+            assertEquals("success",empty.status()); assertEquals(0,empty.observed());
+            assertEquals(604,x.connections().sourceHistory(x.owner,x.account,0,1).total());
+        }
+    }
+
+    private static void assertCalendarTotal(BrokerImportInbox.SourceCalendar calendar,String type,String currency,
+                                            java.math.BigDecimal expected) {
+        var actual=calendar.totals().stream().filter(t -> t.type().equals(type) && t.currency().equals(currency))
+                .findFirst().orElseThrow();
+        assertEquals(0,expected.compareTo(new java.math.BigDecimal(actual.amount())));
+    }
+
+    private static String syntheticHistoryPage(int page) {
+        var response=JSON.createObjectNode(); response.put("hasNext",page<6);
+        if (page<6) response.put("nextCursor","transport-page-"+(page+1));
+        var items=response.putArray("items");
+        int from=page*100,to=Math.min(604,from+100);
+        for (int i=from;i<to;i++) {
+            var item=items.addObject().put("id","economic-operation-"+i).put("cursor","transport-cursor-"+page);
+            boolean canceled=i<78;
+            item.put("state",canceled ? "OPERATION_STATE_CANCELED" : "OPERATION_STATE_EXECUTED");
+            int executed=i-78;
+            String type=canceled || executed<0 || executed>=163 ? "OPERATION_TYPE_BUY" : executed<42 ? "OPERATION_TYPE_DIVIDEND"
+                    : executed<121 ? "OPERATION_TYPE_COUPON" : "OPERATION_TYPE_DIVIDEND_TAX";
+            item.put("type",type);
+            String date=switch (type) {
+                case "OPERATION_TYPE_DIVIDEND","OPERATION_TYPE_DIVIDEND_TAX" -> "2026-12-15T20:30:00Z";
+                case "OPERATION_TYPE_COUPON" -> "2026-12-15T21:30:00Z";
+                default -> "2026-01-02T03:04:05Z";
+            };
+            item.put("date",date);
+            if (type.equals("OPERATION_TYPE_BUY")) {
+                item.put("ticker","SHARE").put("instrumentName","Synthetic share").put("quantity","1");
+                item.putObject("price").put("currency","rub").put("units","100");
+            } else {
+                item.put("ticker",type.equals("OPERATION_TYPE_COUPON") ? "BOND" : "DIV")
+                        .put("instrumentName",type.equals("OPERATION_TYPE_COUPON") ? "Synthetic bond" : "Synthetic dividend share");
+            }
+            String amount=switch (type) {
+                case "OPERATION_TYPE_DIVIDEND" -> "10.25"; case "OPERATION_TYPE_COUPON" -> "20.50";
+                case "OPERATION_TYPE_DIVIDEND_TAX" -> "-1.33"; default -> "-100";
+            };
+            var money=new java.math.BigDecimal(amount);
+            var payment=item.putObject("payment").put("currency","rub");
+            payment.put("units",Long.toString(money.longValue()));
+            payment.put("nano",money.remainder(java.math.BigDecimal.ONE).movePointRight(9).intValue());
+        }
+        return JSON.writeValueAsString(response);
+    }
+    @Test void sourceFailureIsNotReportedAsSuccessfulSynchronization() throws Exception {
+        try (var x=new Fixture(false)) {
+            x.source.set((body,n) -> Reply.ok(page(CURSOR,ITEM)));
+            var started=x.connections().requestOwnerImport(x.owner,x.account,QUERY); x.run=started.runId();
+            x.connections().advanceOwnerImport(x.owner,x.account,x.run);
+            var failed=x.connections().advanceOwnerImport(x.owner,x.account,x.run);
+            assertNotEquals("success",failed.status());
+            assertEquals("cursor_cycle",failed.reason());
+            assertNull(failed.lastSynchronization());
         }
     }
 
@@ -202,7 +410,7 @@ class BrokerAcquisitionIntegrationTest {
                 var advanced=mvc.perform(tick).andReturn().getResponse();
                 assertEquals(200,advanced.getStatus());
                 var view=JSON.readTree(advanced.getContentAsString());
-                assertEquals("partial",view.path("status").asText());
+                assertEquals("success",view.path("status").asText());
                 assertEquals(2,view.path("fetched").asInt());
                 assertEquals(2,view.path("received").asInt());
                 assertEquals(0,view.path("applied").asInt());
@@ -211,6 +419,52 @@ class BrokerAcquisitionIntegrationTest {
                         new com.mikhail.portfolio.security.SessionUser(x.owner+1,"other@invalid","unused"),null,List.of()));
                 assertEquals(404,mvc.perform(tick).andReturn().getResponse().getStatus());
                 assertEquals(2,x.hits.get());
+            } finally { org.springframework.security.core.context.SecurityContextHolder.clearContext(); }
+        }
+    }
+
+    @Test void ownerCanInspectImportedObservationsWithoutPostingThem() throws Exception {
+        try (var x=new Fixture()) {
+            var mvc=org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
+                    new BrokerConnectionsController(new org.springframework.beans.factory.support.StaticListableBeanFactory(
+                            Map.of("connections",x.connections())).getBeanProvider(BrokerConnections.class)))
+                    .setCustomArgumentResolvers(new org.springframework.security.web.method.annotation.AuthenticationPrincipalArgumentResolver()).build();
+            String first=cashItem("private-source-id",250_000_000,false);
+            x.source.set((body,n) -> Reply.ok(ending(first+","+ITEM)));
+            assertEquals(Step.COMPLETE,x.advance()); x.exchangeKafka(false);
+            assertTrue(x.connections().transferImportEvidence(x.owner,x.account,x.run,1));
+            assertEquals(2,x.connections().adjudicateImportPage(x.owner,x.account,x.run,1).orElseThrow().pending());
+            String path="/api/broker-connections/"+x.account+"/imports/"+x.run+"/observations";
+            var get=org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(path).param("limit","1");
+            var security=org.springframework.security.core.context.SecurityContextHolder.getContext();
+            try {
+                security.setAuthentication(new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
+                        new com.mikhail.portfolio.security.SessionUser(x.owner,"fixture@invalid","unused"),null,List.of()));
+                var response=mvc.perform(get).andReturn().getResponse();
+                assertEquals(200,response.getStatus(),"Saved source observations are not accessible to the owner");
+                var body=JSON.readTree(response.getContentAsString());
+                assertEquals(1,body.path("items").size()); assertTrue(body.path("hasMore").asBoolean());
+                var next=mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(path)
+                        .param("offset","1").param("limit","1")).andReturn().getResponse();
+                assertEquals(200,next.getStatus());
+                var nextBody=JSON.readTree(next.getContentAsString());
+                assertEquals(1,nextBody.path("items").size()); assertFalse(nextBody.path("hasMore").asBoolean());
+                var rows=List.of(body.path("items").get(0),nextBody.path("items").get(0));
+                assertNotEquals(rows.get(0).path("id"),rows.get(1).path("id"));
+                var cash=rows.stream().filter(row -> row.path("type").asText().equals("OPERATION_TYPE_INPUT")).findFirst().orElseThrow();
+                assertEquals("12.25",cash.path("paymentAmount").asText());
+                assertEquals("RUB",cash.path("paymentCurrency").asText());
+                assertEquals("OPERATION_STATE_EXECUTED",cash.path("sourceStatus").asText());
+                assertFalse(cash.path("applied").asBoolean(true));
+                assertFalse((response.getContentAsString()+next.getContentAsString()).contains("private-source-id"));
+                assertFalse((response.getContentAsString()+next.getContentAsString()).contains(RAW_MARKER));
+                assertEquals("no-store",response.getHeader("Cache-Control"));
+                assertEquals(400,mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(path)
+                        .param("limit","101")).andReturn().getResponse().getStatus());
+                security.setAuthentication(new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
+                        new com.mikhail.portfolio.security.SessionUser(x.owner+1,"other@invalid","unused"),null,List.of()));
+                assertEquals(404,mvc.perform(get).andReturn().getResponse().getStatus());
+                assertEquals(0,x.ledgerEffects()); assertEquals(1,x.hits.get());
             } finally { org.springframework.security.core.context.SecurityContextHolder.clearContext(); }
         }
     }
@@ -380,8 +634,11 @@ class BrokerAcquisitionIntegrationTest {
         }
     }
 
-    @Test void authorityDeniesDifferentScopesAndRevocationAfterSourceResponse() throws Exception {
-        try (var x=new Fixture()) {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    void authorityDeniesDifferentScopesAndRevocationAfterSourceResponse(boolean sourceOnly) throws Exception {
+        try (var x=new Fixture(!sourceOnly)) {
+            if (sourceOnly) x.startSnapshotImport();
             var command=x.command(); var scope=command.scope();
             assertNull(x.connections().startImport(x.owner+1,x.account,QUERY));
             assertEquals(Step.DENIED,x.connections().continueImport(x.owner+1,x.account,x.run));
@@ -390,9 +647,10 @@ class BrokerAcquisitionIntegrationTest {
                     new com.mikhail.common.broker.BrokerScope(scope.depositId(),scope.connectionId(),scope.ownerId()+1,scope.accountId(),scope.environment(),scope.generation()),
                     new com.mikhail.common.broker.BrokerScope(scope.depositId(),scope.connectionId(),scope.ownerId(),UUID.randomUUID(),scope.environment(),scope.generation()),
                     new com.mikhail.common.broker.BrokerScope(scope.depositId(),scope.connectionId(),scope.ownerId(),scope.accountId(),scope.environment(),scope.generation()+1));
-            for (var altered:variants) assertEquals(Step.DENIED,x.dispatch(new BrokerAcquisition(command.runId(),command.attempt(),altered,EXT,QUERY)));
-            assertEquals(Step.DENIED,x.dispatch(new BrokerAcquisition(UUID.randomUUID(),command.attempt(),scope,EXT,QUERY)));
-            assertEquals(Step.DENIED,x.dispatch(new BrokerAcquisition(command.runId(),command.attempt()+1,scope,EXT,QUERY)));
+            for (var altered:variants) assertEquals(Step.DENIED,x.dispatch(new BrokerAcquisition(command.runId(),command.attempt(),altered,EXT,QUERY,sourceOnly)));
+            assertEquals(Step.DENIED,x.dispatch(new BrokerAcquisition(UUID.randomUUID(),command.attempt(),scope,EXT,QUERY,sourceOnly)));
+            assertEquals(Step.DENIED,x.dispatch(new BrokerAcquisition(command.runId(),command.attempt()+1,scope,EXT,QUERY,sourceOnly)));
+            assertEquals(Step.DENIED,x.dispatch(new BrokerAcquisition(command.runId(),command.attempt(),scope,EXT,QUERY,!sourceOnly)));
             assertEquals(0,x.hits.get()); assertEquals(0,x.keys.unwrapped.get());
             x.source.set((body,n) -> { if (n==1) x.connections().revoke(x.owner,x.account); return Reply.ok(page(CURSOR,ITEM)); });
             assertEquals(Step.ADVANCED,x.advance());
@@ -403,13 +661,16 @@ class BrokerAcquisitionIntegrationTest {
             assertEquals(0,x.receivedPages()); assertEquals(0,x.progress().published()); assertEquals(0,x.progress().received());
             assertEquals(1,brokerAdmin.sql("SELECT count(*) FROM broker_sync.outbox WHERE partition_key=:key AND suppressed_at IS NOT NULL")
                     .param("key",x.account.toString()).query(Integer.class).single());
-            System.out.println("E53_SCOPE_OK 6 denied variants no unwrap; late response discarded; committed evidence retained");
+            System.out.println("E53_SCOPE_OK 7 denied variants no unwrap; late response discarded; committed evidence retained");
         }
     }
 
-    @Test void revocationBetweenSendAndReceiveRejectsWithoutIngestionOrAck() throws Exception {
-        try (var x=new Fixture()) {
-            x.source.set((body,n) -> Reply.ok(EMPTY_END));
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    void revocationBetweenSendAndReceiveRejectsWithoutIngestionOrAck(boolean sourceOnly) throws Exception {
+        try (var x=new Fixture(!sourceOnly)) {
+            if (sourceOnly) x.startSnapshotImport();
+            x.source.set((body,n) -> Reply.ok(ending(ITEM)));
             assertEquals(Step.COMPLETE,x.advance());
             var connection=x.kafka();
             try (var sender=connection.producer(); var consumer=connection.consumer("e53-late-"+x.run)) {
@@ -673,8 +934,21 @@ class BrokerAcquisitionIntegrationTest {
             var binding=new BrokerAccountBinding(portfolioDb,portfolioTx);
             assertEquals(BrokerAccountBinding.Result.BOUND,binding.bind(owner,BrokerAccountBinding.Environment.SANDBOX,EXT,account,
                     BrokerAccountBinding.Evidence.FIRST_BINDING));
+            assertTrue(portfolio.authority().preflight(draft,EXT));
             assertTrue(portfolio.authority().activate(draft,EXT));
             if (seedRun) newRun();
+        }
+        void reconnectSnapshot(String ref) {
+            assertTrue(connections().revoke(owner,account));
+            var draft=portfolio.authority().begin(owner,UUID.randomUUID(),"SANDBOX",account);
+            assertTrue(portfolio.authority().reserve(draft));
+            var seededVault=new BrokerCredentialVault(brokerDb,(action,scope,id,value)->action==BrokerCredentialVault.Action.DEPOSIT
+                    && portfolio.authority().permits("DEPOSIT",draft,null,null),keys);
+            seededVault.deposit(new BrokerCredentialVault.Scope(draft.depositId(),draft.connectionId(),owner,account,
+                    BrokerCredentialVault.Environment.SANDBOX,draft.generation()),SECRET.getBytes(StandardCharsets.UTF_8));
+            assertTrue(portfolio.authority().markStored(draft));
+            assertTrue(portfolio.authority().preflight(draft,ref));
+            assertTrue(portfolio.authority().allowSnapshot(draft,ref));
         }
         void snapshot(Instant cut,String cash,boolean complete) {
             portfolioAdmin.sql("""
@@ -718,6 +992,24 @@ class BrokerAcquisitionIntegrationTest {
                             Duration.ofSeconds(4),Duration.ofSeconds(6)),imports);
         }
         BrokerConnections connections() { return portfolio.connections(); }
+        void startSnapshotImport() {
+            reconnectSnapshot(EXT);
+            var job=connections().requestOwnerImport(owner,account,QUERY);
+            assertNotNull(job);
+            run=job.runId();
+            assertTrue(command().sourceOnly());
+        }
+        BrokerConnections.ImportView trustedLedgerImport(BrokerAcquisition.Query query) throws Exception {
+            run=connections().startImport(owner,account,query);
+            assertNotNull(run);
+            assertTrue(receiver.registerOwnerJob(command()));
+            assertEquals(Step.COMPLETE,advance());
+            receiver.ownerStep(run,"COMPLETE",false);
+            exchangeKafka(false);
+            assertTrue(connections().transferImportEvidence(owner,account,run,1));
+            receiver.ownerReview(run,1,connections().adjudicateImportPage(owner,account,run,1).orElseThrow());
+            return connections().reconcileImport(owner,account,run);
+        }
         void newRun() { run=connections().startImport(owner,account,QUERY); assertNotNull(run); }
         BrokerAcquisition command() { return portfolio.authority().currentImport(owner,account,run); }
         Step dispatch(BrokerAcquisition command) { return Step.valueOf(portfolio.peer().call("import-page",command.encode())[0]); }

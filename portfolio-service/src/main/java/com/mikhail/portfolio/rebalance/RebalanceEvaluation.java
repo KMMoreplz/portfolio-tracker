@@ -34,8 +34,30 @@ public record RebalanceEvaluation(
         List<ClassRecommendation> recommendations,
         List<HoldingItem> holdings,
         InstrumentLotEstimate instrumentEstimate,
-        List<String> warnings
+        List<String> warnings,
+        String snapshotAt,
+        BigDecimal fundsValueRub
 ) {
+    public RebalanceEvaluation(UUID accountId, String accountMode, LocalDate asOf, String currency, RebalanceMode mode,
+                               String status, String reason, RebalanceTargetView target, BigDecimal equityValueRub,
+                               BigDecimal bondValueRub, BigDecimal securitiesValueRub, BigDecimal freeCashRub,
+                               BigDecimal totalAccountValueRub, BigDecimal effectiveBudgetRub, boolean budgetFromFreeCash,
+                               boolean actionNeeded, boolean withinThreshold, boolean partialAlignment,
+                               BigDecimal requiredExtraBudgetRub, List<ClassBreakdown> classes,
+                               List<ClassRecommendation> recommendations, List<HoldingItem> holdings,
+                               InstrumentLotEstimate instrumentEstimate, List<String> warnings) {
+        this(accountId, accountMode, asOf, currency, mode, status, reason, target, equityValueRub, bondValueRub,
+                securitiesValueRub, freeCashRub, totalAccountValueRub, effectiveBudgetRub, budgetFromFreeCash,
+                actionNeeded, withinThreshold, partialAlignment, requiredExtraBudgetRub, classes, recommendations,
+                holdings, instrumentEstimate, warnings, null, null);
+    }
+
+    public RebalanceEvaluation withBrokerSnapshot(String receivedAt, BigDecimal fundsValueRub) {
+        return new RebalanceEvaluation(accountId, accountMode, asOf, currency, mode, status, reason, target,
+                equityValueRub, bondValueRub, securitiesValueRub, freeCashRub, totalAccountValueRub, effectiveBudgetRub,
+                budgetFromFreeCash, actionNeeded, withinThreshold, partialAlignment, requiredExtraBudgetRub, classes,
+                recommendations, holdings, instrumentEstimate, warnings, receivedAt, fundsValueRub);
+    }
 
     public record ClassBreakdown(
             AssetClass assetClass,
@@ -56,7 +78,8 @@ public record RebalanceEvaluation(
     }
 
     public record HoldingItem(
-            long instrumentId,
+            Long instrumentId,
+            String sourceInstrumentId,
             String ticker,
             String isin,
             AssetClass assetClass,
@@ -64,6 +87,10 @@ public record RebalanceEvaluation(
             String tradingCurrency,
             BigDecimal valueRub
     ) {
+        public HoldingItem(Long instrumentId, String ticker, String isin, AssetClass assetClass,
+                           BigDecimal quantity, String tradingCurrency, BigDecimal valueRub) {
+            this(instrumentId, null, ticker, isin, assetClass, quantity, tradingCurrency, valueRub);
+        }
     }
 
     public record InstrumentLotEstimate(
