@@ -31,14 +31,14 @@ export default function App() {
   }
 
   return (
-    <SelectedLedgerProvider key={user.id}><PortfoliosProvider>
+    <SelectedLedgerProvider key={user.id}>
       <Routes>
         <Route element={<Layout />}>
           <Route path="/" element={<DashboardPage />} />
-          <Route path="/legacy" element={<LegacyDashboardPage />} />
+          <Route path="/legacy" element={<PortfoliosProvider><LegacyDashboardPage /></PortfoliosProvider>} />
           <Route path="/accounts" element={<AccountsPage />} />
           <Route path="/accounts/:accountId" element={<AccountsPage />} />
-          <Route path="/transactions" element={<TransactionsPage />} />
+          <Route path="/transactions" element={<PortfoliosProvider><TransactionsPage /></PortfoliosProvider>} />
           <Route path="/calendar" element={<CalendarPage />} />
           <Route path="/rebalance" element={<RebalancePage />} />
           <Route path="/security/:ticker" element={<SecurityPage />} />
@@ -48,6 +48,6 @@ export default function App() {
         <Route path="/login" element={<Navigate to="/" replace />} />
         <Route path="/register" element={<Navigate to="/" replace />} />
       </Routes>
-    </PortfoliosProvider></SelectedLedgerProvider>
+    </SelectedLedgerProvider>
   )
 }

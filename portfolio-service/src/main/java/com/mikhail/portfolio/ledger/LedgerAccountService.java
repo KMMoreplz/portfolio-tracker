@@ -145,7 +145,7 @@ public class LedgerAccountService {
     }
 
     @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-    public List<OperationItem> operations(long ownerId, UUID accountId, int limit) {
+    public List<OperationItem> operations(long ownerId, UUID accountId, int limit, UUID operationId) {
         var scope = analytics.scope(ownerId, accountId);
         int boundedLimit = Math.max(1, Math.min(limit, 500));
         return jdbc.sql("""
@@ -179,10 +179,10 @@ public class LedgerAccountService {
                 LEFT JOIN ledger_fee f ON f.operation_id = o.id
                 LEFT JOIN ledger_dividend_tax dt ON dt.operation_id = o.id
                 LEFT JOIN ledger_manual_operation_revision rev_curr ON rev_curr.replacement_id = o.id
-                WHERE o.ledger_id = :ledger
+                WHERE o.ledger_id = :ledger AND (CAST(:operation AS uuid) IS NULL OR o.id = :operation)
                 ORDER BY effective_date DESC NULLS LAST, o.recorded_at DESC, o.id DESC
                 LIMIT :limit
-                """).param("ledger", scope.ledger()).param("limit", boundedLimit)
+                """).param("ledger", scope.ledger()).param("limit", boundedLimit).param("operation", operationId)
                 .query((rs, i) -> new OperationItem(
                         rs.getObject("id", UUID.class),
                         rs.getString("kind"),

@@ -1,31 +1,16 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { request, UNAUTHORIZED_EVENT } from '../api/client'
 
-type ImportRun = {
-  runId: string | null
-  status: 'idle' | 'running' | 'partial' | 'failed' | 'success'
-  stage: string
-  reason: string | null
-  fetched: number
-  staged: number
-  published: number
-  received: number
-  observed: number
-  applied: number
-  pending: number
-  rejected: number
-  retryable: boolean
-  lastSynchronization: string | null
-}
+import { onBrokerConnectionsChanged, type ImportView } from '../api/brokerConnections'
+import { moscowDateTimeText } from '../api/decimal'
 
-const states = {
-  idle: 'Синхронизация не запускалась', running: 'Синхронизация выполняется', partial: 'Результат частичный',
+type ImportRun = ImportView
+
+const states: Record<string, string> = {
+  idle: 'Синхронизация не запускалась', running: 'Синхронизация выполняется', partial: 'Загрузка остановлена; часть страниц сохранена',
   failed: 'Синхронизация остановлена', success: 'Синхронизация завершена',
 }
 const reasons: Record<string, string> = {
-  coverage_unproved: 'Покрытие истории не подтверждено.',
-  source_coverage_unproved: 'Записи за выбранный период загружены из API. Брокер может предоставить неполную историю.',
-  evidence_needed: 'Данные брокера сохранены, но для части записей не хватает подтверждающих сведений для журнала. Кнопки ручного подтверждения для этих записей нет. Повторный импорт сам по себе их не проведёт.',
   retry_backoff: 'Связь временно недоступна. Повторим после паузы.', grant_closed: 'Допуск истёк или отозван. Уже сохранённые данные не удалены.',
   cursor_cycle: 'Брокер вернул повторяющийся курсор. Нужен новый запуск.',
   cursor_rejected: 'Курсор больше не принят. Нужен новый запуск.',
@@ -108,7 +93,9 @@ export function LegacyObservations({ account }: { account: string }) {
   </section>
 }
 
-export default function ImportRunPanel({ account, selection }: { account: string; selection?: string | null }) {
+export default function ImportRunPanel({ account, selection, showHistory = true, onChange }: {
+  account: string; selection?: string | null; showHistory?: boolean; onChange?: (run: ImportView | null) => void;
+}) {
   const base = `/broker-connections/${account}/imports`
   const [run, setRun] = useState<ImportRun>()
   const [from, setFrom] = useState('')
@@ -116,18 +103,25 @@ export default function ImportRunPanel({ account, selection }: { account: string
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [paused, setPaused] = useState(false)
+  const [reload, setReload] = useState(0)
   const life = useRef<AbortController | null>(null)
 
+  useEffect(() => { onChange?.(run ?? null) }, [run, onChange])
+  useEffect(() => onBrokerConnectionsChanged(() => setReload(value => value + 1)), [])
   useEffect(() => {
     const ctrl = new AbortController()
     life.current = ctrl
     const forget = () => ctrl.abort()
     window.addEventListener(UNAUTHORIZED_EVENT, forget)
+    return () => { ctrl.abort(); window.removeEventListener(UNAUTHORIZED_EVENT, forget) }
+  }, [base])
+  useEffect(() => {
+    const ctrl = new AbortController()
     request<ImportRun>(base, { signal: ctrl.signal }).then(value => {
       if (!ctrl.signal.aborted) setRun(value)
     }).catch(() => { if (!ctrl.signal.aborted) setError('Не удалось прочитать состояние импорта.') })
-    return () => { ctrl.abort(); window.removeEventListener(UNAUTHORIZED_EVENT, forget) }
-  }, [base])
+    return () => ctrl.abort()
+  }, [base, reload])
 
   useEffect(() => {
     const signal = life.current?.signal
@@ -172,16 +166,17 @@ export default function ImportRunPanel({ account, selection }: { account: string
       <label className="field"><span className="field-label">Конец периода</span><input type="date" value={to} required disabled={busy || run?.status === 'running'} onChange={event => setTo(event.target.value)} /></label>
       <button type="submit" className="btn" disabled={busy || run?.status === 'running'}>Начать импорт</button>
     </form>
-    <p className="muted">Даты включительно, по UTC. Загруженные данные видны здесь и не меняют финансовый журнал.</p>
+    <p className="muted">Даты включительно, по UTC. Загруженные данные видны в журнале счёта и не меняют финансовый журнал.</p>
     {run && <div role="status" aria-live="polite">
       <strong>{states[run.status]}</strong>
       {run.status === 'running' && <p>{run.stage === 'acquisition' ? 'Чтение страниц брокера' : 'Доставка и проверка операций'}</p>}
-      {run.reason && <p>{reasons[run.reason] ?? 'Для завершения этого запуска нужна проверка.'}</p>}
+      {run.reason && <p>{reasons[run.reason] ?? 'Загрузка остановлена. Проверьте подключение и повторите запуск.'}</p>}
       {run.runId && <p>Страниц сохранено: {run.staged} · Страниц получено: {run.received} · Записей в ответах: {run.observed} · Отклонено: {run.rejected}</p>}
-      {run.lastSynchronization && <p>Последняя завершённая синхронизация: {new Date(run.lastSynchronization).toLocaleString('ru-RU')}</p>}
+      {(run.from || run.to) && <p>Период запроса (UTC): {run.from ?? '…'} — {run.to ?? '…'}</p>}
+      {run.lastSynchronization && <p>Последняя завершённая синхронизация: {moscowDateTimeText(run.lastSynchronization)}</p>}
     </div>}
     {error && <p role="alert">{error}</p>}
     {paused && <button type="button" className="btn" onClick={() => { setError(''); setPaused(false) }}>Продолжить импорт</button>}
-    <ImportedObservations url={`/broker-connections/${account}/history`} refreshKey={run?.stage === 'closed' ? run.runId : null} />
+    {showHistory && <ImportedObservations url={`/broker-connections/${account}/history`} refreshKey={run?.stage === 'closed' ? run.runId : null} />}
   </section>
 }

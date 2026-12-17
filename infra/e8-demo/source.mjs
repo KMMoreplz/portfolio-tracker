@@ -94,6 +94,20 @@ if (process.argv[2] === 'broker') {
         if (mode === 'empty') return json(res, 200, { accountId: account })
         if (mode === 'slow') await new Promise(resolve => setTimeout(resolve, 750))
         const money = (units, nano = 0) => ({ currency: 'rub', units: String(units), nano })
+        if (mode === 'rebalance' || mode === 'rebalance-changed') {
+          const changed = mode === 'rebalance-changed'
+          const positions = [
+            { figi: 'E8FIXTURE001', ticker: 'E8SBER', instrumentType: 'share',
+              quantity: { units: changed ? '200' : '100' }, currentPrice: money(300) },
+            { figi: 'E8FIXTURE002', ticker: 'E8OFZ', instrumentType: 'bond',
+              quantity: { units: changed ? '12' : '20' }, currentPrice: money(987), currentNkd: money(12, 340000000) },
+          ]
+          if (changed) positions.push({ figi: 'E8FIXTURE004', ticker: 'E8OFZ2', instrumentType: 'bond',
+            quantity: { units: '8' }, currentPrice: money(990), currentNkd: money(5) })
+          return json(res, 200, { accountId: account, positions, totalAmountShares: money(changed ? 60000 : 30000),
+            totalAmountBonds: money(20000), totalAmountEtf: money(0), totalAmountCurrencies: money(25000),
+            totalAmountPortfolio: money(changed ? 105000 : 75000) })
+        }
         const positions = [
           { figi: 'E8FIXTURE001', instrumentType: 'share', quantity: { units: '20' }, currentPrice: money(300, 1) },
           { figi: 'E8FIXTURE002', instrumentType: 'bond', quantity: { units: '1', nano: 250000000 },
@@ -110,6 +124,11 @@ if (process.argv[2] === 'broker') {
         })
       }
       if (req.url === brokerPrefix + 'GetSandboxPositions' && [account, otherAccount].includes(args.accountId)) {
+        let mode = ''
+        try { mode = readFileSync('/tmp/e8-portfolio-mode', 'utf8') } catch { /* default fixture */ }
+        if (args.accountId === account && (mode === 'rebalance' || mode === 'rebalance-changed')) {
+          return json(res, 200, { money: [{ currency: 'rub', units: '25000' }], limitsLoadingInProgress: false })
+        }
         return json(res, 200, { money: [{ currency: 'rub', units: args.accountId === account ? '29' : '5', nano: 500000000 }],
           blocked: [{ currency: 'rub', units: '2' }], limitsLoadingInProgress: false })
       }
@@ -120,6 +139,14 @@ if (process.argv[2] === 'broker') {
       if (req.url === brokerPrefix + 'GetSandboxOperationsByCursor' && args.accountId === account) {
         let mode = ''
         try { mode = readFileSync('/tmp/e8-portfolio-mode', 'utf8') } catch { /* default fixture */ }
+        if (mode === 'payment-journal') {
+          const payouts = [
+            ['first', '2026-01-30T21:15:00Z', 11], ['second', '2026-01-30T22:30:00Z', 12],
+            ['next-month', '2026-01-31T21:15:00Z', 13],
+          ].map(([id, date, units]) => ({ id: 'e8-div-' + id, date, ticker: 'E8SBER', figi: 'E8FIXTURE001',
+            type: 'OPERATION_TYPE_DIVIDEND', state: 'OPERATION_STATE_EXECUTED', payment: { currency: 'rub', units: String(units) } }))
+          return json(res, 200, { hasNext: false, items: payouts })
+        }
         const items = Array.from({length: 26}, (_, index) => ({
           id: `e8-cash-${index}`, type: 'OPERATION_TYPE_INPUT', state: 'OPERATION_STATE_EXECUTED',
           payment: {currency: 'rub', units: String(index + 1)}, date: '2026-01-02T03:04:05Z',

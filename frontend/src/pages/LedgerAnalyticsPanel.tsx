@@ -4,43 +4,34 @@ import { CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, X
 import { request } from '../api/client'
 import { formatDate } from '../api/format'
 import { ledgerAnalyticsQuery, ledgerComparisonChartPoints, ledgerDecimal, ledgerPercent, ledgerPercentagePoints, ledgerReason, payoutMatchLabel } from '../api/ledgerAnalytics'
-import type { LedgerAccount, LedgerBenchmark, LedgerCalendar, LedgerHistory, LedgerSummary, LedgerXirr, NativeMoney } from '../api/ledgerAnalytics'
+import type { LedgerBenchmark, LedgerCalendar, LedgerHistory, LedgerSummary, LedgerXirr, NativeMoney } from '../api/ledgerAnalytics'
 import { useSelectedLedger } from '../SelectedLedger'
+import AccountSelector from '../components/AccountSelector'
 
 const displayDate = (date: string | null) => date ? formatDate(date) : 'Неизвестна'
-const label = (account: LedgerAccount) => `${account.mode === 'MANUAL' ? 'Ручной' : 'Брокерский'} · ${account.accountId.slice(0, 8)}`
 const endpoint = (id: string) => `/ledger-accounts/${encodeURIComponent(id)}/analytics`
 const native = (values: NativeMoney) => Object.entries(values).map(([currency, value]) => ledgerDecimal(value, currency)).join('; ') || 'Нет подтверждённых сумм'
 
 export default function LedgerAnalyticsPanel({ view, ticker, accountId }: { view: 'dashboard' | 'calendar' | 'security'; ticker?: string; accountId?: string }) {
-  const { select: rememberAccount } = useSelectedLedger()
-  const [accounts, setAccounts] = useState<LedgerAccount[]>([])
-  const [selection, select] = useState('')
-  const [error, setError] = useState('')
-  useEffect(() => {
-    if (accountId) { rememberAccount(accountId); return }
-    const abort = new AbortController()
-    request<LedgerAccount[]>('/ledger-accounts', { signal: abort.signal }).then(next => {
-      if (!abort.signal.aborted) { setAccounts(next); select(next[0]?.accountId ?? '') }
-    }).catch(() => { if (!abort.signal.aborted) setError('Не удалось загрузить журналы счетов.') })
-    return () => abort.abort()
-  }, [accountId, rememberAccount])
-
-  if (error) return <p role="alert">{error}</p>
-  const current = accountId ?? selection
-  if (!current) return null
+  const { selected, selectedAccount, sourceKey, loaded } = useSelectedLedger()
+  const current = accountId ?? selected
+  if (!loaded && !accountId) return <p>Загрузка счетов…</p>
+  if (!current) return !accountId ? <AccountSelector compact /> : null
+  if (!accountId && selectedAccount?.mode === 'BROKER') {
+    return <section className="card" aria-label="Счёт бумаги">
+      <AccountSelector compact />
+      <p className="muted">Для брокерского счёта доступны текущий состав, сохранённые операции и календарь выплат. Ручная аналитика к ним не применяется.</p>
+      <Link className="btn btn-small" to={`/accounts/${encodeURIComponent(current)}`}>Операции брокера</Link>
+    </section>
+  }
   return <section className="card" aria-label="Аналитика журнала">
-    <h2 className="card-title">{view === 'calendar' ? 'Выплаты по журналу счёта' : 'Аналитика журнала счёта'}</h2>
-    <p className="muted">Отдельно от старого портфеля; суммы и позиции не складываются.</p>
-    {!accountId && <label className="portfolio-select">Журнал счёта:{' '}
-      <select value={selection} onChange={event => select(event.target.value)}>
-        {accounts.map(account => <option key={account.accountId} value={account.accountId}>{label(account)}</option>)}
-      </select>
-    </label>}{' '}
-    <Link className="btn btn-small" to={`/accounts/${encodeURIComponent(current)}`}>Журнал и конфликты</Link>{' '}
+    <h2 className="card-title">{view === 'calendar' ? 'Выплаты по журналу счёта' : 'Аналитика ручного журнала'}</h2>
+    <p className="muted">Только операции выбранного ручного счёта; данные других счетов не складываются.</p>
+    {!accountId && <AccountSelector compact />}
+    <Link className="btn btn-small" to={`/accounts/${encodeURIComponent(current)}`}>Журнал</Link>{' '}
     <Link className="btn btn-small" to={`/rebalance?accountId=${encodeURIComponent(current)}`}>Ребалансировка</Link>
-    {view === 'calendar' ? <Calendar key={current} account={current} /> :
-      <Financials key={current} account={current} ticker={ticker} dashboard={view === 'dashboard'} />}
+    {view === 'calendar' ? <Calendar key={sourceKey || current} account={current} /> :
+      <Financials key={sourceKey || current} account={current} ticker={ticker} dashboard={view === 'dashboard'} />}
   </section>
 }
 

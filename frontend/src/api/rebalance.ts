@@ -43,7 +43,8 @@ export interface ClassRecommendation {
 }
 
 export interface HoldingItem {
-  instrumentId: number
+  instrumentId: number | null
+  sourceInstrumentId: string | null
   ticker: string
   isin: string | null
   assetClass: RebalanceAssetClass
@@ -83,6 +84,7 @@ export interface RebalanceEvaluation {
   target: RebalanceTargetView
   equityValueRub: number | null
   bondValueRub: number | null
+  fundsValueRub?: number | null
   securitiesValueRub: number | null
   freeCashRub: number | null
   totalAccountValueRub: number | null
@@ -97,6 +99,7 @@ export interface RebalanceEvaluation {
   holdings: HoldingItem[]
   instrumentEstimate: InstrumentLotEstimate | null
   warnings: string[]
+  snapshotAt: string | null
 }
 
 export function moscowTodayIso(now = new Date()): string {
@@ -170,8 +173,12 @@ export function rebalanceStatusLabel(status: RebalanceStatus): string {
 export function rebalanceReasonLabel(reason: string | null): string {
   if (!reason) return ''
   const map: Record<string, string> = {
-    broker_import_running: 'Выполняется импорт операций брокера; дождитесь завершения и сверки.',
-    broker_import_partial: 'Импорт брокера выполнен не полностью или сверка не подтверждена; расчёт заблокирован.',
+    current_snapshot_only: 'Для брокерского счёта доступен только расчёт по текущему составу; прошлая дата не восстанавливается из снимка.',
+    broker_snapshot_unavailable: 'Текущий состав брокера недоступен или доступ отозван. Журнал и календарь остаются доступными.',
+    broker_snapshot_incomplete: 'Брокер не подтвердил полный текущий снимок; показаны только известные суммы и позиции.',
+    broker_valuation_unavailable: 'Для части позиций брокер не вернул рублёвую оценку. Нулём она не заменяется.',
+    broker_quantity_unavailable: 'Для части позиций брокер не вернул подтверждённое количество.',
+    broker_cash_unavailable: 'Брокер не вернул подтверждённый остаток рублёвых денежных средств.',
     incomplete_history: 'История счёта неполна или содержит неподтверждённые факты.',
     position_conflict: 'Обнаружено расхождение количества в журнале позиций.',
     before_opening: 'Дата оценки предшествует начальному остатку позиции.',

@@ -3,6 +3,7 @@ import { ApiError, request } from '../api/client'
 import { formatDateTime } from '../api/format'
 import type { Settings } from '../api/types'
 import ErrorBanner from '../components/ErrorBanner'
+import AccountSelector from '../components/AccountSelector'
 import BrokerConnectionsCard from './BrokerConnectionsCard'
 
 /** Настройки: порог алертов на изменение цены и привязка Telegram-бота. */
@@ -113,6 +114,7 @@ export default function SettingsPage() {
   return (
     <section className="page">
       <h1 className="page-title">Настройки</h1>
+      <AccountSelector compact />
 
       <BrokerConnectionsCard demo={demoBot !== null} linkRevision={linkRevision} />
 

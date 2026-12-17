@@ -176,7 +176,8 @@ public final class BrokerConnections {
 
     public record ImportView(UUID runId,String status,String stage,String reason,int fetched,int staged,long published,
                              long received,long observed,long applied,long pending,long rejected,boolean retryable,
-                             com.mikhail.portfolio.events.BrokerReconciliation reconciliation,java.time.OffsetDateTime lastSynchronization) {}
+                             com.mikhail.portfolio.events.BrokerReconciliation reconciliation,java.time.OffsetDateTime lastSynchronization,
+                             java.time.Instant from,java.time.Instant to) {}
 
     public ImportView requestOwnerImport(long owner,UUID account,BrokerAcquisition.Query query) {
         return requestOwnerImport(owner,account,query,null);
@@ -229,13 +230,25 @@ public final class BrokerConnections {
     }
 
     private static ImportView idle() {
-        return new ImportView(null,"idle","idle",null,0,0,0,0,0,0,0,0,false,null,null);
+        return new ImportView(null,"idle","idle",null,0,0,0,0,0,0,0,0,false,null,null,null,null);
     }
 
     public BrokerImportInbox.ImportedObservations sourceHistory(long owner,UUID account,int offset,int limit) {
+        return sourceHistory(owner,account,offset,limit,BrokerImportInbox.HistoryFilter.all());
+    }
+
+    public BrokerImportInbox.ImportedObservations sourceHistory(long owner,UUID account,int offset,int limit,
+                                                                 BrokerImportInbox.HistoryFilter filter) {
         var selected=authority.portfolioScope(owner,account,true);
         if (imports==null || selected==null) return null;
-        var result=imports.sourceHistory(owner,account,selected.scope().environment(),selected.ref(),offset,limit);
+        var result=imports.sourceHistory(owner,account,selected.scope().environment(),selected.ref(),offset,limit,filter);
+        return authority.currentSource(selected) ? result : null;
+    }
+
+    public BrokerImportInbox.SourceCalendar sourceCalendar(long owner,UUID account,java.time.YearMonth month) {
+        var selected=authority.portfolioScope(owner,account,true);
+        if (imports==null || selected==null) return null;
+        var result=imports.sourceCalendar(owner,account,selected.scope().environment(),selected.ref(),month);
         return authority.currentSource(selected) ? result : null;
     }
 
@@ -306,22 +319,24 @@ public final class BrokerConnections {
                                   boolean source,java.time.OffsetDateTime lastSynchronization) {
         long parked=progress==null ? 0 : progress.parked();
         boolean denied=command==null;
-        boolean stopped=stopped(job.sourceStep()) || job.transportConflict() || parked>0 || denied;
+        boolean stopped=stopped(job.sourceStep()) || job.transportConflict() || parked>0 || denied || source && job.conflicts()>0;
         boolean done=job.completeScan();
-        var reason=job.transportConflict() ? "delivery_conflict" : parked>0 ? "delivery_parked" : source && done ? "source_coverage_unproved" : denied ? "grant_closed"
+        boolean sourceSuccess=source && done && !stopped;
+        var reason=sourceSuccess ? null : job.transportConflict() ? "delivery_conflict" : parked>0 ? "delivery_parked" : denied ? "grant_closed"
                 : stopped ? job.sourceStep().toLowerCase(java.util.Locale.ROOT)
                 : done && job.conflicts()>0 ? "statement_conflict" : done && job.reviewPending()>0 ? "evidence_needed"
                 : done ? "coverage_unproved" : job.waiting() ? "retry_backoff" : null;
-        var state=done ? "partial" : stopped ? (job.received()>0 || progress!=null && progress.staged()>0 ? "partial" : "failed") : "running";
+        var state=sourceSuccess ? "success" : done ? "partial" : stopped ? (job.received()>0 || progress!=null && progress.staged()>0 ? "partial" : "failed") : "running";
         var stage=done || stopped ? "closed" : job.sourceStep().equals("COMPLETE") ? "delivery_review" : "acquisition";
         int staged=progress==null ? (int)job.received() : progress.staged();
         var report=source ? null : imports.savedReconciliation(job.runId()).orElse(null);
-        if (done && !stopped && report!=null && !report.reason().equals("application_incomplete")) {
+        if (!source && done && !stopped && report!=null && !report.reason().equals("application_incomplete")) {
             state=report.status().equals("conflict") ? "partial" : report.status(); reason=report.reason();
         }
         return new ImportView(job.runId(),state,stage,reason,staged,staged,progress==null ? job.received() : progress.published(),
                 job.received(),job.observed(),job.applied(),Math.max(0,job.observed()-job.applied()-job.conflicts()),
-                job.conflicts()+parked,job.waiting()&&!stopped,report,lastSynchronization);
+                job.conflicts()+parked,job.waiting()&&!stopped,report,lastSynchronization,
+                command==null ? null : command.query().from(),command==null ? null : command.query().to());
     }
 
     /** Re-authorize the same command, including after a lost peer response. Never allocate a replacement implicitly. */

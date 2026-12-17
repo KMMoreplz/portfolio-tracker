@@ -57,7 +57,7 @@ def main():
     suffix = secrets.token_hex(5)
     email = f'e8-{suffix}@fixture.invalid'
     password = secrets.token_urlsafe(24)
-    outside, errors, deposits, submissions = [], [], [], []
+    outside, errors, deposits, submissions, old_portfolio_requests = [], [], [], [], []
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=args.chrome, args=[
             '--disable-background-networking', '--no-proxy-server',
@@ -67,6 +67,8 @@ def main():
         def restrict(route):
             req = route.request
             url = urlsplit(req.url)
+            if url.path.startswith('/api/portfolios'):
+                old_portfolio_requests.append(url.path)
             if req.method == 'POST' and req.url in (web + '/api/broker-connections/drafts', deposit):
                 submissions.append(req.url)
             if f'{url.scheme}://{url.netloc}' == web and TOKEN not in (req.post_data or '') + req.url:
@@ -131,6 +133,8 @@ def main():
         history_path = f'/api/broker-connections/{account_id}/history'
         share_path = f'/api/broker-connections/{account_id}/telegram'
         overview_path = f'/api/ledger-accounts/{account_id}'
+        rebalance_path = overview_path + '/rebalance'
+        read_json = 'async p => { const r = await fetch(p); if (!r.ok) throw Error(r.status); return r.json(); }'
         def mutate(tab, path, body, method='POST'):
             return tab.evaluate('''async ([path, body, method]) => {
                 const csrf = await (await fetch('/api/auth/csrf')).json();
@@ -148,7 +152,9 @@ def main():
             return page.evaluate('async path => (await (await fetch(path)).json()).operationsCount', overview_path)
 
         account_link.click()
-        expect(page.get_by_role('heading', name='Дашборд')).to_be_visible()
+        expect(page.get_by_role('heading', name='Главная')).to_be_visible()
+        with page.expect_response(lambda r: r.url.endswith('/ledger-accounts') and r.request.method == 'GET'):
+            page.evaluate("window.dispatchEvent(new Event('focus'))")
         holdings = page.get_by_role('table', name='Позиции по данным Т-Инвестиций')
         expect(holdings.get_by_role('row', name=re.compile(r'E8SBER.*300\.000000001.*6000\.00000002'))).to_be_visible()
         expect(holdings.get_by_role('row', name=re.compile(r'E8FIXTURE002.*1\.25.*1000.*12\.34'))).to_be_visible()
@@ -177,11 +183,11 @@ def main():
         portfolio_mode('slow')
         with page.expect_request(lambda r: r.url.endswith(snapshot_path)):
             page.get_by_role('button', name='Обновить состав').click()
-        page.get_by_label('Источник портфеля').select_option(manual_id)
+        page.get_by_label('Текущий счёт').select_option(manual_id)
         expect(page.get_by_label('Аналитика журнала')).to_be_visible()
         expect(holdings).to_have_count(0)
         portfolio_mode('default')
-        page.get_by_label('Источник портфеля').select_option(account_id)
+        page.get_by_label('Текущий счёт').select_option(account_id)
         expect(holdings.get_by_text('E8SBER')).to_be_visible()
         assert page.evaluate('async path => (await fetch(path)).status',
                              '/api/telegram/ledger-accounts/' + account_id + '/broker-portfolio') == 404
@@ -198,6 +204,45 @@ def main():
         assert stranger.evaluate('async path => (await fetch(path)).status', share_path) == 404
         foreign.close()
         print('DOCKER_BROKER_SNAPSHOT_OK money, partial, empty, source-unavailable, switch, other owner; effects=0', flush=True)
+        assert mutate(page, rebalance_path + '/target', {
+            'equityPercent': 60, 'bondPercent': 40, 'deviationThresholdPp': 5, 'minAmountRub': 1000,
+        }, method='PUT') == 200
+        portfolio_mode('rebalance')
+        snap = page.evaluate(read_json, snapshot_path)
+        assert snap['partial'] is False and snap['bondsRub'] == '20000' and snap['cashRub'] == '25000', snap
+        assert snap['positions'][1]['valueRub'] is None, snap
+        balanced = page.evaluate(read_json, rebalance_path)
+        assert (balanced['status'], balanced['equityValueRub'], balanced['bondValueRub'],
+                balanced['securitiesValueRub'], balanced['freeCashRub'], balanced['totalAccountValueRub']) == (
+                    'within_threshold', 30000, 20000, 50000, 25000, 75000), balanced
+        assert [c['currentSharePercent'] for c in balanced['classes']] == [60, 40], balanced
+        assert balanced['holdings'][1]['valueRub'] is None, balanced
+        portfolio_mode('rebalance-changed')
+        changed = page.evaluate(read_json, rebalance_path)
+        assert (changed['status'], changed['totalAccountValueRub'], changed['effectiveBudgetRub'],
+                changed['budgetFromFreeCash']) == ('action_required', 105000, 25000, True), changed
+        assert [c['currentSharePercent'] for c in changed['classes']] == [75, 25], changed
+        assert [h['valueRub'] for h in changed['holdings']] == [60000, None, None], changed
+        assert [(r['action'], r['amountRub']) for r in changed['recommendations']] == [('BUY', 3000), ('BUY', 22000)], changed
+        transfer = page.evaluate(read_json, rebalance_path + '?mode=TRANSFER')
+        assert transfer['effectiveBudgetRub'] == 0, transfer
+        assert [(r['action'], r['amountRub']) for r in transfer['recommendations']] == [('SELL', 12000), ('BUY', 12000)], transfer
+        portfolio_mode('error')
+        denied = page.evaluate(read_json, rebalance_path)
+        assert (denied['status'], denied['reason'], denied['holdings']) == ('blocked', 'broker_snapshot_unavailable', []), denied
+        portfolio_mode('default')
+        fund = page.evaluate(read_json, rebalance_path)
+        assert (fund['status'], fund['reason'], fund['equityValueRub'], fund['bondValueRub'],
+                fund['fundsValueRub'], fund['freeCashRub'], fund['totalAccountValueRub']) == (
+                    'blocked', 'unknown_asset_class', 6000, 1265, 30, 29.5, 7325), fund
+        assert not fund['classes'] and not fund['recommendations'], fund
+        assert any(h['ticker'] == 'E8FUND' and h['assetClass'] == 'UNKNOWN' for h in fund['holdings']), fund
+        page.goto(web + '/rebalance?accountId=' + account_id)
+        expect(page.get_by_text('Источники не сообщают состав активов фондов', exact=False)).to_be_visible()
+        expect(page.get_by_text('Фонды:', exact=False)).to_be_visible()
+        expect(page.get_by_role('row').filter(has_text='E8FUND')).to_contain_text('Неизвестный класс')
+        assert ledger_count() == 0
+        print('E8_REBALANCE_OK via nginx: 60/40, 75/25, contribution 3000/22000, transfer -12000/+12000, funds=30, failure closed', flush=True)
         page.goto(web + '/settings')
         imports_path = f'/api/broker-connections/{account_id}/imports'
         assert page.evaluate('async path => (await (await fetch(path)).json()).status', imports_path) == 'idle'
@@ -230,32 +275,36 @@ def main():
         page.get_by_label('Начало периода').fill('2026-01-02')
         page.get_by_label('Конец периода').fill('2026-01-03')
         page.get_by_role('button', name='Начать импорт').click()
-        partial = page.get_by_text('Результат частичный', exact=True)
-        expect(partial).to_be_visible(timeout=45_000)
-        expect(page.get_by_text('Записи за выбранный период загружены из API.', exact=False)).to_be_visible()
+        success = page.get_by_text('Синхронизация завершена', exact=True).first
+        expect(success).to_be_visible(timeout=45_000)
         expect(page.get_by_text('Последняя завершённая синхронизация:', exact=False)).to_be_visible()
         expect(page.get_by_text('Страниц получено: 1', exact=False)).to_be_visible()
-        page.get_by_role('button', name='Посмотреть данные брокера').click()
-        next_page = page.get_by_role('button', name='Следующая страница')
-        observed = page.get_by_role('table', name='Загруженные данные брокера')
-        expect(observed.locator('tbody tr')).to_have_count(25)
-        expect(next_page).to_be_enabled()
-        next_page.click()
-        expect(observed.locator('tbody tr')).to_have_count(1)
-        expect(next_page).to_be_disabled()
+        page.goto(web + '/accounts/' + account_id)
+        observed = page.get_by_role('table', name='Операции Т-Инвестиций')
+        expect(observed.locator('tbody tr')).to_have_count(26)
+        expect(page.get_by_role('button', name='Следующая страница')).to_be_disabled()
         assert ledger_count() == 0
+        page.goto(web + '/calendar')
+        expect(page.get_by_role('heading', name='Календарь выплат')).to_be_visible()
+        with page.expect_response(lambda r: '/history?calendar=true&month=2026-01' in r.url):
+            page.get_by_label('Месяц').fill('2026-01')
+        expect(page.get_by_text('В этом месяце исполненных дивидендов и купонов нет.')).to_be_visible()
+        assert page.evaluate('async p => (await (await fetch(p+"?month=2026-01")).json()).payments.length', history_path) == 0
+        page.goto(web + '/settings')
+        page.get_by_label('Начало периода').fill('2026-01-02')
+        page.get_by_label('Конец периода').fill('2026-01-03')
         with page.expect_response(lambda r: r.url.endswith(imports_path) and r.request.method == 'POST') as repeat:
             page.get_by_role('button', name='Начать импорт').click()
         assert repeat.value.ok
         page.wait_for_function('''async (path) => {
             const result = await (await fetch(path)).json();
-            return result.status === 'partial' && result.observed === 26 && result.applied === 0;
+            return result.status === 'success' && result.observed === 26 && result.applied === 0;
         }''', arg=imports_path, polling=500, timeout=45_000)
-        expect(partial).to_be_visible(timeout=45_000)
+        expect(success).to_be_visible(timeout=45_000)
         assert page.evaluate('async p => (await (await fetch(p+"?limit=100")).json()).items.length', history_path) == 26
         assert ledger_count() == 0
         page.reload()
-        expect(partial).to_be_visible()
+        expect(success).to_be_visible()
         print('DOCKER_BROKER_IMPORT_OK', flush=True)
 
         command(*cli, 'restart', 'portfolio-service', 'broker-sync-service', 'telegram-bot-service', env=env)
@@ -266,7 +315,7 @@ def main():
         page.get_by_role('button', name='Войти', exact=True).click()
         page.wait_for_url(web + '/')
         page.goto(web + '/settings')
-        expect(partial).to_be_visible()
+        expect(success).to_be_visible()
         page.goto(web + account_path)
         expect(holdings.get_by_role('row', name=re.compile('E8SBER.*20'))).to_be_visible()
         assert ledger_count() == 0
@@ -281,10 +330,12 @@ def main():
         settings.goto(web + '/settings')
         settings.get_by_role('button', name='Отозвать доступ').click()
         expect(settings.get_by_text('Доступ отозван. Журнал сохранён.')).to_be_visible(timeout=30_000)
-        expect(page.get_by_text('Запрошенный счёт недоступен', exact=False)).to_be_visible()
+        expect(page.get_by_text('Указанный счёт не найден или больше недоступен', exact=False)).to_be_visible()
         expect(holdings).to_have_count(0)
         expect(settings.get_by_role('button', name='Начать импорт')).to_have_count(0)
         assert settings.evaluate('async path => (await fetch(path)).status', history_path) == 404
+        revoked = settings.evaluate(read_json, rebalance_path)
+        assert (revoked['status'], revoked['reason'], revoked['holdings']) == ('blocked', 'broker_snapshot_unavailable', []), revoked
         assert 'E8FIXTURE002' not in chat('/portfolio', '• SBER — 2')
         assert ledger_count() == 0
         settings.get_by_role('button', name='Переподключить').click()
@@ -298,7 +349,7 @@ def main():
         expect(settings.get_by_role('row', name=re.compile('E8SBER.*20'))).to_be_visible()
         expect(settings.get_by_role('button', name='Начать импорт')).to_be_enabled()
         assert settings.evaluate('async path => (await fetch(path)).status', snapshot_path) == 200
-        expect(page.get_by_text('Т-Инвестиции · подключён', exact=True)).to_be_visible()
+        expect(page.get_by_role('heading', name='Текущий состав Т-Инвестиций')).to_be_visible()
         expect(holdings.get_by_role('row', name=re.compile('E8SBER.*20'))).to_be_visible()
         consent = settings.get_by_role('checkbox', name='Показывать состав в Telegram')
         expect(consent).not_to_be_checked()
@@ -311,9 +362,10 @@ def main():
         settings.get_by_label('Конец периода').fill('2026-01-03')
         settings.get_by_role('button', name='Начать импорт').click()
         expect(settings.get_by_text('Записей в ответах: 27', exact=False)).to_be_visible(timeout=45_000)
-        expect(settings.get_by_text('Записи за выбранный период загружены из API.', exact=False)).to_be_visible(timeout=45_000)
-        settings.get_by_role('button', name='Посмотреть данные брокера').click()
-        expect(settings.get_by_role('table', name='Загруженные данные брокера').get_by_text('777 RUB')).to_be_visible()
+        expect(settings.get_by_text('Синхронизация завершена', exact=True)).to_be_visible(timeout=45_000)
+        settings.goto(web + '/accounts/' + account_id)
+        expect(settings.get_by_role('table', name='Операции Т-Инвестиций').get_by_text('777 RUB')).to_be_visible()
+        settings.goto(web + '/settings')
         assert settings.evaluate('async p => (await (await fetch(p+"?limit=100")).json()).items.length', history_path) == 27
         assert len(deposits) == 2
         expect(consent).to_be_enabled()
@@ -395,8 +447,62 @@ def main():
         assert settings.evaluate('async p => (await (await fetch(p+"?limit=100")).json()).items.length', history_path) == 27
         settings.get_by_role('link', name='Текущий состав на главной').click()
         expect(settings.get_by_role('row', name=re.compile('E8SBER.*20'))).to_be_visible()
-        settings.get_by_label('Источник портфеля:').select_option(manual_id)
+        settings.get_by_label('Текущий счёт').select_option(manual_id)
         expect(settings.get_by_role('table', name='Позиции по данным Т-Инвестиций')).to_have_count(0)
+        settings.goto(web + '/settings')
+        portfolio_mode('payment-journal')
+        settings.get_by_label('Начало периода').fill('2026-01-30')
+        settings.get_by_label('Конец периода').fill('2026-02-02')
+        with settings.expect_response(lambda r: r.url.endswith(imports_path) and r.request.method == 'POST') as payout_import:
+            settings.get_by_role('button', name='Начать импорт').click()
+        assert payout_import.value.ok
+        expect(settings.get_by_text('Записей в ответах: 3', exact=False)).to_be_visible(timeout=45_000)
+        expect(settings.get_by_text('Синхронизация завершена', exact=True)).to_be_visible(timeout=45_000)
+        portfolio_mode('default')
+        settings.goto(web + '/calendar?accountId=' + account_id)
+        month = settings.get_by_label('Месяц')
+        expect(month).to_have_value('2026-02')
+        month.fill('2026-01')
+        payments = settings.get_by_role('table', name='Исполненные выплаты')
+        expect(payments.locator('tbody tr')).to_have_count(2)
+        expect(payments.get_by_text('31.01.2026', exact=True)).to_have_count(2)
+        selected_payment_ids = set()
+        for amount in (11, 12):
+            payout = payments.get_by_role('row').filter(has=settings.get_by_text(f'{amount} RUB', exact=True))
+            link = payout.get_by_role('link', name='В журнал')
+            operation_id = parse_qs(urlsplit(link.get_attribute('href')).query)['operationId'][0]
+            selected_payment_ids.add(operation_id)
+            with settings.expect_response(lambda r: urlsplit(r.url).path == history_path and
+                    parse_qs(urlsplit(r.url).query).get('operationId') == [operation_id]) as history:
+                link.click()
+            rows = history.value.json()['items']
+            assert len(rows) == 1 and rows[0]['id'] == operation_id and rows[0]['paymentAmount'] == str(amount), rows
+            expect(settings.get_by_label('Текущий счёт')).to_have_value(account_id)
+            active = settings.get_by_role('table', name='Операции Т-Инвестиций')
+            expect(active.locator('tbody tr')).to_have_count(1)
+            expect(active.locator('tbody tr')).to_have_attribute('data-operation-id', operation_id)
+            expect(active.get_by_text('Из календаря')).to_be_visible()
+            if amount == 11:
+                settings.go_back()
+            else:
+                settings.get_by_role('link', name='Назад к календарю').click()
+            expect(month).to_have_value('2026-01')
+        assert len(selected_payment_ids) == 2
+        for amount in (14, 15):
+            assert mutate(settings, f'/api/ledger-accounts/{manual_id}/operations', {
+                'kind': 'DIVIDEND', 'ticker': 'SBER', 'currency': 'RUB', 'amount': str(amount), 'date': '2026-01-31',
+            }) == 201
+        settings.goto(web + f'/calendar?accountId={manual_id}&month=2026-01')
+        expect(payments.locator('tbody tr')).to_have_count(2)
+        payments.get_by_role('row').filter(has=settings.get_by_text('15 RUB', exact=True)).get_by_role('link', name='В журнал').click()
+        manual_ops = settings.get_by_role('region', name='Операции счёта')
+        expect(manual_ops.locator('tbody tr')).to_have_count(1)
+        expect(manual_ops.locator('tbody tr')).to_contain_text('15')
+        expect(manual_ops.get_by_text('Из календаря')).to_be_visible()
+        settings.get_by_role('link', name='Назад к календарю').click()
+        expect(month).to_have_value('2026-01')
+        expect(settings.get_by_label('Текущий счёт')).to_have_value(manual_id)
+        print('E8_PAYMENT_JOURNAL_OK two same-day E8SBER payments exact by ID; January restored; manual payout exact', flush=True)
         settings.goto(web + '/settings')
         settings.get_by_role('button', name='Отозвать доступ').click()
         expect(settings.get_by_text('Доступ отозван. Журнал сохранён.')).to_be_visible()
@@ -412,12 +518,15 @@ def main():
         settings.get_by_label('Начало периода').fill('2026-01-02')
         settings.get_by_label('Конец периода').fill('2026-01-03')
         settings.get_by_role('button', name='Начать импорт').click()
-        expect(settings.get_by_text('Записи за выбранный период загружены из API.', exact=False)).to_be_visible(timeout=45_000)
-        settings.get_by_role('button', name='Посмотреть данные брокера').click()
-        expect(settings.get_by_role('table', name='Загруженные данные брокера').get_by_text('888 RUB')).to_be_visible()
+        expect(settings.get_by_text('Синхронизация завершена', exact=True)).to_be_visible(timeout=45_000)
+        settings.goto(web + '/accounts/' + account_id)
+        expect(settings.get_by_role('table', name='Операции Т-Инвестиций').get_by_text('888 RUB')).to_be_visible()
         assert settings.evaluate('async p => (await (await fetch(p)).json()).items.length', history_path) == 1
+        for old_payment in selected_payment_ids:
+            assert settings.evaluate(read_json, history_path + '?operationId=' + old_payment)['items'] == []
         assert 'E8OTHER' not in chat('/portfolio', '• SBER — 2')
         print('F2A1_OTHER_SOURCE_OK different holdings and isolated history', flush=True)
+        settings.goto(web + '/settings')
         settings.get_by_role('button', name='Отозвать доступ').click()
         expect(settings.get_by_text('Доступ отозван. Журнал сохранён.')).to_be_visible()
         chat('/unlink', 'отвязан')
@@ -425,7 +534,7 @@ def main():
         assert submissions == [web + '/api/broker-connections/drafts', deposit] * 3
         assert deposits == [(204, True, True)] * 3
         assert ledger_count() == 0
-        assert not outside and not errors, (outside, errors)
+        assert not outside and not errors and not old_portfolio_requests, (outside, errors, old_portfolio_requests)
         assert not page.evaluate('(s) => JSON.stringify([localStorage,sessionStorage,document.body.innerText]).includes(s)', TOKEN)
         context.close()
         browser.close()

@@ -4,16 +4,19 @@ import { ApiError, request, UNAUTHORIZED_EVENT } from '../api/client'
 import { brokerConnectionsChanged, brokerSnapshotAvailable, onBrokerConnectionsChanged } from '../api/brokerConnections'
 import { BrokerDepositError, submitBrokerDeposit, type BrokerDepositDraft } from '../api/brokerDeposit'
 import ErrorBanner from '../components/ErrorBanner'
-import ImportRunPanel, { LegacyObservations } from './ImportRunPanel'
+import ImportRunPanel from './ImportRunPanel'
 import BrokerPortfolioPanel from './BrokerPortfolioPanel'
 import TelegramBrokerSharing from './TelegramBrokerSharing'
+import { useSelectedLedger } from '../SelectedLedger'
 
 type Environment = 'SANDBOX' | 'PRODUCTION'
 type Connection = { accountId: string; environment: Environment; state: string; selection: string | null }
 const path = '/broker-connections'
 const label = (env: Environment) => env === 'SANDBOX' ? 'Песочница' : 'Боевой контур'
+const accountMask = (ref: string) => `Счёт •••• ${ref.slice(-4)}`
 
 export default function BrokerConnectionsCard({ demo = false, linkRevision = 0 }: { demo?: boolean; linkRevision?: number }) {
+  const { selected, select: selectLedger, refresh: refreshLedger } = useSelectedLedger()
   const [loaded, setLoaded] = useState(false)
   const [enabled, setEnabled] = useState(false)
   const [connections, setConnections] = useState<Connection[]>([])
@@ -156,6 +159,10 @@ export default function BrokerConnectionsCard({ demo = false, linkRevision = 0 }
     if (signal.aborted) return
     setDraftId(undefined); setDraftAccount(undefined); setAccounts(undefined); setSelection(''); setTarget('')
     setShownAccount(account)
+    if (account) {
+      await refreshLedger()
+      selectLedger(account)
+    }
     setMessage('Счёт подключён. Историю можно загрузить отдельно.')
   }
 
@@ -188,11 +195,11 @@ export default function BrokerConnectionsCard({ demo = false, linkRevision = 0 }
     <p className="muted">Токен только для чтения: текущий состав счёта доступен сразу после подключения. Импорт истории запускается отдельно.</p>
     {demo && <p className="muted">Демо: доступна только песочница.</p>}
     {connections.filter(item => !demo || item.environment === 'SANDBOX').map(item => <div key={item.accountId}>
-      <p>Т-Инвестиции · {brokerSnapshotAvailable(item.state) ? 'подключён' : item.state === 'REVOKED' ? 'доступ отозван' : 'ожидает подтверждения'} · {label(item.environment)} · {item.accountId}</p>
+      <p>Т-Инвестиции · {brokerSnapshotAvailable(item.state) ? 'подключён' : item.state === 'REVOKED' ? 'доступ отозван' : 'ожидает подтверждения'} · {label(item.environment)} · …{item.accountId.slice(-4)}</p>
       <button type="button" className="btn" disabled={busy} onClick={() => {
         setTarget(item.accountId); setEnvironment(item.environment); setDraftId(undefined); setAccounts(undefined); setSelection(''); setMessage('')
       }}>Переподключить</button>{' '}
-      <Link className="btn" to={`/accounts/${encodeURIComponent(item.accountId)}`}>Прежний журнал</Link>{' '}
+      <Link className="btn" to={`/accounts/${encodeURIComponent(item.accountId)}`}>Операции и выплаты</Link>{' '}
       {brokerSnapshotAvailable(item.state) && <Link className="btn" to={`/?broker=${encodeURIComponent(item.accountId)}`}>Текущий состав на главной</Link>}{' '}
       {item.state === 'ACTIVE' && <button type="button" className="btn" disabled={busy} onClick={() => void act(async signal => {
         await request(`${path}/${item.accountId}/rotate-key`, { method: 'POST', signal })
@@ -204,12 +211,12 @@ export default function BrokerConnectionsCard({ demo = false, linkRevision = 0 }
         brokerConnectionsChanged()
         await refresh(signal); setMessage('Доступ отозван. Журнал сохранён.')
       })}>Отозвать доступ</button>}
-      {brokerSnapshotAvailable(item.state) && <div key={item.selection ?? item.state}>
+      {brokerSnapshotAvailable(item.state) && item.accountId === selected && <div key={item.selection ?? item.state}>
         {shownAccount === item.accountId && <BrokerPortfolioPanel account={item.accountId} />}
         {item.selection && <TelegramBrokerSharing account={item.accountId} selection={item.selection} linkRevision={linkRevision} />}
-        <ImportRunPanel account={item.accountId} selection={item.selection} />
+        <ImportRunPanel account={item.accountId} selection={item.selection} showHistory={false} />
       </div>}
-      <LegacyObservations account={item.accountId} />
+
     </div>)}
     <form className="threshold-form" onSubmit={deposit}>
       <label className="field"><span className="field-label">Среда</span>
@@ -231,7 +238,7 @@ export default function BrokerConnectionsCard({ demo = false, linkRevision = 0 }
       <label className="field"><span className="field-label">Счёт у брокера</span>
         <select required disabled={busy} value={selection} onChange={event => setSelection(event.target.value)}>
           <option value="">Выберите счёт</option>
-          {accounts.map(ref => <option key={ref} value={ref}>{ref}</option>)}
+          {accounts.map(ref => <option key={ref} value={ref}>{accountMask(ref)}</option>)}
         </select>
       </label>
       <button className="btn btn-primary" disabled={busy || !selection}>Подтвердить счёт</button>

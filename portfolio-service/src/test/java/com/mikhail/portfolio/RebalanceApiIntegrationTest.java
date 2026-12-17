@@ -72,6 +72,7 @@ class RebalanceApiIntegrationTest {
     @Autowired BrokerLedgerObservationStore observations;
     @Autowired MockMvc mvc;
     @MockitoBean MarketDataClient market;
+    @MockitoBean com.mikhail.portfolio.broker.BrokerConnections brokerConnections;
 
     private long owner;
     private long otherOwner;
@@ -344,95 +345,134 @@ class RebalanceApiIntegrationTest {
     }
 
     @Test
-    void brokerAccountBlocksRunningAndPartialImportAndAllowsReconciledImportWithoutChangingE6() throws Exception {
+    void brokerUsesCurrentSnapshotWithoutImportOrLedgerAndRejectsHistoricalDates() throws Exception {
         UUID brokerAccount = UUID.randomUUID();
         UUID brokerLedgerId = UUID.randomUUID();
-        String extRef = UUID.randomUUID().toString();
         jdbc.sql("INSERT INTO ledger_account (id, owner_id, mode) VALUES (:id, :owner, 'BROKER')")
                 .param("id", brokerAccount).param("owner", owner).update();
         jdbc.sql("INSERT INTO account_ledger (id, account_id) VALUES (:id, :account)")
                 .param("id", brokerLedgerId).param("account", brokerAccount).update();
         jdbc.sql("INSERT INTO ledger_broker_scope (ledger_id, broker, environment) VALUES (:ledger, 'fixture', 'SANDBOX')")
                 .param("ledger", brokerLedgerId).update();
-        jdbc.sql("INSERT INTO ledger_broker_account_ref (ledger_id, external_account_ref) VALUES (:ledger, :ref)")
-                .param("ledger", brokerLedgerId).param("ref", extRef).update();
 
         mvc.perform(put("/api/ledger-accounts/{id}/rebalance/target", brokerAccount).with(browser).with(csrf())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"equityPercent\":60,\"bondPercent\":40,\"deviationThresholdPp\":5,\"minAmountRub\":1000}"))
                 .andExpect(status().isOk());
 
-        long sber = insertSecurity("SBRB", "RU0009029549", "RUB");
-        var scope = new BrokerLedgerObservationStore.Scope("fixture", BrokerLedgerObservationStore.Environment.SANDBOX, extRef);
+        var receivedAt = Instant.now().toString();
+        var initial = new com.mikhail.common.broker.BrokerPortfolio(receivedAt,
+                List.of(new com.mikhail.common.broker.BrokerPortfolio.Position("fixture-share", "SBER", "share", "100",
+                                "300", null, "30000"),
+                        new com.mikhail.common.broker.BrokerPortfolio.Position("fixture-bond", "OFZ", "bond", "20",
+                                "1000", "12.34", null)),
+                "30000", "20000", "0", "75000", "25000", receivedAt, false);
+        var changed = new com.mikhail.common.broker.BrokerPortfolio(Instant.now().plusSeconds(1).toString(),
+                List.of(new com.mikhail.common.broker.BrokerPortfolio.Position("fixture-share", "SBER", "share", "200",
+                                "300", null, "60000"),
+                        new com.mikhail.common.broker.BrokerPortfolio.Position("fixture-bond", "OFZ", "bond", "20",
+                                "1000", "12.34", null),
+                        new com.mikhail.common.broker.BrokerPortfolio.Position("fixture-bond-2", "OFZ2", "bond", "4",
+                                "990", "5", null)),
+                "60000", "20000", "0", "105000", "25000", receivedAt, false);
+        org.mockito.Mockito.when(brokerConnections.currentPortfolio(owner, brokerAccount))
+                .thenAnswer(invocation -> {
+                    assertThat(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+                    return initial;
+                }).thenReturn(changed, changed)
+                .thenThrow(new IllegalStateException("source unavailable"));
 
-        var depRef = new BrokerLedgerObservationStore.ExternalRef("CASH_TX", "dep-" + owner);
-        var depObs = observations.append(owner, brokerAccount, scope, new BrokerLedgerObservationStore.Input(
-                "fixture", "statement", "BOOKED", null, "fixture-bin", new byte[]{1},
-                Optional.of(new BrokerLedgerObservationStore.OriginalPayment("RUB", "55000")), Set.of(depRef)));
-        var depEvidence = new BrokerLedgerService.Evidence(UUID.randomUUID(), depObs, "fixture cash deposit", List.of(depRef));
-        brokerLedger.confirm(owner, brokerAccount, depEvidence,
-                new BrokerLedgerService.CashFact(BrokerLedgerService.CashKind.DEPOSIT,
-                        new Cash("RUB", bd("55000"), DAY.minusDays(2))),
-                List.of(new BrokerLedgerService.Origin(BrokerLedgerService.Component.CASH, depObs,
-                        BrokerLedgerService.OriginMode.OBSERVED, "payment", null, null)));
-
-        var buyRef = new BrokerLedgerObservationStore.ExternalRef("EXECUTION", "buy-" + owner);
-        var buyObs = observations.append(owner, brokerAccount, scope, new BrokerLedgerObservationStore.Input(
-                "fixture", "statement", "EXECUTED", DAY.minusDays(2).toString(), "fixture-bin", new byte[]{2},
-                Optional.of(new BrokerLedgerObservationStore.OriginalPayment("RUB", "-30000")), Set.of(buyRef)));
-        var buyEvidence = new BrokerLedgerService.Evidence(UUID.randomUUID(), buyObs, "fixture buy fill", List.of(buyRef));
-        brokerLedger.confirm(owner, brokerAccount, buyEvidence,
-                new BrokerLedgerService.Buy(new Purchase(sber, bd("100"), bd("300"), "RUB", DAY.minusDays(2),
-                        new Cash("RUB", bd("-30000"), DAY.minusDays(2)), Optional.empty())),
-                List.of(
-                        new BrokerLedgerService.Origin(BrokerLedgerService.Component.CASH, buyObs,
-                                BrokerLedgerService.OriginMode.OBSERVED, "payment", null, null),
-                        new BrokerLedgerService.Origin(BrokerLedgerService.Component.INSTRUMENT, buyObs,
-                                BrokerLedgerService.OriginMode.DERIVED, "quantity", "fixture:v1", "100")));
-
-        stubShareHistory("SBRB", "RU0009029549", "RUB", "t-invest", "TQBR", "300");
-
-        // Running import -> blocked (broker_import_running)
-        UUID runId = UUID.randomUUID();
-        jdbc.sql("INSERT INTO broker_import_run_identity (run_id, account_id, generation) VALUES (:run, :account, 1)")
-                .param("run", runId).param("account", brokerAccount).update();
-        jdbc.sql("INSERT INTO broker_import_job (run_id, account_id, source_step, reviewed_through, reviewed_pending, reviewed_conflicts) VALUES (:run, :account, 'NEXT_CURSOR', 0, 0, 0)")
-                .param("run", runId).param("account", brokerAccount).update();
-        mvc.perform(get("/api/ledger-accounts/{id}/rebalance", brokerAccount).with(browser).param("asOf", DAY.toString()))
+        long operations = jdbc.sql("SELECT count(*) FROM ledger_operation").query(Long.class).single();
+        String today = LocalDate.now(com.mikhail.common.marketdata.MarketCalendar.MOSCOW).toString();
+        mvc.perform(get("/api/ledger-accounts/{id}/rebalance", brokerAccount).with(browser).param("asOf", today))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.status").value("blocked"))
-                .andExpect(jsonPath("$.reason").value("broker_import_running"));
+                .andExpect(jsonPath("$.status").value("within_threshold"))
+                .andExpect(jsonPath("$.equityValueRub").value(30000))
+                .andExpect(jsonPath("$.bondValueRub").value(20000))
+                .andExpect(jsonPath("$.freeCashRub").value(25000))
+                .andExpect(jsonPath("$.securitiesValueRub").value(50000))
+                .andExpect(jsonPath("$.totalAccountValueRub").value(75000))
+                .andExpect(jsonPath("$.classes[0].currentSharePercent").value(60))
+                .andExpect(jsonPath("$.holdings[1].valueRub").doesNotExist())
+                .andExpect(jsonPath("$.recommendations[?(@.assetClass=='EQUITY')].amountRub").value(org.hamcrest.Matchers.contains(0.0)))
+                .andExpect(jsonPath("$.recommendations[?(@.assetClass=='BOND')].amountRub").value(org.hamcrest.Matchers.contains(0.0)))
+                .andExpect(jsonPath("$.snapshotAt").value(receivedAt))
+                .andExpect(jsonPath("$.holdings[0].sourceInstrumentId").value("fixture-share"));
 
-        // Complete scan, yet partial reconciliation -> blocked (broker_import_partial)
-        jdbc.sql("UPDATE broker_import_job SET source_step = 'COMPLETE' WHERE run_id = :run")
-                .param("run", runId).update();
-        jdbc.sql("INSERT INTO broker_import_run (run_id, account_id, generation, status, reason) VALUES (:run, :account, 1, 'applied', 'applied')")
-                .param("run", runId).param("account", brokerAccount).update();
-        jdbc.sql("INSERT INTO broker_import_reconciliation (run_id, status, reason, compared, mismatches) VALUES (:run, 'partial', 'coverage_unproved', 1, 0)")
-                .param("run", runId).update();
-        mvc.perform(get("/api/ledger-accounts/{id}/rebalance", brokerAccount).with(browser).param("asOf", DAY.toString()))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.status").value("blocked"))
-                .andExpect(jsonPath("$.reason").value("broker_import_partial"));
-
-        // Reconciled success -> evaluates positions & cash accurately!
-        jdbc.sql("UPDATE broker_import_reconciliation SET status = 'success', reason = 'reconciled', last_success = now() WHERE run_id = :run")
-                .param("run", runId).update();
-        mvc.perform(get("/api/ledger-accounts/{id}/rebalance", brokerAccount).with(browser)
-                        .param("mode", "CONTRIBUTION").param("asOf", DAY.toString()))
+        mvc.perform(get("/api/ledger-accounts/{id}/rebalance", brokerAccount).with(browser).param("asOf", today))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("action_required"))
-                .andExpect(jsonPath("$.equityValueRub").value(30000))
-                .andExpect(jsonPath("$.bondValueRub").value(0))
-                .andExpect(jsonPath("$.freeCashRub").value(25000))
+                .andExpect(jsonPath("$.equityValueRub").value(60000))
+                .andExpect(jsonPath("$.bondValueRub").value(20000))
+                .andExpect(jsonPath("$.totalAccountValueRub").value(105000))
+                .andExpect(jsonPath("$.classes[0].currentSharePercent").value(75))
+                .andExpect(jsonPath("$.effectiveBudgetRub").value(25000))
+                .andExpect(jsonPath("$.budgetFromFreeCash").value(true))
+                .andExpect(jsonPath("$.holdings[1].valueRub").doesNotExist())
+                .andExpect(jsonPath("$.holdings[2].valueRub").doesNotExist())
                 .andExpect(jsonPath("$.recommendations[?(@.assetClass=='EQUITY')].amountRub").value(org.hamcrest.Matchers.contains(3000.0)))
                 .andExpect(jsonPath("$.recommendations[?(@.assetClass=='BOND')].amountRub").value(org.hamcrest.Matchers.contains(22000.0)));
-
-        // Verify E6 analytics endpoint remains unaffected for BROKER mode!
-        mvc.perform(get("/api/ledger-accounts/{id}/analytics", brokerAccount).with(browser)
-                        .param("asOf", DAY.toString()))
+        mvc.perform(get("/api/ledger-accounts/{id}/rebalance", brokerAccount).with(browser)
+                        .param("asOf", today).param("mode", "TRANSFER"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.valuationReason").value("incomplete_history"));
+                .andExpect(jsonPath("$.status").value("action_required"))
+                .andExpect(jsonPath("$.effectiveBudgetRub").value(0))
+                .andExpect(jsonPath("$.recommendations[0].action").value("SELL"))
+                .andExpect(jsonPath("$.recommendations[0].amountRub").value(12000))
+                .andExpect(jsonPath("$.recommendations[1].action").value("BUY"))
+                .andExpect(jsonPath("$.recommendations[1].amountRub").value(12000));
+        mvc.perform(get("/api/ledger-accounts/{id}/rebalance", brokerAccount).with(browser).param("asOf", today))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("blocked"))
+                .andExpect(jsonPath("$.reason").value("broker_snapshot_unavailable"))
+                .andExpect(jsonPath("$.holdings").isEmpty());
+        mvc.perform(get("/api/ledger-accounts/{id}/rebalance", brokerAccount).with(browser).param("asOf", DAY.toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("blocked"))
+                .andExpect(jsonPath("$.reason").value("current_snapshot_only"));
+        mvc.perform(get("/api/ledger-accounts/{id}/rebalance", brokerAccount).with(otherBrowser).param("asOf", today))
+                .andExpect(status().isNotFound());
+        assertThat(jdbc.sql("SELECT count(*) FROM ledger_operation").query(Long.class).single()).isEqualTo(operations);
+    }
+
+    @Test
+    void brokerShowsKnownTotalsAndConcreteHoldingsWhenFundOrValuationIsUnknown() throws Exception {
+        UUID brokerAccount = UUID.randomUUID();
+        jdbc.sql("INSERT INTO ledger_account (id, owner_id, mode) VALUES (:id, :owner, 'BROKER')")
+                .param("id", brokerAccount).param("owner", owner).update();
+        jdbc.sql("INSERT INTO account_ledger (id, account_id) VALUES (:id, :account)")
+                .param("id", UUID.randomUUID()).param("account", brokerAccount).update();
+        var receivedAt = Instant.now().toString();
+        org.mockito.Mockito.when(brokerConnections.currentPortfolio(owner, brokerAccount)).thenReturn(
+                new com.mikhail.common.broker.BrokerPortfolio(receivedAt,
+                        List.of(new com.mikhail.common.broker.BrokerPortfolio.Position("share", "SBER", "share", "100", "300", null, "30000"),
+                                new com.mikhail.common.broker.BrokerPortfolio.Position("bond", "OFZ", "bond", "20", "1000", "12.34", null),
+                                new com.mikhail.common.broker.BrokerPortfolio.Position("fund", "TMOS", "etf", "5", "1000", null, "5000")),
+                        "30000", "20000", "5000", "80000", "25000", receivedAt, false));
+        String today = LocalDate.now(com.mikhail.common.marketdata.MarketCalendar.MOSCOW).toString();
+        mvc.perform(get("/api/ledger-accounts/{id}/rebalance", brokerAccount).with(browser).param("asOf", today))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("blocked"))
+                .andExpect(jsonPath("$.reason").value("unknown_asset_class"))
+                .andExpect(jsonPath("$.equityValueRub").value(30000))
+                .andExpect(jsonPath("$.bondValueRub").value(20000))
+                .andExpect(jsonPath("$.fundsValueRub").value(5000))
+                .andExpect(jsonPath("$.freeCashRub").value(25000))
+                .andExpect(jsonPath("$.securitiesValueRub").value(55000))
+                .andExpect(jsonPath("$.totalAccountValueRub").value(80000))
+                .andExpect(jsonPath("$.classes").isEmpty())
+                .andExpect(jsonPath("$.recommendations").isEmpty())
+                .andExpect(jsonPath("$.holdings.length()").value(3))
+                .andExpect(jsonPath("$.holdings[2].ticker").value("TMOS"));
+
+        org.mockito.Mockito.when(brokerConnections.currentPortfolio(owner, brokerAccount)).thenReturn(
+                new com.mikhail.common.broker.BrokerPortfolio(receivedAt,
+                        List.of(new com.mikhail.common.broker.BrokerPortfolio.Position("share", "SBER", "share", "100", null, null, null)),
+                        null, null, null, null, "25000", receivedAt, true));
+        mvc.perform(get("/api/ledger-accounts/{id}/rebalance", brokerAccount).with(browser).param("asOf", today))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.reason").value("broker_valuation_unavailable"))
+                .andExpect(jsonPath("$.holdings[0].valueRub").doesNotExist());
     }
 
     private long insertSecurity(String ticker, String isin, String currency) {

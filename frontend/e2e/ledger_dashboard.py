@@ -69,19 +69,19 @@ with sync_playwright() as pw:
     page.goto(f'{origin}/?accountId={B}')
     expect(page.get_by_text('SECOND', exact=True)).to_be_visible(timeout=10000)
     assert not any('/portfolios/' in p and (p.endswith('/metrics') or '/value-history' in p) for p in requests), requests
-    page.get_by_label('Источник портфеля').select_option(A)
+    page.get_by_label('Текущий счёт').select_option(A)
     expect(page.get_by_text('FIRST', exact=True)).to_be_visible()
     expect(page.get_by_text('SECOND', exact=True)).to_have_count(0)
-    page.get_by_label('Источник портфеля').select_option(B)
+    page.get_by_label('Текущий счёт').select_option(B)
     expect(page.get_by_text('SECOND', exact=True)).to_be_visible()
     page.reload()
     expect(page.get_by_text('SECOND', exact=True)).to_be_visible()
     expect(page.get_by_text('Нет данных за выбранный период.')).to_be_visible()
-    assert page.get_by_role('link', name='Журнал и конфликты').get_attribute('href') == f'/accounts/{B}'
+    assert page.get_by_role('link', name='Журнал', exact=True).first.get_attribute('href') == f'/accounts/{B}'
     assert page.get_by_role('link', name='Ребалансировка').last.get_attribute('href') == f'/rebalance?accountId={B}'
     assert page.get_by_role('link', name='Счета и журнал').get_attribute('href') == f'/accounts/{B}'
     page.goto(f'{origin}/?accountId=99999999-9999-4999-8999-999999999999')
-    expect(page.get_by_role('alert')).to_contain_text('Запрошенный счёт недоступен')
+    expect(page.get_by_role('alert')).to_contain_text('Указанный счёт не найден')
     expect(page.get_by_text('FIRST', exact=True)).to_have_count(0)
     page.goto(f'{origin}/?broker={C}')
     expect(page.get_by_text('BROKER', exact=True)).to_be_visible()
@@ -89,41 +89,40 @@ with sync_playwright() as pw:
     expect(page.get_by_text('BROKER', exact=True)).to_be_visible()
     with page.expect_response(lambda r: urlsplit(r.url).path == '/api/broker-connections'):
         page.evaluate("window.dispatchEvent(new Event('focus'))")
-    expect(page.get_by_label('Источник портфеля')).to_have_value(C)
+    expect(page.get_by_label('Текущий счёт')).to_have_value(C)
     expect(page.get_by_text('BROKER', exact=True)).to_be_visible()
     expect(page.get_by_text('Снимок неполный:', exact=False)).to_be_visible()
     requests.clear()
     state['connection'] = 'REVOKED'
     with page.expect_response(lambda r: urlsplit(r.url).path == '/api/broker-connections'):
         page.evaluate("window.dispatchEvent(new Event('focus'))")
-    expect(page.get_by_text('Выбранный счёт недоступен. Выберите счёт явно.')).to_be_visible()
-    expect(page.get_by_label('Источник портфеля')).to_have_value('')
+    expect(page.get_by_text('Выбранный счёт больше недоступен. Выберите другой счёт явно.')).to_be_visible()
+    expect(page.get_by_label('Текущий счёт')).to_have_value('')
     expect(page.get_by_text('BROKER', exact=True)).to_have_count(0)
     assert not any(p in (f'/api/ledger-accounts/{A}/analytics', f'/api/ledger-accounts/{B}/analytics') for p in requests), requests
-    page.get_by_label('Источник портфеля').select_option(A)
+    page.get_by_label('Текущий счёт').select_option(A)
+    expect(page.get_by_text('FIRST', exact=True)).to_be_visible()
+    page.goto(f'{origin}/')
+    page.reload()
     expect(page.get_by_text('FIRST', exact=True)).to_be_visible()
     page.goto(f'{origin}/?accountId={B}')
     expect(page.get_by_text('SECOND', exact=True)).to_be_visible()
-    page.get_by_label('Начало периода').fill('2026-03-05')
-    with page.expect_response(lambda r: urlsplit(r.url).path == '/api/broker-connections'):
-        page.evaluate("window.dispatchEvent(new Event('focus'))")
-    expect(page.get_by_label('Начало периода')).to_have_value('2026-03-05')
     state['connection'] = 'ACTIVE'
     page.goto(f'{origin}/?broker={C}')
     expect(page.get_by_text('BROKER', exact=True)).to_be_visible()
     state['connection'] = 'SNAPSHOT_ONLY'
     page.reload()
-    expect(page.get_by_text('Т-Инвестиции · подключён', exact=True)).to_be_visible()
+    expect(page.get_by_role('heading', name='Текущий состав Т-Инвестиций')).to_be_visible()
     expect(page.get_by_text('BROKER', exact=True)).to_be_visible()
     assert not any(p.startswith(f'/api/ledger-accounts/{C}/analytics') for p in requests)
     state['connection'] = 'REVOKED'
     page.goto(f'{origin}/?broker={C}')
-    expect(page.get_by_role('alert')).to_contain_text('Запрошенный счёт недоступен')
+    expect(page.get_by_role('alert')).to_contain_text('Указанный счёт не найден')
     expect(page.get_by_text('BROKER', exact=True)).to_have_count(0)
     state['connection_error'] = True
     page.goto(f'{origin}/?accountId={B}')
     expect(page.get_by_text('SECOND', exact=True)).to_be_visible()
-    expect(page.get_by_role('alert')).to_contain_text('Не удалось загрузить подключения брокера')
+    expect(page.get_by_role('alert')).to_contain_text('Не удалось полностью обновить список счетов')
     state['empty'] = 'partial'
     page.reload()
     expect(page.get_by_text('Состав не подтверждён.')).to_be_visible()
@@ -133,12 +132,12 @@ with sync_playwright() as pw:
     unknown = '99999999-9999-4999-8999-999999999999'
     requests.clear()
     page.goto(f'{origin}/accounts/{unknown}')
-    expect(page.get_by_text('Запрошенный счёт недоступен. Выберите счёт явно.')).to_be_visible()
+    expect(page.get_by_role('alert')).to_contain_text('Указанный счёт не найден')
     assert not any(p.startswith(f'/api/ledger-accounts/{unknown}') for p in requests), requests
     with page.expect_response(lambda r: urlsplit(r.url).path == f'/api/ledger-accounts/{B}'):
         page.goto(f'{origin}/accounts/{B}')
     expect(page.get_by_role('heading', name='Счета и журнал операций')).to_be_visible()
-    expect(page.get_by_text('Запрошенный счёт недоступен. Выберите счёт явно.')).to_have_count(0)
+    expect(page.get_by_role('alert').filter(has_text='Указанный счёт не найден')).to_have_count(0)
     assert f'/api/ledger-accounts/{B}' in requests
     print('PASS: A/B, reload, exact links, missing ID, broker active/snapshot/revoked, partial, broker error and request isolation')
     browser.close()

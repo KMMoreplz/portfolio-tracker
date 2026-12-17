@@ -34,10 +34,17 @@ public class LedgerValuation {
     }
     record Series(Map<LocalDate,Value> values, int marketRequests, int positionEventsReplayed, int cashEventsReplayed) {}
     public record Holding(BigDecimal quantity, BigDecimal nominal, String nominalCurrency) {}
-    public record HoldingBreakdown(long instrumentId, String ticker, String isin, String tradingCurrency,
+    public record HoldingBreakdown(Long instrumentId, String ticker, String isin, String tradingCurrency,
                                    BigDecimal quantity, BigDecimal nominal, String nominalCurrency,
                                    AssetClass assetClass, BigDecimal valueRub, MarketDataCandle candle,
-                                   String issueReason) {}
+                                   String issueReason, String sourceInstrumentId) {
+        public HoldingBreakdown(Long instrumentId, String ticker, String isin, String tradingCurrency,
+                                BigDecimal quantity, BigDecimal nominal, String nominalCurrency,
+                                AssetClass assetClass, BigDecimal valueRub, MarketDataCandle candle, String issueReason) {
+            this(instrumentId, ticker, isin, tradingCurrency, quantity, nominal, nominalCurrency,
+                    assetClass, valueRub, candle, issueReason, null);
+        }
+    }
     public record DayBreakdown(String gapReason, BigDecimal freeCashRub, Map<String, BigDecimal> cashByCurrency,
                                List<HoldingBreakdown> holdings, boolean marketDataUnavailable) {}
     record CheckpointState(Map<String, BigDecimal> balances, Map<Long, Holding> holdings,

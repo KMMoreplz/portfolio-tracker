@@ -6,8 +6,7 @@ import { useSelectedLedger } from '../SelectedLedger'
 const NAV_ITEMS = [
   { to: '/', label: 'Дашборд', end: true },
   { to: '/accounts', label: 'Счета и журнал', end: false },
-  { to: '/transactions', label: 'Сделки', end: false },
-  { to: '/calendar', label: 'Дивидендный календарь', end: false },
+  { to: '/calendar', label: 'Календарь выплат', end: false },
   { to: '/rebalance', label: 'Ребалансировка', end: false },
   { to: '/settings', label: 'Настройки', end: false },
 ]

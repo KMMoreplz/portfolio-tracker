@@ -84,8 +84,9 @@ public class LedgerAccountController {
     public ResponseEntity<List<OperationItem>> operations(
             @AuthenticationPrincipal SessionUser user,
             @PathVariable UUID accountId,
-            @RequestParam(defaultValue = "200") int limit) {
-        return ResponseEntity.ok(accounts.operations(owner(user), accountId, limit));
+            @RequestParam(defaultValue = "200") int limit,
+            @RequestParam(required = false) UUID operationId) {
+        return ResponseEntity.ok(accounts.operations(owner(user), accountId, limit, operationId));
     }
 
     @PostMapping("/{accountId}/operations")

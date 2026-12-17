@@ -266,7 +266,7 @@ class LedgerAccountControllerIntegrationTest {
                 .doesNotContain("INTERNAL_AUTH_REQUEST_CONTEXT_SECRET")
                 .doesNotContain("secret-request-context");
 
-        // Setup rebalance target and verify blocked while conflict open
+        // Legacy conflicts do not reconstruct a current broker snapshot or a historical price.
         mvc.perform(put("/api/ledger-accounts/{id}/rebalance/target", brokerAccount).with(browser).with(csrf())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"equityPercent\":60,\"bondPercent\":40,\"deviationThresholdPp\":5,\"minAmountRub\":1000}"))
@@ -279,7 +279,7 @@ class LedgerAccountControllerIntegrationTest {
         mvc.perform(get("/api/ledger-accounts/{id}/rebalance", brokerAccount).with(browser).param("asOf", DAY.toString()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("blocked"))
-                .andExpect(jsonPath("$.reason").value("broker_import_partial"));
+                .andExpect(jsonPath("$.reason").value("current_snapshot_only"));
 
         // Missing basis leaves conflict OPEN
         mvc.perform(post("/api/ledger-accounts/{id}/conflicts/{decision}/resolve", brokerAccount, conflictDecisionId)
@@ -310,11 +310,6 @@ class LedgerAccountControllerIntegrationTest {
                         .with(browser).with(csrf()).contentType(MediaType.APPLICATION_JSON)
                         .content("{\"operationId\":\"%s\",\"basis\":\"Повтор\"}".formatted(buyOpId)))
                 .andExpect(status().isConflict());
-
-        // Rebalance is now unblocked
-        mvc.perform(get("/api/ledger-accounts/{id}/rebalance", brokerAccount).with(browser).param("asOf", DAY.toString()))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.status").value("action_required"));
 
         // Verify original broker observation & operation untouched
         String storedObsMethod = jdbc.sql("SELECT source_method FROM ledger_broker_observation WHERE id = :id")

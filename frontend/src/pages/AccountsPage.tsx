@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
-import { Link, useNavigate, useParams } from 'react-router-dom'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { ApiError, request } from '../api/client'
 import { formatDate, formatDateTime } from '../api/format'
 import {
@@ -15,11 +15,13 @@ import {
   type LedgerAccountOverview,
   type LedgerOperationItem,
 } from '../api/ledgerAccounts'
-import type { LedgerAccount } from '../api/ledgerAnalytics'
 import { rebalanceReasonLabel } from '../api/rebalance'
 import type { Security } from '../api/types'
 import ErrorBanner from '../components/ErrorBanner'
+import AccountSelector from '../components/AccountSelector'
 import { useSelectedLedger } from '../SelectedLedger'
+import BrokerHistoryPanel from './BrokerHistoryPanel'
+import { calendarPath, journalPayment } from './paymentJournal'
 
 const OP_LABELS: Record<string, string> = {
   DEPOSIT: 'Пополнение',
@@ -50,24 +52,21 @@ const CONFLICT_STATUS_LABELS: Record<string, string> = {
   UNSUPPORTED: 'Неподдерживаемая операция',
 }
 
-const MODE_LABEL = (mode: string) => (mode === 'MANUAL' ? 'Ручной' : 'Брокерский')
-
 export default function AccountsPage() {
-  const { accountId: paramId } = useParams<{ accountId?: string }>()
   const navigate = useNavigate()
-  const { select: rememberAccount } = useSelectedLedger()
+  const [params] = useSearchParams()
+  const payment = journalPayment(params)
+  const operationId = payment?.id
+  const { accounts, selected, selectedAccount, sourceKey, loaded: providerLoaded, select: rememberAccount, refresh } = useSelectedLedger()
+  const selectedId = selected
 
-  const [accounts, setAccounts] = useState<LedgerAccount[]>([])
-  const [selectedId, setSelectedId] = useState('')
   const currentId = useRef('')
-  const listVersion = useRef(0)
-  const routeId = useRef(paramId)
-  routeId.current = paramId
   const [overview, setOverview] = useState<LedgerAccountOverview | null>(null)
   const [operations, setOperations] = useState<LedgerOperationItem[]>([])
+  const [calendarOperation, setCalendarOperation] = useState<LedgerOperationItem | null>(null)
   const [conflicts, setConflicts] = useState<ConflictsView | null>(null)
   const [securities, setSecurities] = useState<Security[]>([])
-  const [loadingList, setLoadingList] = useState(true)
+  const loadingList = !providerLoaded
   const [loadingAccount, setLoadingAccount] = useState(false)
   const [creatingAccount, setCreatingAccount] = useState(false)
   const [error, setError] = useState('')
@@ -97,29 +96,15 @@ export default function AccountsPage() {
   const [adjProvenance, setAdjProvenance] = useState('')
 
   const loadAccounts = useCallback(async (preferredId?: string) => {
-    const version = ++listVersion.current
-    const route = paramId
-    setLoadingList(true)
     try {
-      const [list, sec] = await Promise.all([
-        request<LedgerAccount[]>('/ledger-accounts'),
-        request<Security[]>('/securities').catch(() => [] as Security[]),
-      ])
-      if (version !== listVersion.current || route !== routeId.current) return
-      setAccounts(list)
+      const sec = await request<Security[]>('/securities').catch(() => [] as Security[])
       setSecurities(sec)
-      const requested = preferredId ?? paramId
-      const target = requested ? (list.some(a => a.accountId === requested) ? requested : '') : (list[0]?.accountId ?? '')
-      if (requested && !target) setError('Запрошенный счёт недоступен. Выберите счёт явно.')
-      currentId.current = target
-      setSelectedId(target)
-      if (target) rememberAccount(target)
+      await refresh()
+      if (preferredId) rememberAccount(preferredId)
     } catch (e: unknown) {
-      if (version === listVersion.current && route === routeId.current) setError(e instanceof Error ? e.message : 'Не удалось загрузить список счетов журнала')
-    } finally {
-      if (version === listVersion.current && route === routeId.current) setLoadingList(false)
+      setError(e instanceof Error ? e.message : 'Не удалось обновить список счетов журнала')
     }
-  }, [paramId, rememberAccount])
+  }, [refresh, rememberAccount])
 
   const loadAccountDetails = useCallback(async (id: string, signal?: AbortSignal) => {
     if (!id) {
@@ -155,32 +140,26 @@ export default function AccountsPage() {
     }
   }, [])
 
-  useEffect(() => {
-    currentId.current = ''
-    setSelectedId('')
-    setOverview(null); setOperations([]); setConflicts(null)
-    void loadAccounts(paramId)
-    return () => { listVersion.current++ }
-  }, [loadAccounts, paramId])
+  useEffect(() => { void loadAccounts() }, [loadAccounts])
 
   useEffect(() => {
+    currentId.current = selectedId
     setOverview(null); setOperations([]); setConflicts(null)
-    if (!selectedId) return
+    if (!selectedId || selectedAccount?.mode !== 'MANUAL') return
     const abort = new AbortController()
     void loadAccountDetails(selectedId, abort.signal)
     return () => abort.abort()
-  }, [selectedId, loadAccountDetails])
+  }, [selectedId, sourceKey, selectedAccount?.mode, loadAccountDetails])
 
-  function selectAccount(id: string) {
-    listVersion.current++
-    currentId.current = id
-    setOverview(null); setOperations([]); setConflicts(null)
-    if (id) rememberAccount(id)
-    setSelectedId(id)
-    setError('')
-    setNotice('')
-    navigate(id ? `/accounts/${encodeURIComponent(id)}` : '/accounts', { replace: true })
-  }
+  useEffect(() => {
+    setCalendarOperation(null)
+    if (!selectedId || selectedAccount?.mode !== 'MANUAL' || !operationId) return
+    const controller = new AbortController()
+    getLedgerAccountOperations(selectedId, controller.signal, operationId)
+      .then(rows => { if (!controller.signal.aborted) setCalendarOperation(rows.find(row => row.id === operationId) ?? null) })
+      .catch(() => { if (!controller.signal.aborted) setError('Не удалось загрузить операцию из календаря') })
+    return () => controller.abort()
+  }, [selectedId, selectedAccount?.mode, operationId])
 
   async function onCreateManualAccount() {
     if (creatingAccount) return
@@ -189,7 +168,7 @@ export default function AccountsPage() {
     setNotice('')
     try {
       const created = await createManualLedgerAccount()
-      setNotice(`Создан ручной счёт ${created.accountId.slice(0, 8)}`)
+      setNotice('Создан ручной счёт')
       await loadAccounts(created.accountId)
       navigate(`/accounts/${encodeURIComponent(created.accountId)}`)
     } catch (e: unknown) {
@@ -208,7 +187,7 @@ export default function AccountsPage() {
     try {
       const needsTicker = opKind === 'BUY' || opKind === 'SELL' || opKind === 'COUPON' || opKind === 'OPENING'
       const trimmedTicker = opTicker.trim().toUpperCase()
-      const res = await createManualLedgerOperation(selectedId, {
+      await createManualLedgerOperation(selectedId, {
         kind: opKind,
         date: opDate,
         currency: opCurrency.trim().toUpperCase(),
@@ -221,7 +200,7 @@ export default function AccountsPage() {
         provenance: opKind === 'OPENING' ? opProvenance.trim() : undefined,
       })
       if (currentId.current !== selectedId) return
-      setNotice(`Операция ${res.operationId.slice(0, 8)} записана в журнал`)
+      setNotice('Операция записана в ручной журнал')
       setOpAmount(''); setOpQuantity(''); setOpPrice(''); setOpFee('')
       await loadAccountDetails(selectedId)
     } catch (e: unknown) {
@@ -258,12 +237,12 @@ export default function AccountsPage() {
     setError('')
     setNotice('')
     try {
-      const result = await resolveLedgerConflict(selectedId, decisionId, {
+      await resolveLedgerConflict(selectedId, decisionId, {
         operationId: form.operationId,
         basis: form.basis.trim(),
       })
       if (currentId.current !== selectedId) return
-      setNotice(`Конфликт разрешён (${result.resolutionDecisionId.slice(0, 8)}), история пересчитана`)
+      setNotice('Конфликт разрешён, история пересчитана')
       await loadAccountDetails(selectedId)
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Не удалось разрешить конфликт')
@@ -296,7 +275,24 @@ export default function AccountsPage() {
 
   const showTradeFields = opKind === 'BUY' || opKind === 'SELL'
   const showOpeningFields = opKind === 'OPENING'
+  const journalOperations = operationId ? (calendarOperation?.id === operationId ? [calendarOperation] : []) : operations
   const showTickerField = showTradeFields || showOpeningFields || opKind === 'COUPON' || opKind === 'DIVIDEND'
+
+  if (providerLoaded && (!selectedAccount || selectedAccount.mode === 'BROKER')) {
+    return <section className="page rebalance-page">
+      <div className="page-header"><div>
+        <h1 className="page-title">Счета и журнал операций</h1>
+        <p className="muted">Брокерские операции доступны для чтения; ручной журнал редактируется отдельно.</p>
+      </div><button type="button" className="btn btn-primary" disabled={creatingAccount} onClick={onCreateManualAccount}>
+        {creatingAccount ? 'Создаём…' : 'Создать ручной счёт'}
+      </button></div>
+      <AccountSelector />
+      {error && <ErrorBanner message={error} />}
+      {notice && <p className="badge badge-buy" role="status">{notice}</p>}
+      {!accounts.length && <div className="card"><p>Счетов пока нет. Создайте ручной счёт или подключите Т-Инвестиции в <Link to="/settings">Настройках</Link>.</p></div>}
+      {selectedAccount?.mode === 'BROKER' && <BrokerHistoryPanel key={`${sourceKey}:${operationId || ''}`} account={selectedAccount.accountId} payment={payment} />}
+    </section>
+  }
 
   return (
     <section className="page rebalance-page">
@@ -310,6 +306,7 @@ export default function AccountsPage() {
         </button>
       </div>
 
+      <AccountSelector />
       {error && <ErrorBanner message={error} />}
       {notice && <p className="badge badge-buy" role="status">{notice}</p>}
 
@@ -323,17 +320,6 @@ export default function AccountsPage() {
         <>
           <div className="card">
             <div className="accounts-toolbar">
-              <label className="field">
-                <span className="field-label">Выбранный счёт</span>
-                <select aria-label="Выбранный счёт" value={selectedId} onChange={e => selectAccount(e.target.value)}>
-                  {!selectedId && <option value="">Выберите счёт</option>}
-                  {accounts.map(acc => (
-                    <option key={acc.accountId} value={acc.accountId}>
-                      {MODE_LABEL(acc.mode)} · {acc.accountId.slice(0, 8)}
-                    </option>
-                  ))}
-                </select>
-              </label>
               {overview && (
                 <div className="accounts-actions">
                   <Link className="btn btn-small" to={`/rebalance?accountId=${encodeURIComponent(overview.accountId)}`}>
@@ -681,8 +667,12 @@ export default function AccountsPage() {
 
           <section className="card" aria-label="Операции счёта">
             <h2 className="card-title">Операции журнала</h2>
-            {operations.length === 0 ? (
-              <p className="muted">Подтверждённых операций пока нет.</p>
+            {payment && <p>
+              <Link to={calendarPath(selectedId, payment.month)}>Назад к календарю</Link>{' · '}
+              <Link to={`/accounts/${encodeURIComponent(selectedId)}`}>Показать весь журнал</Link>
+            </p>}
+            {journalOperations.length === 0 ? (
+              <p className="muted">{payment ? 'Операция из календаря не показана.' : 'Подтверждённых операций пока нет.'}</p>
             ) : (
               <table className="data-table">
                 <thead>
@@ -697,9 +687,11 @@ export default function AccountsPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {operations.map(op => (
-                    <tr key={op.id} className={op.superseded ? 'muted' : ''}>
-                      <td>{op.effectiveDate ? formatDate(op.effectiveDate) : 'Дата не установлена'}</td>
+                  {journalOperations.map(op => (
+                    <tr key={op.id} data-operation-id={op.id} className={op.superseded ? 'muted' : ''}>
+                      <td>{op.effectiveDate ? formatDate(op.effectiveDate) : 'Дата не установлена'}
+                        {op.id === operationId && <div className="badge badge-cached">Из календаря</div>}
+                      </td>
                       <td>
                         <span className={`badge ${op.source === 'BROKER' ? 'badge-cached' : 'badge-buy'}`}>
                           {op.source}

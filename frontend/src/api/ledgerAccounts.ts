@@ -180,8 +180,9 @@ export function getLedgerAccountOverview(accountId: string, signal?: AbortSignal
   return request<LedgerAccountOverview>(`/ledger-accounts/${encodeURIComponent(accountId)}`, { signal })
 }
 
-export function getLedgerAccountOperations(accountId: string, signal?: AbortSignal) {
-  return request<LedgerOperationItem[]>(`/ledger-accounts/${encodeURIComponent(accountId)}/operations`, { signal })
+export function getLedgerAccountOperations(accountId: string, signal?: AbortSignal, operationId?: string) {
+  const query = operationId ? `?${new URLSearchParams({ operationId })}` : ''
+  return request<LedgerOperationItem[]>(`/ledger-accounts/${encodeURIComponent(accountId)}/operations${query}`, { signal })
 }
 
 export function createManualLedgerOperation(accountId: string, payload: CreateManualOperationRequest) {

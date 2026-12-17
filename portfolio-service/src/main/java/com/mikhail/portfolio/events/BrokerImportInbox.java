@@ -238,9 +238,30 @@ public class BrokerImportInbox {
     }
 
     public record ImportedObservation(UUID id, String type, String sourceStatus, String sourceTime,
-                                      String figi, String paymentAmount, String paymentCurrency, boolean applied) {}
+                                      String figi, String ticker, String instrumentName,
+                                      String quantity, String unitPrice, String priceCurrency,
+                                      String paymentAmount, String paymentCurrency, boolean applied) {}
 
-    public record ImportedObservations(List<ImportedObservation> items, boolean hasMore) {}
+    public record ImportedObservations(List<ImportedObservation> items, boolean hasMore,
+                                       long total, long executed, long canceled, long filtered) {
+        public ImportedObservations(List<ImportedObservation> items, boolean hasMore) {
+            this(items, hasMore, items.size(), 0, 0, items.size());
+        }
+    }
+
+    public record HistoryFilter(java.time.Instant from, java.time.Instant to,
+                                String type, String instrument, String status, UUID operationId) {
+        public HistoryFilter(java.time.Instant from, java.time.Instant to, String type, String instrument, String status) {
+            this(from, to, type, instrument, status, null);
+        }
+        public static HistoryFilter all() { return new HistoryFilter(null, null, null, null, null); }
+    }
+
+    public record SourceCalendarItem(UUID id, String day, String type, String ticker, String instrumentName,
+                                     String amount, String currency) {}
+    public record SourceCalendarTotal(String type, String currency, String amount) {}
+    public record SourceCalendar(String month, List<SourceCalendarItem> payments, List<SourceCalendarItem> taxes,
+                                 List<SourceCalendarTotal> totals, java.time.OffsetDateTime lastSynchronization) {}
 
     public ImportedObservations legacyHistory(long owner,UUID account,int offset,int limit) {
         var rows=jdbc.sql("""
@@ -258,18 +279,106 @@ public class BrokerImportInbox {
     }
 
     public ImportedObservations sourceHistory(long owner,UUID account,String environment,String ref,int offset,int limit) {
+        return sourceHistory(owner,account,environment,ref,offset,limit,HistoryFilter.all());
+    }
+
+    public ImportedObservations sourceHistory(long owner,UUID account,String environment,String ref,int offset,int limit,
+                                               HistoryFilter filter) {
+        var all=readSourceHistory(owner,account,environment,ref);
+        long executed=all.stream().filter(row -> "OPERATION_STATE_EXECUTED".equals(row.sourceStatus())).count();
+        long canceled=all.stream().filter(row -> "OPERATION_STATE_CANCELED".equals(row.sourceStatus())).count();
+        var rows=all.stream().filter(row -> matches(row,filter)).toList();
+        int from=Math.min(offset,rows.size());
+        int through=Math.min(from+limit,rows.size());
+        return new ImportedObservations(List.copyOf(rows.subList(from,through)),through<rows.size(),
+                all.size(),executed,canceled,rows.size());
+    }
+
+    public SourceCalendar sourceCalendar(long owner,UUID account,String environment,String ref,java.time.YearMonth requested) {
+        var all=readSourceHistory(owner,account,environment,ref);
+        var zone=com.mikhail.common.marketdata.MarketCalendar.MOSCOW;
+        var month=requested;
+        if (month==null) {
+            month=all.stream().filter(row -> calendarType(row.type()) && "OPERATION_STATE_EXECUTED".equals(row.sourceStatus()))
+                    .map(row -> operationInstant(row.sourceTime()))
+                    .filter(Objects::nonNull).max(java.util.Comparator.naturalOrder())
+                    .map(instant -> java.time.YearMonth.from(instant.atZone(zone)))
+                    .orElseGet(() -> java.time.YearMonth.now(zone));
+        }
+        var payments=new java.util.ArrayList<SourceCalendarItem>();
+        var taxes=new java.util.ArrayList<SourceCalendarItem>();
+        var totals=new java.util.TreeMap<String,java.math.BigDecimal>();
+        for (var row:all) {
+            if (!calendarType(row.type()) || !"OPERATION_STATE_EXECUTED".equals(row.sourceStatus())) continue;
+            var instant=operationInstant(row.sourceTime());
+            if (instant==null || !month.equals(java.time.YearMonth.from(instant.atZone(zone)))) continue;
+            var item=new SourceCalendarItem(row.id(),instant.atZone(zone).toLocalDate().toString(),row.type(),
+                    row.ticker(),row.instrumentName(),row.paymentAmount(),row.paymentCurrency());
+            if ("OPERATION_TYPE_DIVIDEND_TAX".equals(row.type())) taxes.add(item); else payments.add(item);
+            if (row.paymentAmount()!=null && row.paymentCurrency()!=null) {
+                totals.merge(row.type()+"\n"+row.paymentCurrency(),new java.math.BigDecimal(row.paymentAmount()),java.math.BigDecimal::add);
+            }
+        }
+        var totalRows=totals.entrySet().stream().map(entry -> {
+            var key=entry.getKey().split("\\n",2);
+            return new SourceCalendarTotal(key[0],key[1],entry.getValue().stripTrailingZeros().toPlainString());
+        }).toList();
+        return new SourceCalendar(month.toString(),List.copyOf(payments),List.copyOf(taxes),totalRows,
+                lastSynchronization(account,environment,ref));
+    }
+
+    private static boolean calendarType(String type) {
+        return "OPERATION_TYPE_DIVIDEND".equals(type) || "OPERATION_TYPE_COUPON".equals(type)
+                || "OPERATION_TYPE_DIVIDEND_TAX".equals(type);
+    }
+
+    private record SourceRow(ImportedObservation observation,String identity) {}
+
+    private List<ImportedObservation> readSourceHistory(long owner,UUID account,String environment,String ref) {
         var rows=jdbc.sql("""
                 SELECT o.id,o.payload FROM broker_source_observation o JOIN ledger_account a ON a.id=o.account_id
                 WHERE a.id=:account AND a.owner_id=:owner AND a.mode='BROKER' AND o.environment=:environment AND o.source_ref=:ref
-                ORDER BY o.received_at DESC,o.id DESC OFFSET :offset LIMIT :fetch
+                ORDER BY o.id
                 """).param("account",account).param("owner",owner).param("environment",environment).param("ref",ref)
-                .param("offset",offset).param("fetch",limit+1).query((r,i) -> {
-                    var source=json.readTree(r.getBytes("payload"));
+                .query((r,i) -> {
+                    var bytes=r.getBytes("payload");
+                    var source=json.readTree(bytes);
                     var payment=BrokerCashReview.payment(source).orElse(null);
-                    return observation(r.getObject("id",UUID.class),source,payment==null ? null : payment.amountText(),
+                    var row=observation(r.getObject("id",UUID.class),source,payment==null ? null : payment.amountText(),
                             payment==null ? null : payment.currency(),false);
+                    // Cursor is transport state, not economic identity. Keep every other source field significant.
+                    var normalized=(tools.jackson.databind.node.ObjectNode)source.deepCopy();
+                    normalized.remove("cursor");
+                    return new SourceRow(row,json.writeValueAsString(normalized));
                 }).list();
-        return new ImportedObservations(List.copyOf(rows.subList(0,Math.min(rows.size(),limit))),rows.size()>limit);
+        var unique=new java.util.LinkedHashMap<String,ImportedObservation>();
+        for (var row:rows) unique.putIfAbsent(row.identity(),row.observation());
+        return unique.values().stream().sorted((left,right) -> {
+            var a=operationInstant(left.sourceTime()); var b=operationInstant(right.sourceTime());
+            int byTime=a==null ? (b==null ? 0 : 1) : b==null ? -1 : b.compareTo(a);
+            return byTime!=0 ? byTime : right.id().compareTo(left.id());
+        }).toList();
+    }
+
+    private static boolean matches(ImportedObservation row,HistoryFilter filter) {
+        if (filter.operationId()!=null && !filter.operationId().equals(row.id())) return false;
+        var instant=operationInstant(row.sourceTime());
+        if (filter.from()!=null && (instant==null || instant.isBefore(filter.from()))) return false;
+        if (filter.to()!=null && (instant==null || !instant.isBefore(filter.to()))) return false;
+        if (filter.type()!=null && !filter.type().equals(row.type())) return false;
+        if (filter.status()!=null && !filter.status().equals(row.sourceStatus())) return false;
+        if (filter.instrument()!=null) {
+            var needle=filter.instrument().toLowerCase(java.util.Locale.ROOT);
+            if (java.util.stream.Stream.of(row.ticker(),row.instrumentName(),row.figi()).filter(Objects::nonNull)
+                    .noneMatch(value -> value.toLowerCase(java.util.Locale.ROOT).contains(needle))) return false;
+        }
+        return true;
+    }
+
+    private static java.time.Instant operationInstant(String value) {
+        if (value==null) return null;
+        try { return java.time.OffsetDateTime.parse(value).toInstant(); }
+        catch (java.time.format.DateTimeParseException invalid) { return null; }
     }
 
     public java.time.OffsetDateTime lastSynchronization(UUID account,String environment,String ref) {
@@ -304,9 +413,49 @@ public class BrokerImportInbox {
     }
 
     private static ImportedObservation observation(UUID id,tools.jackson.databind.JsonNode source,String amount,String currency,boolean applied) {
+        var price=moneyField(source,"price");
         return new ImportedObservation(id,summaryField(source,"type","[A-Z0-9_]{1,100}"),
                 summaryField(source,"state","[A-Z0-9_]{1,100}"),summaryField(source,"date","[0-9TtZz+:.\\-]{1,64}"),
-                summaryField(source,"figi","[A-Z0-9]{1,24}"),amount,currency,applied);
+                summaryField(source,"figi","[A-Z0-9]{1,24}"),summaryField(source,"ticker","[A-Za-z0-9._+&-]{1,64}"),
+                firstText(source,"instrumentName","name"),decimalField(source.path("quantity")),
+                price==null ? null : price.amountText(),price==null ? null : price.currency(),amount,currency,applied);
+    }
+
+    private static String firstText(tools.jackson.databind.JsonNode source,String... fields) {
+        for (var field:fields) {
+            var value=source.path(field);
+            if (value.isString() && !value.asText().isBlank() && value.asText().length()<=256 && value.asText().indexOf(0)<0) {
+                return value.asText();
+            }
+        }
+        return null;
+    }
+
+    private static String decimalField(tools.jackson.databind.JsonNode value) {
+        if (value==null || value.isNull()) return null;
+        try {
+            if (value.isIntegralNumber() || value.isString() && value.asText().matches("-?[0-9]{1,38}")) {
+                return new java.math.BigDecimal(value.asText()).toPlainString();
+            }
+            if (value.isObject()) {
+                var money=moneyValue(value);
+                return money==null ? null : money.amountText();
+            }
+        } catch (NumberFormatException invalid) { return null; }
+        return null;
+    }
+
+    private static com.mikhail.portfolio.ledger.BrokerLedgerObservationStore.OriginalPayment moneyField(
+            tools.jackson.databind.JsonNode source,String field) {
+        var value=source.path(field);
+        return value.isObject() ? moneyValue(value) : null;
+    }
+
+    private static com.mikhail.portfolio.ledger.BrokerLedgerObservationStore.OriginalPayment moneyValue(
+            tools.jackson.databind.JsonNode value) {
+        var wrapped=tools.jackson.databind.node.JsonNodeFactory.instance.objectNode();
+        wrapped.set("payment",value);
+        return BrokerCashReview.payment(wrapped).orElse(null);
     }
 
     private static String summaryField(tools.jackson.databind.JsonNode source,String field,String format) {

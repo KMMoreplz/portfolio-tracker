@@ -88,11 +88,41 @@ public class BrokerConnectionsController {
         return safe(found(attempt(() -> required().legacyHistory(user.userId(),account,offset,limit))));
     }
 
-    @GetMapping("/{account}/history") ResponseEntity<com.mikhail.portfolio.events.BrokerImportInbox.ImportedObservations> sourceHistory(
+    @GetMapping("/{account}/history") ResponseEntity<?> sourceHistory(
             @AuthenticationPrincipal SessionUser user,@PathVariable UUID account,@RequestParam(defaultValue="0") int offset,
-            @RequestParam(defaultValue="25") int limit) {
+            @RequestParam(defaultValue="25") int limit,@RequestParam(required=false) String from,
+            @RequestParam(required=false) String to,@RequestParam(required=false) String type,
+            @RequestParam(required=false) String instrument,@RequestParam(required=false) String status,
+            @RequestParam(required=false) String month,@RequestParam(required=false) Boolean calendar,
+            @RequestParam(required=false) UUID operationId) {
+        if (month != null || Boolean.TRUE.equals(calendar)) return sourceCalendar(user, account, month);
         requirePage(offset,limit);
-        return safe(found(attempt(() -> required().sourceHistory(user.userId(),account,offset,limit))));
+        var filter=historyFilter(from,to,type,instrument,status,operationId);
+        return safe(found(attempt(() -> required().sourceHistory(user.userId(),account,offset,limit,filter))));
+    }
+
+    private ResponseEntity<com.mikhail.portfolio.events.BrokerImportInbox.SourceCalendar> sourceCalendar(
+            @AuthenticationPrincipal SessionUser user,@PathVariable UUID account,String month) {
+        java.time.YearMonth selected=null;
+        try { if (month!=null && !month.isBlank()) selected=java.time.YearMonth.parse(month); }
+        catch (RuntimeException invalid) { throw new ResponseStatusException(HttpStatus.BAD_REQUEST); }
+        var requested=selected;
+        return safe(found(attempt(() -> required().sourceCalendar(user.userId(),account,requested))));
+    }
+
+    private static com.mikhail.portfolio.events.BrokerImportInbox.HistoryFilter historyFilter(
+            String from,String to,String type,String instrument,String status,UUID operationId) {
+        try {
+            var zone=com.mikhail.common.marketdata.MarketCalendar.MOSCOW;
+            var start=from==null || from.isBlank() ? null : java.time.LocalDate.parse(from).atStartOfDay(zone).toInstant();
+            var end=to==null || to.isBlank() ? null : java.time.LocalDate.parse(to).plusDays(1).atStartOfDay(zone).toInstant();
+            if (start!=null && end!=null && !start.isBefore(end) || type!=null && !type.matches("[A-Z0-9_]{1,100}")
+                    || status!=null && !status.matches("[A-Z0-9_]{1,100}")
+                    || instrument!=null && (instrument.isBlank() || instrument.length()>128)) throw new IllegalArgumentException();
+            return new com.mikhail.portfolio.events.BrokerImportInbox.HistoryFilter(start,end,
+                    type==null || type.isBlank() ? null : type,instrument==null || instrument.isBlank() ? null : instrument.trim(),
+                    status==null || status.isBlank() ? null : status,operationId);
+        } catch (RuntimeException invalid) { throw new ResponseStatusException(HttpStatus.BAD_REQUEST); }
     }
 
     @PostMapping("/{account}/imports") ResponseEntity<BrokerConnections.ImportView> startImport(@AuthenticationPrincipal SessionUser user,

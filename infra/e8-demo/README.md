@@ -7,7 +7,7 @@
 Из корня репозитория, после сборки текущего исходного дерева:
 
 ```bash
-mvn -B -pl portfolio-service,market-data-service,telegram-bot-service -am package -DskipTests
+mvn -B package -DskipTests
 (cd frontend && npm run build)
 python -B infra/e8-demo/run.py prepare "$DEMO_DIR"
 python -B infra/e8-demo/run.py up "$DEMO_DIR"
