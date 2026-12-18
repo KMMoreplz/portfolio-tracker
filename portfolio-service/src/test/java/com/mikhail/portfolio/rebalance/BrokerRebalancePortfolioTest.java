@@ -24,29 +24,30 @@ class BrokerRebalancePortfolioTest {
 
     @Test
     void matchingEtfListingDoesNotProveFundComposition() {
-        assertUnclassified(new InstrumentIdentity("fund-uid", "fund-uid", null, "RU000A000001", "TQTF", "etf"));
+        assertFundStaysUnclassified(new InstrumentIdentity("fund-uid", "fund-uid", null, "RU000A000001", "TQTF", "etf"));
     }
 
     @Test
     void evenMatchingIdentityWithConflictingKindDoesNotProveFundComposition() {
-        assertUnclassified(new InstrumentIdentity("fund-uid", "fund-uid", null, "RU000A000001", "TQTF", "share"));
+        assertFundStaysUnclassified(new InstrumentIdentity("fund-uid", "fund-uid", null, "RU000A000001", "TQTF", "share"));
     }
 
     @Test
     void sameTickerWithDifferentIdentityCannotClassifyFund() {
-        assertUnclassified(new InstrumentIdentity("different-uid", "different-uid", "BBG000000001", "RU000A000001", "TQTF", "share"));
+        assertFundStaysUnclassified(new InstrumentIdentity("different-uid", "different-uid", "BBG000000001", "RU000A000001", "TQTF", "share"));
     }
 
     @Test
     void sameTickerDoesNotAttachAnotherEtfListing() {
-        assertUnclassified(new InstrumentIdentity("different-uid", "different-uid", "BBG000000001", "RU000A000001", "TQTF", "etf"));
+        assertFundStaysUnclassified(new InstrumentIdentity("different-uid", "different-uid", "BBG000000001", "RU000A000001", "TQTF", "etf"));
     }
 
     @Test
-    void unknownFundKeepsCashAndDoesNotInventIndividualValuation() {
+    void unknownFundValueKeepsCashAndDoesNotInventIndividualValuation() {
         when(connections.currentPortfolio(owner, account)).thenReturn(snapshot(null, "25000.50", true));
         var result = reader.read(owner, account);
-        assertEquals("unknown_asset_class", result.breakdown().gapReason());
+        // Фонд больше не блокирует расчёт, но неполный снимок без агрегатов классов остаётся честным пробелом.
+        assertEquals("broker_valuation_unavailable", result.breakdown().gapReason());
         assertEquals(AssetClass.UNKNOWN, result.breakdown().holdings().getFirst().assetClass());
         assertNull(result.breakdown().holdings().getFirst().valueRub());
         assertEquals(new java.math.BigDecimal("25000.50"), result.breakdown().freeCashRub());
@@ -77,14 +78,16 @@ class BrokerRebalancePortfolioTest {
         assertNull(result.breakdown().holdings().getFirst().valueRub());
     }
 
-    private void assertUnclassified(InstrumentIdentity identity) {
+    private void assertFundStaysUnclassified(InstrumentIdentity identity) {
         when(market.instrumentInfo("TMOS", null)).thenReturn(Optional.of(new InstrumentInfo(
                 "TMOS", "Fund", identity.isin(), "RUB", 1, "fixture", identity)));
         when(connections.currentPortfolio(owner, account)).thenReturn(snapshot("5000.25", "25000.50", false));
         var result = reader.read(owner, account);
-        assertEquals("unknown_asset_class", result.breakdown().gapReason());
+        // Листинг описывает инструмент, но не состав фонда: класс остаётся неизвестным и в доли не попадает.
+        assertNull(result.breakdown().gapReason());
         var holding = result.breakdown().holdings().getFirst();
         assertEquals(AssetClass.UNKNOWN, holding.assetClass());
+        assertNull(holding.issueReason());
         assertEquals("fund-uid", holding.sourceInstrumentId());
         assertTrue(identity.isValid(), "Test listing must satisfy the market-data contract");
         if ("etf".equals(identity.kind()) && "fund-uid".equals(identity.instrumentUid())) {
@@ -93,6 +96,9 @@ class BrokerRebalancePortfolioTest {
             assertNull(holding.isin());
         }
         assertEquals(new java.math.BigDecimal("5000.25"), holding.valueRub());
+        assertEquals(new java.math.BigDecimal("5000.25"), result.totals().funds());
+        assertEquals(java.math.BigDecimal.ZERO, result.totals().equity());
+        assertEquals(java.math.BigDecimal.ZERO, result.totals().bond());
     }
 
     private static BrokerPortfolio snapshot(String value, String cash, boolean partial) {

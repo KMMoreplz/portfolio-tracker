@@ -334,6 +334,64 @@ public class BrokerImportInbox {
 
     private record SourceRow(ImportedObservation observation,String identity) {}
 
+    /** Денежная величина источника в его собственной валюте; не рублёвая оценка. */
+    public record SourceMoney(String amount,String currency) {}
+
+    /**
+     * Полная запись сохранённого наблюдения источника для аналитики: тип, статус, время, количество,
+     * цена, денежный эффект и отдельная комиссия. Наружу не отдаётся — только безопасные DTO аналитики.
+     */
+    public record SourceFact(UUID id,String type,String state,String time,String figi,String ticker,
+                             String instrumentName,String instrumentType,String quantity,String quantityExecuted,
+                             SourceMoney price,SourceMoney payment,SourceMoney commission) {}
+
+    private record SourceFactRow(SourceFact fact,String identity) {}
+
+    /**
+     * Все сохранённые наблюдения выбранного источника без пагинации, с дедупликацией по экономической
+     * идентичности (курсор — транспортное состояние, не часть идентичности).
+     */
+    public List<SourceFact> sourceFacts(long owner,UUID account,String environment,String ref) {
+        var rows=jdbc.sql("""
+                SELECT o.id,o.payload FROM broker_source_observation o JOIN ledger_account a ON a.id=o.account_id
+                WHERE a.id=:account AND a.owner_id=:owner AND a.mode='BROKER' AND o.environment=:environment AND o.source_ref=:ref
+                ORDER BY o.id
+                """).param("account",account).param("owner",owner).param("environment",environment).param("ref",ref)
+                .query((r,i) -> {
+                    var source=json.readTree(r.getBytes("payload"));
+                    var normalized=(tools.jackson.databind.node.ObjectNode)source.deepCopy();
+                    normalized.remove("cursor");
+                    return new SourceFactRow(sourceFact(r.getObject("id",UUID.class),source),
+                            json.writeValueAsString(normalized));
+                }).list();
+        var unique=new java.util.LinkedHashMap<String,SourceFact>();
+        for (var row:rows) unique.putIfAbsent(row.identity(),row.fact());
+        return unique.values().stream().sorted((left,right) -> {
+            var a=operationInstant(left.time()); var b=operationInstant(right.time());
+            int byTime=a==null ? (b==null ? 0 : 1) : b==null ? -1 : a.compareTo(b);
+            return byTime!=0 ? byTime : left.id().compareTo(right.id());
+        }).toList();
+    }
+
+    private static SourceFact sourceFact(UUID id,tools.jackson.databind.JsonNode source) {
+        var price=moneyField(source,"price");
+        var payment=moneyField(source,"payment");
+        var commission=moneyField(source,"commission");
+        return new SourceFact(id,
+                summaryField(source,"type","[A-Z0-9_]{1,100}"),
+                summaryField(source,"state","[A-Z0-9_]{1,100}"),
+                summaryField(source,"date","[0-9TtZz+:.\\-]{1,64}"),
+                summaryField(source,"figi","[A-Z0-9]{1,24}"),
+                summaryField(source,"ticker","[A-Za-z0-9._+&-]{1,64}"),
+                firstText(source,"instrumentName","name"),
+                summaryField(source,"instrumentType","[A-Za-z0-9._-]{1,32}"),
+                decimalField(source.path("quantity")),
+                decimalField(source.path("quantityExecuted")),
+                price==null ? null : new SourceMoney(price.amountText(),price.currency()),
+                payment==null ? null : new SourceMoney(payment.amountText(),payment.currency()),
+                commission==null ? null : new SourceMoney(commission.amountText(),commission.currency()));
+    }
+
     private List<ImportedObservation> readSourceHistory(long owner,UUID account,String environment,String ref) {
         var rows=jdbc.sql("""
                 SELECT o.id,o.payload FROM broker_source_observation o JOIN ledger_account a ON a.id=o.account_id

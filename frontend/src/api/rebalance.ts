@@ -86,6 +86,7 @@ export interface RebalanceEvaluation {
   equityValueRub: number | null
   bondValueRub: number | null
   fundsValueRub?: number | null
+  shareBaseRub?: number | null
   securitiesValueRub: number | null
   freeCashRub: number | null
   totalAccountValueRub: number | null
@@ -101,6 +102,14 @@ export interface RebalanceEvaluation {
   instrumentEstimate: InstrumentLotEstimate | null
   warnings: string[]
   snapshotAt: string | null
+}
+
+/** Подпись рядом с долями: фонды и деньги исключены только из базы долей и рекомендаций. */
+export const SHARE_BASE_CAPTION =
+  'Ребалансировка учитывает только акции и облигации. Фонды и деньги не входят в доли. Стоимость фондов не увеличивает доступный бюджет.'
+
+export function excludedFromSharesText(fundsValueRub: number | null | undefined): string {
+  return fundsValueRub == null ? '' : `Исключено из долей: ${formatRub(fundsValueRub)}`
 }
 
 export function moscowTodayIso(now = new Date()): string {
@@ -185,7 +194,8 @@ export function rebalanceReasonLabel(reason: string | null): string {
     unvalued_settlement: 'Есть незавершённые расчёты без подтверждённой даты.',
     empty_portfolio: 'На выбранную дату на счёте нет ценных бумаг и свободных средств.',
     no_securities: 'На счёте есть только свободные денежные средства без открытых позиций; доли классов не определены.',
-    unknown_asset_class: 'Обнаружена бумага неизвестного или неподтверждённого класса (например, ETF/БПИФ); классификация без догадок запрещена.',
+    unknown_asset_class: 'В составе есть инструмент неподтверждённого типа (не акция, не облигация и не фонд); доли и рекомендации не рассчитаны.',
+    no_equity_or_bond: 'Нет акций и облигаций для распределения: фонды и деньги не входят в доли правила.',
     target_not_configured: 'Сначала сохраните целевое правило ребалансировки (сумма долей акций и облигаций 100%).',
     missing_close: 'Нет подтверждённой цены закрытия на выбранную дату (возможно, торговый день ещё не закрыт или был выходным).',
     market_data_unavailable: 'Сервис рыночных данных недоступен; оценка не может быть подтверждена.',

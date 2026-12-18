@@ -36,7 +36,8 @@ public record RebalanceEvaluation(
         InstrumentLotEstimate instrumentEstimate,
         List<String> warnings,
         String snapshotAt,
-        BigDecimal fundsValueRub
+        BigDecimal fundsValueRub,
+        BigDecimal shareBaseRub
 ) {
     public RebalanceEvaluation(UUID accountId, String accountMode, LocalDate asOf, String currency, RebalanceMode mode,
                                String status, String reason, RebalanceTargetView target, BigDecimal equityValueRub,
@@ -49,14 +50,29 @@ public record RebalanceEvaluation(
         this(accountId, accountMode, asOf, currency, mode, status, reason, target, equityValueRub, bondValueRub,
                 securitiesValueRub, freeCashRub, totalAccountValueRub, effectiveBudgetRub, budgetFromFreeCash,
                 actionNeeded, withinThreshold, partialAlignment, requiredExtraBudgetRub, classes, recommendations,
-                holdings, instrumentEstimate, warnings, null, null);
+                holdings, instrumentEstimate, warnings, null, null, null);
+    }
+
+    public RebalanceEvaluation(UUID accountId, String accountMode, LocalDate asOf, String currency, RebalanceMode mode,
+                               String status, String reason, RebalanceTargetView target, BigDecimal equityValueRub,
+                               BigDecimal bondValueRub, BigDecimal securitiesValueRub, BigDecimal freeCashRub,
+                               BigDecimal totalAccountValueRub, BigDecimal effectiveBudgetRub, boolean budgetFromFreeCash,
+                               boolean actionNeeded, boolean withinThreshold, boolean partialAlignment,
+                               BigDecimal requiredExtraBudgetRub, List<ClassBreakdown> classes,
+                               List<ClassRecommendation> recommendations, List<HoldingItem> holdings,
+                               InstrumentLotEstimate instrumentEstimate, List<String> warnings,
+                               BigDecimal shareBaseRub) {
+        this(accountId, accountMode, asOf, currency, mode, status, reason, target, equityValueRub, bondValueRub,
+                securitiesValueRub, freeCashRub, totalAccountValueRub, effectiveBudgetRub, budgetFromFreeCash,
+                actionNeeded, withinThreshold, partialAlignment, requiredExtraBudgetRub, classes, recommendations,
+                holdings, instrumentEstimate, warnings, null, null, shareBaseRub);
     }
 
     public RebalanceEvaluation withBrokerSnapshot(String receivedAt, BigDecimal fundsValueRub) {
         return new RebalanceEvaluation(accountId, accountMode, asOf, currency, mode, status, reason, target,
                 equityValueRub, bondValueRub, securitiesValueRub, freeCashRub, totalAccountValueRub, effectiveBudgetRub,
                 budgetFromFreeCash, actionNeeded, withinThreshold, partialAlignment, requiredExtraBudgetRub, classes,
-                recommendations, holdings, instrumentEstimate, warnings, receivedAt, fundsValueRub);
+                recommendations, holdings, instrumentEstimate, warnings, receivedAt, fundsValueRub, shareBaseRub);
     }
 
     public record ClassBreakdown(

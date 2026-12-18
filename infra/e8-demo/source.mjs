@@ -50,25 +50,85 @@ async function telegram(req, res, url) {
   return status(res, 404)
 }
 
-function market(res, path) {
+const MOEX_HOLIDAYS = new Set(['01-01', '01-02', '01-07', '02-23', '03-08', '05-01', '05-09', '06-12', '11-04', '12-31'])
+
+function isSession(date) {
+  const dow = date.getUTCDay()
+  if (dow === 0 || dow === 6) return false
+  return !MOEX_HOLIDAYS.has(date.toISOString().slice(5, 10))
+}
+
+function sessions(from, till) {
+  const days = []
+  if (!from || !till) return days
+  const end = new Date(till + 'T00:00:00Z')
+  for (let day = new Date(from + 'T00:00:00Z'); day <= end; day.setUTCDate(day.getUTCDate() + 1)) {
+    if (isSession(day)) days.push(day.toISOString().slice(0, 10))
+  }
+  return days
+}
+
+function fixturePrice(ticker, date) {
+  if (ticker === 'E8SBER' || ticker === 'SBER') {
+    if (date < '2026-11-02') return 300
+    if (date < '2026-12-15') return 330
+    return 350
+  }
+  if (ticker === 'E8FUND') return 4000
+  return 300
+}
+
+function market(res, path, query) {
   const info = /^\/iss\/securities\/([A-Z0-9._-]+)\.json$/.exec(path)
-  if (info && ['SBER', 'E8SBER'].includes(info[1])) {
+  if (info) {
     const ticker = info[1]
+    const cards = {
+      SBER: ['RU0009029540', 'common_share', 'Сбер — демо', 'TQBR', 'shares'],
+      E8SBER: ['RU0009029540', 'common_share', 'Сбер — демо', 'TQBR', 'shares'],
+      E8FUND: ['RU000A101X76', 'etf', 'Фонд E8', 'TQBR', 'shares'],
+      E8OFZ: ['RU000A1038V6', 'bond', 'ОФЗ E8 выпуск 1', 'TQOB', 'bonds'],
+    }[ticker]
+    if (cards) {
+      return json(res, 200, {
+        ...table('description', ['name', 'value'], [
+          ['SECID', ticker], ['ISIN', cards[0]], ['TYPE', cards[1]], ['SHORTNAME', cards[2]], ['CURRENCYID', 'RUB'],
+        ]),
+        ...table('boards', ['secid', 'boardid', 'is_primary', 'engine', 'market'], [[ticker, cards[3], 1, 'stock', cards[4]]]),
+      })
+    }
+  }
+  const quote = /^\/iss\/engines\/stock\/markets\/shares\/boards\/TQBR\/securities\/(SBER|E8SBER|E8FUND)(?:\/(trades|candles))?\.json$/.exec(path)
+  if (quote) {
+    const [, ticker, kind] = quote
+    const now = new Date(Date.now() + 3 * 3600_000).toISOString()
+    if (kind === 'trades') return json(res, 200, table('trades', ['SECID', 'BOARDID', 'PRICE', 'TRADEDATE', 'TRADETIME'],
+      [[ticker, 'TQBR', fixturePrice(ticker, now.slice(0, 10)), now.slice(0, 10), now.slice(11, 19)]]))
+    if (kind === 'candles') {
+      if (ticker === 'SBER') return json(res, 200, table('candles', ['begin', 'open', 'high', 'low', 'close', 'volume'], []))
+      const rows = sessions(query.get('from'), query.get('till')).map(day => {
+        const price = fixturePrice(ticker, day)
+        return [day + 'T00:00:00', price, price, price, price, 100]
+      })
+      return json(res, 200, table('candles', ['begin', 'open', 'high', 'low', 'close', 'volume'], rows))
+    }
+    const lot = ticker === 'E8FUND' ? 1 : 10
+    return json(res, 200, table('securities', ['SECID', 'BOARDID', 'CURRENCYID', 'LOTSIZE'], [[ticker, 'TQBR', 'RUB', lot]]))
+  }
+  if (/^\/iss\/engines\/stock\/markets\/bonds\/boards\/TQOB\/securities\/E8OFZ\.json$/.test(path)) {
+    return json(res, 200, table('securities', ['SECID', 'BOARDID', 'CURRENCYID', 'LOTSIZE', 'FACEUNIT', 'FACEVALUE'],
+      [['E8OFZ', 'TQOB', 'RUB', 1, 'RUB', 1000]]))
+  }
+  if (/^\/iss\/history\/engines\/stock\/markets\/bonds\/boards\/TQOB\/securities\/E8OFZ\.json$/.test(path)) {
+    const all = sessions(query.get('from'), query.get('till')).map(day =>
+      ['E8OFZ', 'TQOB', day, 100, 1000, 10, 'RUB', 'RUB', 10])
+    const start = Number(query.get('start') || 0)
+    const page = all.slice(start, start + 100)
     return json(res, 200, {
-      ...table('description', ['name', 'value'], [
-        ['SECID', ticker], ['ISIN', 'RU0009029540'], ['TYPE', 'common_share'], ['SHORTNAME', 'Сбер — демо'], ['CURRENCYID', 'RUB'],
-      ]),
-      ...table('boards', ['secid', 'boardid', 'is_primary', 'engine', 'market'], [[ticker, 'TQBR', 1, 'stock', 'shares']]),
+      ...table('history', ['SECID', 'BOARDID', 'TRADEDATE', 'CLOSE', 'FACEVALUE', 'ACCINT', 'CURRENCYID', 'FACEUNIT', 'VOLUME'], page),
+      ...table('history.cursor', ['INDEX', 'TOTAL', 'PAGESIZE'], [[start, all.length, 100]]),
     })
   }
-  const quote = /^\/iss\/engines\/stock\/markets\/shares\/boards\/TQBR\/securities\/(SBER|E8SBER)(?:\/(trades|candles))?\.json$/.exec(path)
-  if (!quote) return status(res, 404)
-  const [, ticker, kind] = quote
-  const now = new Date(Date.now() + 3 * 3600_000).toISOString()
-  if (kind === 'trades') return json(res, 200, table('trades', ['SECID', 'BOARDID', 'PRICE', 'TRADEDATE', 'TRADETIME'],
-    [[ticker, 'TQBR', 300, now.slice(0, 10), now.slice(11, 19)]]))
-  if (kind === 'candles') return json(res, 200, table('candles', ['begin', 'open', 'high', 'low', 'close', 'volume'], []))
-  return json(res, 200, table('securities', ['SECID', 'BOARDID', 'CURRENCYID', 'LOTSIZE'], [[ticker, 'TQBR', 'RUB', 10]]))
+  return status(res, 404)
 }
 
 if (process.argv[2] === 'broker') {
@@ -82,6 +142,20 @@ if (process.argv[2] === 'broker') {
         })) })
       }
       if (req.url === brokerPrefix + 'GetSandboxPortfolio' && args.accountId === otherAccount) {
+        let mode = ''
+        try { mode = readFileSync('/tmp/e8-portfolio-mode', 'utf8') } catch { /* default fixture */ }
+        if (mode === 'analytics') {
+          const mv = (units, nano = 0) => ({ currency: 'rub', units: String(units), nano })
+          return json(res, 200, { accountId: otherAccount, positions: [
+            { figi: 'E8FIXTURE001', ticker: 'E8SBER', instrumentName: 'Сбер E8', instrumentType: 'share',
+              quantity: { units: '80' }, currentPrice: mv(350) },
+            { figi: 'E8FIXTURE002', ticker: 'E8OFZ', instrumentName: 'ОФЗ E8 выпуск 1', instrumentType: 'bond',
+              quantity: { units: '20' }, currentPrice: mv(1000), currentNkd: mv(10) },
+            { figi: 'E8FIXTURE003', ticker: 'E8FUND', instrumentName: 'Фонд E8', instrumentType: 'etf',
+              quantity: { units: '5' }, currentPrice: mv(4000) },
+          ], totalAmountPortfolio: mv(106538), totalAmountShares: mv(28000), totalAmountBonds: mv(20200),
+            totalAmountEtf: mv(20000), totalAmountCurrencies: mv(38338) })
+        }
         return json(res, 200, { accountId: otherAccount, positions: [
           { figi: 'E8OTHER', ticker: 'E8OTHER', instrumentType: 'share', quantity: { units: '7' },
             currentPrice: { currency: 'rub', units: '50' } },
@@ -148,6 +222,8 @@ if (process.argv[2] === 'broker') {
         try { mode = readFileSync('/tmp/e8-portfolio-mode', 'utf8') } catch { /* default fixture */ }
         if (args.accountId === account && mode === 'bonds-cash-unavailable') return status(res, 503)
         if (args.accountId === account && mode.startsWith('bonds-')) return json(res, 200, { money: [{ currency: 'RUB', units: '10000' }] })
+        if (args.accountId === otherAccount && mode === 'analytics') return json(res, 200, {
+          money: [{ currency: 'rub', units: '38338', nano: 0 }], blocked: [], limitsLoadingInProgress: false })
         return json(res, 200, { money: [{ currency: 'rub', units: args.accountId === account ? '29' : '5', nano: 500000000 }],
           blocked: [{ currency: 'rub', units: '2' }], limitsLoadingInProgress: false })
       }
@@ -166,6 +242,7 @@ if (process.argv[2] === 'broker') {
         const info = {
           E8FIXTURE001: ['E8SBER', 'Сбер E8'],
           E8FIXTURE002: ['E8OFZ', 'ОФЗ E8 выпуск 1'],
+          E8FIXTURE003: ['E8FUND', 'Фонд E8'],
           E8FIXTURE004: ['E8OFZ2', 'ОФЗ E8 выпуск 2'],
         }[args.id]
         if (Array.isArray(info)) return json(res, 200, { instrument: { figi: args.id, ticker: info[0], name: info[1] } })
@@ -190,6 +267,39 @@ if (process.argv[2] === 'broker') {
         return json(res, 200, { hasNext: false, items })
       }
       if (req.url === brokerPrefix + 'GetSandboxOperationsByCursor' && args.accountId === otherAccount) {
+        let mode = ''
+        try { mode = readFileSync('/tmp/e8-portfolio-mode', 'utf8') } catch { /* default fixture */ }
+        if (mode === 'analytics') {
+          const mv = (units, nano = 0) => ({ currency: 'rub', units: String(units), nano })
+          const fact = (id, date, type, extra) => ({ id, date, type, state: 'OPERATION_STATE_EXECUTED', ...extra })
+          return json(res, 200, { hasNext: false, items: [
+            { id: 'e8-cash-0', type: 'OPERATION_TYPE_INPUT', state: 'OPERATION_STATE_EXECUTED', payment: { currency: 'rub', units: '888', nano: 0 }, date: '2026-01-03T03:04:05Z' },
+            fact('e8-a-input', '2026-01-12T06:00:00Z', 'OPERATION_TYPE_INPUT', { payment: mv(100000) }),
+            fact('e8-a-buy-share', '2026-01-12T07:00:00Z', 'OPERATION_TYPE_BUY', {
+              figi: 'E8FIXTURE001', ticker: 'E8SBER', instrumentName: 'Сбер E8', instrumentType: 'share',
+              quantity: '100', price: mv(300), payment: mv(-30000), commission: mv(10) }),
+            fact('e8-a-buy-bond', '2026-01-13T07:00:00Z', 'OPERATION_TYPE_BUY', {
+              figi: 'E8FIXTURE002', ticker: 'E8OFZ', instrumentName: 'ОФЗ E8 выпуск 1', instrumentType: 'bond',
+              quantity: '20', price: mv(1000), payment: mv(-20000) }),
+            fact('e8-a-buy-fund', '2026-01-14T07:00:00Z', 'OPERATION_TYPE_BUY', {
+              figi: 'E8FIXTURE003', ticker: 'E8FUND', instrumentName: 'Фонд E8', instrumentType: 'etf',
+              quantity: '5', price: mv(4000), payment: mv(-20000) }),
+            fact('e8-a-sell-share', '2026-03-10T07:00:00Z', 'OPERATION_TYPE_SELL', {
+              figi: 'E8FIXTURE001', ticker: 'E8SBER', instrumentName: 'Сбер E8', instrumentType: 'share',
+              quantity: '20', price: mv(330), payment: mv(6600), commission: mv(6) }),
+            fact('e8-a-dividend', '2026-04-15T07:00:00Z', 'OPERATION_TYPE_DIVIDEND', {
+              figi: 'E8FIXTURE001', ticker: 'E8SBER', instrumentName: 'Сбер E8', instrumentType: 'share',
+              payment: mv(500) }),
+            fact('e8-a-coupon', '2026-05-20T07:00:00Z', 'OPERATION_TYPE_COUPON', {
+              figi: 'E8FIXTURE002', ticker: 'E8OFZ', instrumentName: 'ОФЗ E8 выпуск 1', instrumentType: 'bond',
+              payment: mv(400) }),
+            fact('e8-a-tax', '2026-06-10T07:00:00Z', 'OPERATION_TYPE_DIVIDEND_TAX', {
+              figi: 'E8FIXTURE001', ticker: 'E8SBER', instrumentName: 'Сбер E8', instrumentType: 'share',
+              payment: mv(-50) }),
+            fact('e8-a-output', '2026-06-11T07:00:00Z', 'OPERATION_TYPE_OUTPUT', { payment: mv(-5000) }),
+            fact('e8-a-input-dec', '2026-12-10T07:00:00Z', 'OPERATION_TYPE_INPUT', { payment: mv(5000) }),
+          ] })
+        }
         return json(res, 200, { hasNext: false, items: [{ id: 'e8-cash-0', type: 'OPERATION_TYPE_INPUT',
           state: 'OPERATION_STATE_EXECUTED', payment: {currency: 'rub', units: '888', nano: 0}, date: '2026-01-03T03:04:05Z' }] })
       }
@@ -200,7 +310,7 @@ if (process.argv[2] === 'broker') {
   createServer(async (req, res) => {
     const url = new URL(req.url, 'http://fixtures')
     try {
-      if (req.method === 'GET' && url.pathname.startsWith('/iss/')) return market(res, url.pathname)
+      if (req.method === 'GET' && url.pathname.startsWith('/iss/')) return market(res, url.pathname, url.searchParams)
       return await telegram(req, res, url)
     } catch { return status(res, 400) }
   }).listen(8083, '0.0.0.0')

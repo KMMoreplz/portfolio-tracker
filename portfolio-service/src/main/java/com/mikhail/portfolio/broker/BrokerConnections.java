@@ -136,6 +136,14 @@ public final class BrokerConnections {
         return selected==null ? null : selected.scope().depositId();
     }
 
+    /** Снимок выбранного источника и поколения авторизации; null, если доступ уже отозван. */
+    public String sourceEpoch(long owner,UUID account) {
+        var selected=authority.portfolioScope(owner,account,true);
+        if (selected==null) return null;
+        var scope=selected.scope();
+        return scope.depositId()+"|"+scope.connectionId()+"|"+scope.generation()+"|"+selected.ref();
+    }
+
     public <T> T withSourceSelection(long owner,UUID account,UUID selection,java.util.function.Supplier<T> action) {
         return authority.withinSource(owner,account,selection,null,ignored -> action.get());
     }
@@ -251,6 +259,20 @@ public final class BrokerConnections {
         var result=imports.sourceCalendar(owner,account,selected.scope().environment(),selected.ref(),month);
         return authority.currentSource(selected) ? result : null;
     }
+
+    /**
+     * Полные факты выбранного источника и момент последней синхронизации. Разрешение проверяется до и после
+     * чтения; при отзыве доступа или смене источника возвращается null, а не устаревшие данные.
+     */
+    public SourceData sourceData(long owner,UUID account) {
+        var selected=authority.portfolioScope(owner,account,true);
+        if (imports==null || selected==null) return null;
+        var facts=imports.sourceFacts(owner,account,selected.scope().environment(),selected.ref());
+        var last=imports.lastSynchronization(selected.scope().accountId(),selected.scope().environment(),selected.ref());
+        return authority.currentSource(selected) ? new SourceData(facts,last) : null;
+    }
+
+    public record SourceData(List<BrokerImportInbox.SourceFact> facts,java.time.OffsetDateTime synchronizedAt) {}
 
     public BrokerImportInbox.ImportedObservations importedObservations(long owner,UUID account,UUID run,int offset,int limit) {
         return imports==null ? null : imports.importedObservations(owner,account,run,offset,limit).orElse(null);

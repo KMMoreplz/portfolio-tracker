@@ -436,7 +436,7 @@ class RebalanceApiIntegrationTest {
     }
 
     @Test
-    void brokerShowsKnownTotalsAndConcreteHoldingsWhenFundOrValuationIsUnknown() throws Exception {
+    void brokerKeepsFundOutOfShareBaseAndStillShowsConcreteHoldings() throws Exception {
         UUID brokerAccount = UUID.randomUUID();
         jdbc.sql("INSERT INTO ledger_account (id, owner_id, mode) VALUES (:id, :owner, 'BROKER')")
                 .param("id", brokerAccount).param("owner", owner).update();
@@ -450,18 +450,24 @@ class RebalanceApiIntegrationTest {
                                 new com.mikhail.common.broker.BrokerPortfolio.Position("fund", "TMOS", "etf", "5", "1000", null, "5000")),
                         "30000", "20000", "5000", "80000", "25000", receivedAt, false));
         String today = LocalDate.now(com.mikhail.common.marketdata.MarketCalendar.MOSCOW).toString();
+        mvc.perform(put("/api/ledger-accounts/{id}/rebalance/target", brokerAccount).with(browser).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"equityPercent\":60,\"bondPercent\":40}"))
+                .andExpect(status().isOk());
+        // Фонд исключён только из базы долей: 30 000 / 20 000 = 60/40, без блокировки.
         mvc.perform(get("/api/ledger-accounts/{id}/rebalance", brokerAccount).with(browser).param("asOf", today))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.status").value("blocked"))
-                .andExpect(jsonPath("$.reason").value("unknown_asset_class"))
+                .andExpect(jsonPath("$.status").value("within_threshold"))
                 .andExpect(jsonPath("$.equityValueRub").value(30000))
                 .andExpect(jsonPath("$.bondValueRub").value(20000))
                 .andExpect(jsonPath("$.fundsValueRub").value(5000))
+                .andExpect(jsonPath("$.shareBaseRub").value(50000))
                 .andExpect(jsonPath("$.freeCashRub").value(25000))
                 .andExpect(jsonPath("$.securitiesValueRub").value(55000))
                 .andExpect(jsonPath("$.totalAccountValueRub").value(80000))
-                .andExpect(jsonPath("$.classes").isEmpty())
-                .andExpect(jsonPath("$.recommendations").isEmpty())
+                .andExpect(jsonPath("$.classes.length()").value(2))
+                .andExpect(jsonPath("$.classes[0].currentSharePercent").value(60.0))
+                .andExpect(jsonPath("$.recommendations.length()").value(2))
                 .andExpect(jsonPath("$.holdings.length()").value(3))
                 .andExpect(jsonPath("$.holdings[2].ticker").value("TMOS"));
 

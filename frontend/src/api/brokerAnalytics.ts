@@ -1,0 +1,259 @@
+import { decimalText } from './decimal.ts'
+
+export type BrokerPeriod = 'MONTH' | 'QUARTER' | 'YEAR' | 'ALL'
+
+export type BrokerHolding = {
+  ticker: string | null
+  name: string | null
+  assetClass: string
+  quantity: string | null
+  unitPriceRub: string | null
+  valueRub: string | null
+  reason: string | null
+}
+
+export type BrokerCurrent = {
+  status: string
+  reason: string | null
+  snapshotAt: string | null
+  totalRub: string | null
+  securitiesRub: string | null
+  sharesRub: string | null
+  bondsRub: string | null
+  fundsRub: string | null
+  freeCashRub: string | null
+  partial: boolean
+  holdings: BrokerHolding[]
+}
+
+export type BrokerFlows = {
+  depositsRub: string | null
+  depositsCount: number
+  withdrawalsRub: string | null
+  withdrawalsCount: number
+  netInvestedRub: string | null
+  investedBeforeRub: string | null
+  investedInPeriodRub: string | null
+}
+
+export type BrokerPayouts = { dividendsRub: string | null; dividendsCount: number; couponsRub: string | null; couponsCount: number }
+export type BrokerExpenses = { taxesRub: string | null; taxesCount: number; commissionsRub: string | null; commissionsCount: number }
+
+export type BrokerResult = {
+  profitRub: string | null
+  profitPercent: string | null
+  method: string
+  startValueRub: string | null
+  endValueRub: string | null
+  dayChangeRub: string | null
+  dayChangePercent: string | null
+  dayBasisDate: string | null
+  reason: string | null
+}
+
+export type BrokerPoint = { date: string; value: string | null; reason: string | null }
+
+export type BrokerStructureItem = { ticker: string; name: string | null; assetClass: string; valueRub: string | null; sharePercent: string | null }
+export type BrokerClassItem = { assetClass: string; valueRub: string | null; sharePercent: string | null; reason: string | null }
+export type BrokerMonthlyPayout = { month: string; dividendsRub: string | null; couponsRub: string | null }
+
+export type BrokerXirr = {
+  status: string
+  reason: string | null
+  mode: string
+  from: string
+  through: string
+  currency: string
+  method: string
+  annualRate: string | null
+  residual: string | null
+}
+
+export type BrokerBenchmarkPoint = { date: string; value: string }
+
+export type BrokerBenchmark = {
+  status: string
+  reason: string | null
+  series: string
+  source: string
+  currency: string
+  method: string
+  from: string
+  through: string
+  suggestedFrom: string | null
+  suggestedThrough: string | null
+  indexAnnualRate: string | null
+  indexResidual: string | null
+  deltaPercentagePoints: string | null
+  points: BrokerBenchmarkPoint[] | null
+  portfolio: BrokerXirr | null
+}
+
+export type BrokerSnapshotPosition = {
+  instrumentId: string | null
+  ticker: string | null
+  instrumentType: string | null
+  quantity: string | null
+  unitPriceRub: string | null
+  accruedInterestRub: string | null
+  valueRub: string | null
+  instrumentName: string | null
+}
+
+export type BrokerSnapshot = {
+  receivedAt: string
+  positions: BrokerSnapshotPosition[]
+  sharesRub: string | null
+  bondsRub: string | null
+  fundsRub: string | null
+  totalRub: string | null
+  cashRub: string | null
+  cashReceivedAt: string | null
+  partial: boolean
+}
+
+export type BrokerAnalytics = {
+  status: string
+  reasons: string[]
+  currency: string
+  zone: string
+  period: string
+  from: string
+  to: string
+  priceConvention: string
+  synchronizedAt: string | null
+  current: BrokerCurrent
+  flows: BrokerFlows
+  payouts: BrokerPayouts
+  expenses: BrokerExpenses
+  result: BrokerResult
+  valueSeries: BrokerPoint[]
+  investedSeries: BrokerPoint[]
+  profitSeries: BrokerPoint[]
+  structure: BrokerStructureItem[]
+  classes: BrokerClassItem[]
+  structureBaseRub: string | null
+  classesBaseRub: string | null
+  monthlyPayouts: BrokerMonthlyPayout[]
+  xirr: BrokerXirr
+  benchmark: BrokerBenchmark
+  portfolio: BrokerSnapshot | null
+}
+
+export const BROKER_PERIODS: BrokerPeriod[] = ['MONTH', 'QUARTER', 'YEAR', 'ALL']
+
+export function brokerAnalyticsQuery(period: BrokerPeriod): string {
+  return new URLSearchParams({ period }).toString()
+}
+
+export function brokerPeriodLabel(period: BrokerPeriod): string {
+  switch (period) {
+    case 'MONTH': return 'Месяц'
+    case 'QUARTER': return 'Квартал'
+    case 'YEAR': return 'Год'
+    case 'ALL': return 'Всё время'
+  }
+}
+
+export function brokerMoney(value: string | null | undefined): string {
+  return value == null || value === '' ? '—' : `${decimalText(value)} ₽`
+}
+
+export function brokerPercent(value: string | null | undefined): string {
+  return value == null || value === '' ? '—' : `${decimalText(value)}%`
+}
+
+export function brokerPercentagePoints(value: string | null | undefined): string {
+  if (value == null || value === '') return '—'
+  const rate = Number(value)
+  if (!Number.isFinite(rate)) return '—'
+  // Разница ставок показывается до 0,01 п.п.: полная десятичная дробь остаётся в DTO и тестах.
+  const rounded = rate.toFixed(2)
+  const normalized = Number(rounded) === 0 ? '0.00' : rounded
+  return `${Number(normalized) < 0 ? '' : '+'}${decimalText(normalized)} п.п.`
+}
+
+export function brokerAnnualRate(value: string | null | undefined): string {
+  if (value == null || value === '') return '—'
+  const rate = Number(value)
+  return Number.isFinite(rate) ? `${decimalText((rate * 100).toFixed(2))}%` : '—'
+}
+
+export function brokerReasonLabel(reason: string | null | undefined): string {
+  if (!reason) return ''
+  const map: Record<string, string> = {
+    no_history: 'Сохранённой истории выбранного источника пока нет.',
+    unconfirmed_start: 'История не начинается с пополнения пустого счёта: начальный остаток не подтверждён, исторические оценки не рассчитаны.',
+    before_history_start: 'Дата раньше первой сохранённой операции.',
+    missing_close: 'Нет подтверждённой цены закрытия выпуска на дату.',
+    market_data_unavailable: 'Сервис рыночных данных недоступен для выпуска.',
+    instrument_metadata_unavailable: 'Не удалось подтвердить выпуск по тикеру источника.',
+    instrument_identity_mismatch: 'Идентификатор выпуска в источнике не совпадает с рыночными данными.',
+    instrument_unresolved: 'Выпуск не сопоставлен с рыночными данными.',
+    missing_fx: 'Нет подтверждённого курса валюты на дату.',
+    position_conflict: 'Воспроизведённое количество уходит в минус: истории не хватает для оценки.',
+    unconfirmed_start_value: 'Начальная оценка периода не подтверждена.',
+    unconfirmed_end: 'Текущая оценка не подтверждена.',
+    nonpositive_base: 'База доходности неположительна: процент не выводится, прибыль в рублях показана.',
+    no_previous_valuation: 'Нет предыдущей сопоставимой оценки для изменения за день.',
+    undated_operation: 'Часть операций источника без даты: они не проведены в расчёт.',
+    flow_sign_mismatch: 'Знак внешнего потока противоречит типу операции; использована абсолютная сумма.',
+    broker_snapshot_unavailable: 'Текущий состав брокера недоступен.',
+    broker_valuation_unavailable: 'Для части позиций брокер не вернул рублёвую оценку.',
+    broker_total_unavailable: 'Официальный итог счёта не подтверждён.',
+    source_unavailable: 'Источник не выбран или доступ отозван.',
+    broker_connection_unavailable: 'Подключение брокера недоступно.',
+    mcftr_coverage_unproven: 'Покрытие MCFTR на интервале не подтверждено.',
+    boundary_not_trading: 'Границы интервала не являются торговыми сессиями.',
+    missing_expected_close: 'В интервале нет обязательного закрытия MCFTR.',
+    invalid_period: 'Интервал сравнения непригоден.',
+    nonpositive_benchmark_opening: 'Открытие модельного счёта неположительно.',
+    root_count_unconfirmed: 'Единственность корня XIRR не подтверждена: возможны несколько решений.',
+    ambiguous_roots: 'У XIRR несколько корней: единственная ставка не подтверждена.',
+    indeterminate_all_zero: 'Все потоки нулевые: ставка XIRR не определена.',
+    no_root: 'У XIRR нет корня на допустимом интервале.',
+    numeric_unconfirmed: 'Численное решение XIRR не подтверждено.',
+    outside_search_window: 'Ставка XIRR вне диапазона поиска.',
+    benchmark_funding: 'Модельный счёт MCFTR нельзя пополнить на дату потока.',
+    benchmark_identity_mismatch: 'Данные MCFTR не совпадают с выбранным индексом.',
+    incomplete_history: 'История MCFTR неполна на интервале.',
+    missing_flow_fx: 'Нет курса валюты для потока в модельном счёте MCFTR.',
+    unknown_benchmark_calendar: 'Торговый календарь MCFTR не подтверждён.',
+    unknown_start: 'Начальная дата модельного счёта MCFTR не подтверждена.',
+  }
+  const separator = reason.indexOf(':')
+  if (separator > 0) {
+    const prefix = reason.slice(0, separator)
+    const base = brokerReasonLabel(reason.slice(separator + 1))
+    if (prefix === 'benchmark') return `модель MCFTR: ${base}`
+    if (prefix === 'portfolio') return `портфель: ${base}`
+  }
+  return map[reason] ?? reason
+}
+
+/** Координаты для графика: JS Number допустим только здесь, транспорт остаётся строковым. */
+export function brokerChartPoints(points: BrokerPoint[]): Array<{ date: string; value: number | null }> {
+  return points.map(point => ({
+    date: point.date,
+    value: point.value == null || point.value === '' ? null : Number(point.value),
+  }))
+}
+
+export function brokerComparisonPoints(portfolio: BrokerPoint[], benchmark: BrokerBenchmarkPoint[] | null) {
+  const index = new Map((benchmark ?? []).map(point => [point.date, Number(point.value)]))
+  return portfolio.map(point => ({
+    date: point.date,
+    portfolio: point.value == null || point.value === '' ? null : Number(point.value),
+    benchmark: index.has(point.date) ? index.get(point.date) ?? null : null,
+  }))
+}
+
+export function brokerClassLabel(assetClass: string): string {
+  switch (assetClass) {
+    case 'EQUITY': return 'Акции'
+    case 'BOND': return 'Облигации'
+    case 'FUND': return 'Фонды'
+    case 'CASH': return 'Деньги'
+    default: return 'Неизвестный класс'
+  }
+}
