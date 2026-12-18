@@ -391,7 +391,7 @@ def seed_broker_conflict(pg_container, owner_id):
     )
     if proc.returncode != 0:
         raise RuntimeError(f'Broker seed failed:\n{proc.stderr}\n{proc.stdout}')
-    return broker_acc, buy_op
+    return broker_acc
 
 
 def main():
@@ -405,15 +405,17 @@ def main():
 
     pg_name = f'e8-pg-{secrets.token_hex(4)}'
     ngx_name = f'e8-nginx-{secrets.token_hex(4)}'
+    network = f'e8-net-{secrets.token_hex(4)}'
     bot_work = Path(tempfile.mkdtemp(prefix='e8bot_', dir=ROOT))
     pf_log = bot_log = pf_proc = bot_proc = stub = None
     try:
         stub = make_stub_server()
         stub_port = stub.server_port
         stub_url = f'http://127.0.0.1:{stub_port}'
+        subprocess.run(['docker', 'network', 'create', network], check=True, capture_output=True, text=True)
 
         subprocess.run([
-            'docker', 'run', '-d', '--rm', '--name', pg_name,
+            'docker', 'run', '-d', '--rm', '--name', pg_name, '--network', network,
             '-e', 'POSTGRES_DB=test', '-e', 'POSTGRES_USER=test', '-e', 'POSTGRES_PASSWORD=test',
             '-p', '127.0.0.1::5432', 'postgres:17-alpine',
         ], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -432,7 +434,7 @@ def main():
         bot_port = free_port()
 
         subprocess.run([
-            'docker', 'run', '-d', '--rm', '--name', ngx_name,
+            'docker', 'run', '-d', '--rm', '--name', ngx_name, '--network', network,
             '--add-host=host.docker.internal:host-gateway',
             '-e', f'PORTFOLIO_UPSTREAM=host.docker.internal:{pf_port}',
             '-e', f'MARKET_DATA_UPSTREAM=host.docker.internal:{stub_port}',
@@ -486,7 +488,7 @@ def main():
         owner1_email = 'e8-owner1@fixture.invalid'
         owner1_pass = 'Owner1Pass!2026'
         owner1_id = register_owner(origin, owner1_email, owner1_pass)
-        broker_id, buy_op_id = seed_broker_conflict(pg_name, owner1_id)
+        broker_id = seed_broker_conflict(pg_name, owner1_id)
 
         subprocess.run([
             sys.executable, str(ROOT / 'frontend/e2e/e8_browser_e2e.py'),
@@ -496,7 +498,6 @@ def main():
             '--owner1-email', owner1_email,
             '--owner1-password', owner1_pass,
             '--broker-account-id', broker_id,
-            '--buy-operation-id', buy_op_id,
         ], check=True)
     except Exception:
         for cid in (ngx_name,):
@@ -522,7 +523,8 @@ def main():
         if stub is not None:
             stub.shutdown()
         for cid in (ngx_name, pg_name):
-            subprocess.run(['docker', 'rm', '-f', cid], capture_output=True)
+            subprocess.run(['docker', 'rm', '-fv', cid], capture_output=True)
+        subprocess.run(['docker', 'network', 'rm', network], capture_output=True)
         shutil.rmtree(bot_work, ignore_errors=True)
 
 

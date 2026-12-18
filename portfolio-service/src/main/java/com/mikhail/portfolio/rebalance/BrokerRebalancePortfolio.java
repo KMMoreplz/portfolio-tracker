@@ -44,23 +44,24 @@ public class BrokerRebalancePortfolio {
             var info = fund ? matchingFundListing(position) : null;
             holdings.add(new LedgerValuation.HoldingBreakdown(null,
                     position.ticker() == null ? position.instrumentId() : position.ticker(),
-                    info == null ? null : info.isin(), info == null ? null : info.currency(),
+                    info == null ? null : info.isin(), position.unitPriceRub() != null ? "RUB" : info == null ? null : info.currency(),
                     decimal(position.quantity()), null, null, assetClass, decimal(position.valueRub()), null,
-                    assetClass == AssetClass.UNKNOWN ? "unknown_asset_class" : null, position.instrumentId()));
+                    assetClass == AssetClass.UNKNOWN ? "unknown_asset_class" : null, position.instrumentId(),
+                    position.instrumentName() != null ? position.instrumentName() : info == null ? null : info.name()));
         }
         var equity = classTotal(snapshot, "share", snapshot.sharesRub());
         var bond = classTotal(snapshot, "bond", snapshot.bondsRub());
         var funds = classTotal(snapshot, "etf", snapshot.fundsRub());
         var cash = decimal(snapshot.cashRub());
         unclassified |= funds != null && funds.signum() != 0;
-        var securities = !snapshot.partial() && !unsupported && equity != null && bond != null && funds != null
+        var securities = !snapshot.hasAllocationGap() && !unsupported && equity != null && bond != null && funds != null
                 ? equity.add(bond).add(funds) : null;
         var totals = new Totals(equity, bond, funds, securities,
                 snapshot.partial() ? null : decimal(snapshot.totalRub()));
         String gap = unclassified ? "unknown_asset_class"
+                : snapshot.currencyUnconfirmed() ? "broker_currency_unconfirmed"
                 : equity == null || bond == null ? "broker_valuation_unavailable"
-                : cash == null ? "broker_cash_unavailable"
-                : snapshot.partial() ? "broker_snapshot_incomplete" : null;
+                : snapshot.hasAllocationGap() ? "broker_snapshot_incomplete" : null;
         return new Result(new LedgerValuation.DayBreakdown(gap, cash,
                 cash == null ? Map.of() : Map.of("RUB", cash), List.copyOf(holdings), false),
                 totals, snapshot.receivedAt());
@@ -71,7 +72,7 @@ public class BrokerRebalancePortfolio {
         BigDecimal aggregate = decimal(amount);
         if (aggregate != null) return aggregate;
         var rows = snapshot.positions().stream().filter(p -> type.equals(p.instrumentType())).toList();
-        if (rows.isEmpty() && snapshot.partial()) return null;
+        if (rows.isEmpty() && snapshot.hasAllocationGap()) return null;
         BigDecimal sum = BigDecimal.ZERO;
         for (var row : rows) {
             var value = decimal(row.valueRub());

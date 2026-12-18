@@ -7,6 +7,7 @@ type Snapshot = {
   receivedAt: string
   positions: Array<{
     instrumentId: string | null; ticker: string | null; instrumentType: string | null; quantity: string | null
+    instrumentName?: string | null
     unitPriceRub: string | null; accruedInterestRub: string | null; valueRub: string | null
   }>
   sharesRub: string | null
@@ -70,9 +71,10 @@ export default function BrokerPortfolioPanel({ account }: { account: string }) {
       ) : <p>Рублёвый денежный остаток не подтверждён: нет достоверных данных брокера.</p>}
       {snapshot.positions.length === 0 ? <p>Брокер не вернул открытых позиций.</p> : (
         <div className="table-wrap"><table className="data-table" aria-label="Позиции по данным Т-Инвестиций">
-          <thead><tr><th>Тикер / код инструмента</th><th>Тип</th><th>Количество, шт.</th><th>Цена за 1 шт.</th><th>НКД</th><th>Стоимость позиции</th></tr></thead>
+          <thead><tr><th>Инструмент</th><th>Тип</th><th>Количество, шт.</th><th>Цена за 1 шт.</th><th>НКД</th><th>Стоимость позиции</th></tr></thead>
           <tbody>{snapshot.positions.map((position, index) => <tr key={`${position.instrumentId}-${index}`}>
-            <td>{position.ticker || position.instrumentId || 'Код не получен'}</td>
+            <td>{position.ticker || position.instrumentId || 'Код не получен'}
+              {position.instrumentName && <div className="muted small">{position.instrumentName}</div>}</td>
             <td>{position.instrumentType ? (kinds[position.instrumentType] ?? position.instrumentType) : '—'}</td>
             <td>{position.quantity ?? 'Неизвестно'}</td>
             <td>{rub(position.unitPriceRub)}</td>
@@ -82,7 +84,7 @@ export default function BrokerPortfolioPanel({ account }: { account: string }) {
         </table></div>
       )}
       {snapshot.positions.some(position => position.instrumentType === 'bond') && (
-        <p className="muted">Для облигаций цена и накопленный купонный доход (НКД) показаны отдельно. Стоимость каждой облигационной позиции не рассчитана.</p>
+        <p className="muted">Цена и НКД указаны за одну бумагу. Стоимость позиции по облигации включает НКД, если брокер предоставил оба значения.</p>
       )}
     </>}
   </section>

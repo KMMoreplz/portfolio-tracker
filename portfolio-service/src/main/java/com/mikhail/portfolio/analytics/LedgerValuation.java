@@ -37,12 +37,12 @@ public class LedgerValuation {
     public record HoldingBreakdown(Long instrumentId, String ticker, String isin, String tradingCurrency,
                                    BigDecimal quantity, BigDecimal nominal, String nominalCurrency,
                                    AssetClass assetClass, BigDecimal valueRub, MarketDataCandle candle,
-                                   String issueReason, String sourceInstrumentId) {
+                                   String issueReason, String sourceInstrumentId, String instrumentName) {
         public HoldingBreakdown(Long instrumentId, String ticker, String isin, String tradingCurrency,
                                 BigDecimal quantity, BigDecimal nominal, String nominalCurrency,
                                 AssetClass assetClass, BigDecimal valueRub, MarketDataCandle candle, String issueReason) {
             this(instrumentId, ticker, isin, tradingCurrency, quantity, nominal, nominalCurrency,
-                    assetClass, valueRub, candle, issueReason, null);
+                    assetClass, valueRub, candle, issueReason, null, null);
         }
     }
     public record DayBreakdown(String gapReason, BigDecimal freeCashRub, Map<String, BigDecimal> cashByCurrency,
@@ -163,7 +163,8 @@ public class LedgerValuation {
                 }
             }
             holdings.add(new HoldingBreakdown(id, ticker, isin, currency, holding.quantity(),
-                    holding.nominal(), holding.nominalCurrency(), assetClass, valueRub, candle, issueReason));
+                    holding.nominal(), holding.nominalCurrency(), assetClass, valueRub, candle, issueReason, null,
+                    instrument == null ? null : instrument.name()));
         }
 
         String finalGap = holdingGap != null ? holdingGap : (cashFxMissing ? "missing_fx" : null);

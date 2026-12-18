@@ -94,19 +94,39 @@ if (process.argv[2] === 'broker') {
         if (mode === 'empty') return json(res, 200, { accountId: account })
         if (mode === 'slow') await new Promise(resolve => setTimeout(resolve, 750))
         const money = (units, nano = 0) => ({ currency: 'rub', units: String(units), nano })
-        if (mode === 'rebalance' || mode === 'rebalance-changed') {
-          const changed = mode === 'rebalance-changed'
-          const positions = [
-            { figi: 'E8FIXTURE001', ticker: 'E8SBER', instrumentType: 'share',
-              quantity: { units: changed ? '200' : '100' }, currentPrice: money(300) },
-            { figi: 'E8FIXTURE002', ticker: 'E8OFZ', instrumentType: 'bond',
-              quantity: { units: changed ? '12' : '20' }, currentPrice: money(987), currentNkd: money(12, 340000000) },
-          ]
-          if (changed) positions.push({ figi: 'E8FIXTURE004', ticker: 'E8OFZ2', instrumentType: 'bond',
-            quantity: { units: '8' }, currentPrice: money(990), currentNkd: money(5) })
-          return json(res, 200, { accountId: account, positions, totalAmountShares: money(changed ? 60000 : 30000),
-            totalAmountBonds: money(20000), totalAmountEtf: money(0), totalAmountCurrencies: money(25000),
-            totalAmountPortfolio: money(changed ? 105000 : 75000) })
+        if (mode.startsWith('bonds-currency-')) {
+          const large = /^bonds-currency-(first|last)/.test(mode)
+          const positions = Array.from({ length: large ? 20 : 1 }, (_, i) => ({
+            figi: i === 0 ? 'E8FIXTURE002' : `E8ORDER${i}`, instrumentType: 'bond',
+            quantity: { units: '20' }, currentPrice: money(998), currentNkd: money(2),
+          }))
+          const currency = { figi: mode.endsWith('unknown') ? 'E8CASHUNKNOWN' : mode.endsWith('foreign') ? 'E8CASHUSD' : 'E8CASHRUB',
+            ticker: 'RUB', instrumentType: 'currency', quantity: { units: '10000' } }
+          if (mode.includes('-first')) positions.unshift(currency)
+          else positions.push(currency)
+          return json(res, 200, { accountId: account, positions,
+            ...(mode.endsWith('-totals') ? { totalAmountShares: money(0), totalAmountBonds: money(400000), totalAmountEtf: money(0) } : {}),
+          })
+        }
+        if (mode.startsWith('bonds-')) {
+          const stocks = ['bonds-balanced', 'bonds-underweight', 'bonds-two', 'bonds-cash-unavailable'].includes(mode)
+          const positions = [{ figi: 'E8FIXTURE002', ticker: 'E8OFZ', instrumentType: 'bond',
+            quantity: { units: ['bonds-underweight', 'bonds-cash-unavailable'].includes(mode) ? '10' : mode === 'bonds-two' ? '3' : '20' },
+            ...(mode === 'bonds-missing-price' ? {} : { currentPrice: mode === 'bonds-two' ? money(987, 120000000) : money(1000) }),
+            ...(mode.startsWith('bonds-missing-nkd') ? {} : { currentNkd: mode === 'bonds-two' ? money(12, 340000000) : money(0) }),
+          }]
+          if (stocks) positions.unshift({ figi: 'E8FIXTURE001', ticker: 'E8SBER', instrumentType: 'share',
+            quantity: { units: '100' }, currentPrice: money(300) })
+          if (mode === 'bonds-two') positions.push({ figi: 'E8FIXTURE004', ticker: 'E8OFZ2', instrumentType: 'bond',
+            quantity: { units: '8' }, currentPrice: money(990), currentNkd: money(5, 120000000) })
+          const aggregate = { 'bonds-only': money(20000), 'bonds-balanced': money(20000),
+            'bonds-underweight': money(10000), 'bonds-two': money(10960),
+            'bonds-missing-nkd-with-total': money(20000), 'bonds-cash-unavailable': money(10000) }[mode]
+          return json(res, 200, { accountId: account, positions,
+            ...(stocks ? { totalAmountShares: money(30000) } : {}),
+            ...(aggregate ? { totalAmountBonds: aggregate } : {}),
+            ...(['bonds-only-no-totals', 'bonds-cash-unavailable'].includes(mode) ? {} : { totalAmountCurrencies: money(10000) }),
+          })
         }
         const positions = [
           { figi: 'E8FIXTURE001', instrumentType: 'share', quantity: { units: '20' }, currentPrice: money(300, 1) },
@@ -126,15 +146,29 @@ if (process.argv[2] === 'broker') {
       if (req.url === brokerPrefix + 'GetSandboxPositions' && [account, otherAccount].includes(args.accountId)) {
         let mode = ''
         try { mode = readFileSync('/tmp/e8-portfolio-mode', 'utf8') } catch { /* default fixture */ }
-        if (args.accountId === account && (mode === 'rebalance' || mode === 'rebalance-changed')) {
-          return json(res, 200, { money: [{ currency: 'rub', units: '25000' }], limitsLoadingInProgress: false })
-        }
+        if (args.accountId === account && mode === 'bonds-cash-unavailable') return status(res, 503)
+        if (args.accountId === account && mode.startsWith('bonds-')) return json(res, 200, { money: [{ currency: 'RUB', units: '10000' }] })
         return json(res, 200, { money: [{ currency: 'rub', units: args.accountId === account ? '29' : '5', nano: 500000000 }],
           blocked: [{ currency: 'rub', units: '2' }], limitsLoadingInProgress: false })
       }
+      if (req.url === '/rest/tinkoff.public.invest.api.contract.v1.InstrumentsService/CurrencyBy'
+          && args.idType === 'INSTRUMENT_ID_TYPE_FIGI') {
+        if (args.id === 'E8CASHRUB' || args.id === 'E8CASHUSD') return json(res, 200, {
+          instrument: { figi: args.id, ticker: 'RUB', isoCurrencyName: args.id === 'E8CASHRUB' ? 'RUB' : 'USD' },
+        })
+        return status(res, 404)
+      }
       if (req.url === '/rest/tinkoff.public.invest.api.contract.v1.InstrumentsService/GetInstrumentBy'
-          && args.id === 'E8FIXTURE001' && args.idType === 'INSTRUMENT_ID_TYPE_FIGI') {
-        return json(res, 200, { instrument: { figi: 'E8FIXTURE001', ticker: 'E8SBER' } })
+          && args.idType === 'INSTRUMENT_ID_TYPE_FIGI') {
+        if (/^E8ORDER[0-9]+$/.test(args.id)) return json(res, 200, {
+          instrument: { figi: args.id, ticker: args.id, name: `Облигация ${args.id}` },
+        })
+        const info = {
+          E8FIXTURE001: ['E8SBER', 'Сбер E8'],
+          E8FIXTURE002: ['E8OFZ', 'ОФЗ E8 выпуск 1'],
+          E8FIXTURE004: ['E8OFZ2', 'ОФЗ E8 выпуск 2'],
+        }[args.id]
+        if (Array.isArray(info)) return json(res, 200, { instrument: { figi: args.id, ticker: info[0], name: info[1] } })
       }
       if (req.url === brokerPrefix + 'GetSandboxOperationsByCursor' && args.accountId === account) {
         let mode = ''
@@ -143,8 +177,8 @@ if (process.argv[2] === 'broker') {
           const payouts = [
             ['first', '2026-01-30T21:15:00Z', 11], ['second', '2026-01-30T22:30:00Z', 12],
             ['next-month', '2026-01-31T21:15:00Z', 13],
-          ].map(([id, date, units]) => ({ id: 'e8-div-' + id, date, ticker: 'E8SBER', figi: 'E8FIXTURE001',
-            type: 'OPERATION_TYPE_DIVIDEND', state: 'OPERATION_STATE_EXECUTED', payment: { currency: 'rub', units: String(units) } }))
+          ].map(([id, date, units]) => ({ id: 'e8-div-' + id, date, ticker: 'E8SBER', figi: 'E8FIXTURE001', instrumentName: 'Сбер E8',
+            type: 'OPERATION_TYPE_DIVIDEND', state: 'OPERATION_STATE_EXECUTED', payment: { currency: 'rub', units: String(units), nano: 0 } }))
           return json(res, 200, { hasNext: false, items: payouts })
         }
         const items = Array.from({length: 26}, (_, index) => ({

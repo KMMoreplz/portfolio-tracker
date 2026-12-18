@@ -31,9 +31,9 @@ public class LedgerPayoutCalendar {
     }
 
     public record Credit(UUID operationId,String kind,String cashType,LocalDate cashDate,String currency,String amount,
-                         String instrumentTicker,String matchStatus,LocalDate matchedRecordDate) {
+                         String instrumentTicker,String matchStatus,LocalDate matchedRecordDate,String instrumentName) {
         public Credit(UUID operationId,String kind,String cashType,LocalDate cashDate,String currency,String amount) {
-            this(operationId,kind,cashType,cashDate,currency,amount,null,null,null);
+            this(operationId,kind,cashType,cashDate,currency,amount,null,null,null,null);
         }
     }
     public record Announcement(String kind,String ticker,LocalDate declaredDate,LocalDate lastBuyDate,LocalDate recordDate,
@@ -187,10 +187,10 @@ public class LedgerPayoutCalendar {
         List<Credit> credits = new ArrayList<>(cCount);
         for (int ci = 0; ci < cCount; ci++) {
             Money m = cashFacts.get(ci);
-            String ticker = m.instrumentId() == null ? null
-                    : (instrumentsById.get(m.instrumentId()) != null ? instrumentsById.get(m.instrumentId()).ticker() : null);
+            Instrument instrument = m.instrumentId() == null ? null : instrumentsById.get(m.instrumentId());
             credits.add(new Credit(m.operation(),"credit",m.kind(),m.day(),m.currency(),
-                    LedgerFinancials.decimal(m.amount()),ticker,creditStatus[ci],creditRecordDate[ci]));
+                    LedgerFinancials.decimal(m.amount()),instrument == null ? null : instrument.ticker(),
+                    creditStatus[ci],creditRecordDate[ci],instrument == null ? null : instrument.name()));
         }
         List<Announcement> announcements = new ArrayList<>(aCount);
         for (int ai = 0; ai < aCount; ai++) {

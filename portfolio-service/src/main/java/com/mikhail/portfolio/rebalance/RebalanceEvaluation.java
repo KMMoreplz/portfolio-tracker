@@ -85,11 +85,12 @@ public record RebalanceEvaluation(
             AssetClass assetClass,
             BigDecimal quantity,
             String tradingCurrency,
-            BigDecimal valueRub
+            BigDecimal valueRub,
+            String instrumentName
     ) {
         public HoldingItem(Long instrumentId, String ticker, String isin, AssetClass assetClass,
                            BigDecimal quantity, String tradingCurrency, BigDecimal valueRub) {
-            this(instrumentId, null, ticker, isin, assetClass, quantity, tradingCurrency, valueRub);
+            this(instrumentId, null, ticker, isin, assetClass, quantity, tradingCurrency, valueRub, null);
         }
     }
 

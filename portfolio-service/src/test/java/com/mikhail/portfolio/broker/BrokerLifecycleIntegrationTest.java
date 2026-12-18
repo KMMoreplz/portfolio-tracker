@@ -160,17 +160,30 @@ class BrokerLifecycleIntegrationTest {
                         var positions = result.putArray("positions");
                         for (int i = 0; i < portfolioSize.get(); i++) {
                             var row = positions.addObject().put("figi", "FIXTURE" + i)
-                                    .put("ticker", "L".repeat(60) + "%04d".formatted(i)).put("instrumentType", "share");
+                                    .put("ticker", "L".repeat(60) + "%04d".formatted(i)).put("instrumentType", "share")
+                                    .put("name", "Large response fixture");
                             row.putObject("quantity").put("units", "1").put("nano", i);
                             row.putObject("currentPrice").put("currency", "rub").put("units", "100");
                         }
                         body = JSON.writeValueAsString(result);
                     }
+                } else if (method.endsWith("/GetSandboxPositions")) {
+                    var query = JSON.readTree(exchange.getRequestBody());
+                    if (!query.path("accountId").asText().equals(replacement.get() ? OTHER : ACCOUNT)
+                            || query.size() != 1) unexpected.set(true);
+                    body = """
+                            {"money":[{"currency":"rub","units":"10000"}]}
+                            """;
                 } else if (method.endsWith("/GetInstrumentBy")) {
                     var query = JSON.readTree(exchange.getRequestBody());
-                    if (!"FIXTURE002".equals(query.path("id").asText())
+                    var id = query.path("id").asText();
+                    if (!("FIXTURE001".equals(id) || "FIXTURE002".equals(id))
                             || !"INSTRUMENT_ID_TYPE_FIGI".equals(query.path("idType").asText())) unexpected.set(true);
-                    code = 404; body = "";
+                    if ("FIXTURE001".equals(id)) {
+                        body = """
+                                {"instrument":{"figi":"FIXTURE001","ticker":"E8SBER","name":"Сбер E8"}}
+                                """;
+                    } else { code = 404; body = ""; }
                 } else { unexpected.set(true); code = 404; body = ""; }
                 byte[] raw = body.getBytes(StandardCharsets.UTF_8);
                 exchange.sendResponseHeaders(code, raw.length);
@@ -220,6 +233,8 @@ class BrokerLifecycleIntegrationTest {
                         .andReturn().getResponse().getContentAsString();
                 var captured = JSON.readTree(payload);
                 assertEquals("E8SBER", captured.at("/positions/0/ticker").asText());
+                assertEquals("Сбер E8", captured.at("/positions/0/instrumentName").asText());
+                assertEquals("10000", captured.path("cashRub").asText());
                 assertEquals("9007199254740993.000000001", captured.at("/positions/0/quantity").asText());
                 assertEquals("FIXTURE002", captured.at("/positions/1/instrumentId").asText());
                 assertEquals("-0.5", captured.at("/positions/1/quantity").asText());

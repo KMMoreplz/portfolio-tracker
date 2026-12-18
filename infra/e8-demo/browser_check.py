@@ -157,7 +157,7 @@ def main():
             page.evaluate("window.dispatchEvent(new Event('focus'))")
         holdings = page.get_by_role('table', name='Позиции по данным Т-Инвестиций')
         expect(holdings.get_by_role('row', name=re.compile(r'E8SBER.*300\.000000001.*6000\.00000002'))).to_be_visible()
-        expect(holdings.get_by_role('row', name=re.compile(r'E8FIXTURE002.*1\.25.*1000.*12\.34'))).to_be_visible()
+        expect(holdings.get_by_role('row', name=re.compile(r'E8OFZ.*1\.25.*1000.*12\.34.*1265\.425'))).to_be_visible()
         expect(holdings.get_by_role('row', name=re.compile('E8FUND.*30 ₽'))).to_be_visible()
         expect(page.get_by_text(re.compile(r'Рублёвый денежный остаток: 29\.5 ₽'))).to_be_visible()
         expect(page.get_by_text('Общая стоимость по данным брокера:', exact=False)).to_be_visible()
@@ -207,26 +207,100 @@ def main():
         assert mutate(page, rebalance_path + '/target', {
             'equityPercent': 60, 'bondPercent': 40, 'deviationThresholdPp': 5, 'minAmountRub': 1000,
         }, method='PUT') == 200
-        portfolio_mode('rebalance')
-        snap = page.evaluate(read_json, snapshot_path)
-        assert snap['partial'] is False and snap['bondsRub'] == '20000' and snap['cashRub'] == '25000', snap
-        assert snap['positions'][1]['valueRub'] is None, snap
-        balanced = page.evaluate(read_json, rebalance_path)
-        assert (balanced['status'], balanced['equityValueRub'], balanced['bondValueRub'],
-                balanced['securitiesValueRub'], balanced['freeCashRub'], balanced['totalAccountValueRub']) == (
-                    'within_threshold', 30000, 20000, 50000, 25000, 75000), balanced
-        assert [c['currentSharePercent'] for c in balanced['classes']] == [60, 40], balanced
-        assert balanced['holdings'][1]['valueRub'] is None, balanced
-        portfolio_mode('rebalance-changed')
+        position_table = page.get_by_label('Позиции на дату оценки').get_by_role('table')
+        def class_row(name):
+            return page.get_by_label('Классы и рекомендации').get_by_role('row').filter(
+                has=page.get_by_role('cell', name=name, exact=True))
+
+        for mode, value, equity, bonds, shares, status, reason in (
+            ('bonds-only', '20000', 0, 20000, [0, 100], 'partial_alignment', None),
+            ('bonds-only-no-totals', '20000', 0, 20000, [0, 100], 'partial_alignment', None),
+            ('bonds-balanced', '20000', 30000, 20000, [60, 40], 'within_threshold', 'within_threshold'),
+            ('bonds-underweight', '10000', 30000, 10000, [75, 25], 'action_required', None),
+            ('bonds-two', '2998.38', 30000, 10960, [73.24, 26.76], 'action_required', None),
+            ('bonds-missing-price', None, 0, None, [], 'blocked', 'broker_valuation_unavailable'),
+            ('bonds-missing-nkd', None, 0, None, [], 'blocked', 'broker_valuation_unavailable'),
+            ('bonds-missing-nkd-with-total', None, 0, 20000, [0, 100], 'partial_alignment', None),
+            ('bonds-cash-unavailable', '10000', 30000, 10000, [75, 25], 'blocked', 'broker_cash_unavailable'),
+        ):
+            portfolio_mode(mode)
+            snap = page.evaluate(read_json, snapshot_path)
+            calc = page.evaluate(read_json, rebalance_path)
+            assert all(p['instrumentType'] != 'etf' for p in snap['positions']), snap
+            row = next(p for p in snap['positions'] if p['instrumentId'] == 'E8FIXTURE002')
+            holding = next(h for h in calc['holdings'] if h['sourceInstrumentId'] == 'E8FIXTURE002')
+            actual = (row['valueRub'], calc['equityValueRub'], calc['bondValueRub'],
+                      [c['currentSharePercent'] for c in calc['classes']], calc['status'], calc['reason'])
+            print('BOND_CASE', mode, actual, calc['recommendations'], flush=True)
+            assert actual == (value, equity, bonds, shares, status, reason), (mode, actual)
+            assert holding['valueRub'] == (float(value) if value is not None else None), holding
+            assert row['instrumentName'] == holding['instrumentName'] == 'ОФЗ E8 выпуск 1'
+            if mode == 'bonds-only-no-totals':
+                assert snap['sharesRub'] is None and snap['bondsRub'] is None and snap['cashRub'] == '10000'
+            if mode == 'bonds-two':
+                assert calc['securitiesValueRub'] == 40960  # confirmed total, not the sum of confirmed total and rows
+                assert [(h['instrumentName'], h['valueRub']) for h in calc['holdings'][1:]] == [
+                    ('ОФЗ E8 выпуск 1', 2998.38), ('ОФЗ E8 выпуск 2', 7960.96)]
+            if mode == 'bonds-cash-unavailable':
+                assert calc['freeCashRub'] is None and calc['effectiveBudgetRub'] is None and not calc['recommendations']
+                assert page.evaluate(read_json, rebalance_path + '?mode=TRANSFER')['status'] == 'action_required'
+                assert page.evaluate(read_json, rebalance_path + '?budgetRub=10000')['status'] == 'action_required'
+            elif equity == 0 and value is not None:
+                assert [(r['action'], r['amountRub']) for r in calc['recommendations']] == [('BUY', 10000), ('HOLD', 0)]
+
+        for mode in ('first', 'last', 'first-totals', 'last-totals', 'unknown', 'foreign'):
+            portfolio_mode('bonds-currency-' + mode)
+            snap = page.evaluate(read_json, snapshot_path)
+            calc = page.evaluate(read_json, rebalance_path + '?mode=CONTRIBUTION&budgetRub=10000')
+            blocked = mode in ('unknown', 'foreign')
+            count = 1 if blocked else 20
+            assert snap['cashRub'] == '10000' and snap['currencyUnconfirmed'] == blocked, (mode, snap)
+            assert len(calc['holdings']) == count and all(h['valueRub'] == 20000 for h in calc['holdings']), (mode, calc)
+            assert calc['bondValueRub'] == count * 20000, (mode, calc)
+            assert (calc['status'], calc['reason']) == (
+                ('blocked', 'broker_currency_unconfirmed') if blocked else ('partial_alignment', None)), (mode, calc)
+            assert [(r['assetClass'], r['action'], r['amountRub']) for r in calc['recommendations']] == (
+                [] if blocked else [('EQUITY', 'BUY', 10000), ('BOND', 'HOLD', 0)]), (mode, calc)
+            if not blocked:
+                assert [c['currentSharePercent'] for c in calc['classes']] == [0, 100]
+            print('E8_BOND_CURRENCY', mode, calc['status'], calc['reason'], calc['bondValueRub'], flush=True)
+        page.goto(web + '/rebalance?accountId=' + account_id)
+        expect(page.get_by_text('Не удалось подтвердить, что все валютные позиции в снимке — рублёвые.', exact=False)).to_be_visible()
+
+        for mode, value, fraction, status_text in (
+            ('bonds-only-no-totals', '20000', 100, 'Частичное выравнивание'),
+            ('bonds-balanced', '20000', 40, 'Отклонение в пределах порога'),
+            ('bonds-underweight', '10000', 25, 'Рекомендуется ребалансировка'),
+        ):
+            portfolio_mode(mode)
+            page.goto(web + '/?accountId=' + account_id)
+            bond_row = holdings.get_by_role('row').filter(has_text='ОФЗ E8 выпуск 1')
+            expect(bond_row.get_by_role('cell').last).to_have_text(value + ' ₽')
+            page.goto(web + '/rebalance?accountId=' + manual_id)
+            page.get_by_label('Дата оценки (Москва)').fill('2026-01-02')
+            page.get_by_label('Текущий счёт').select_option(account_id)
+            expect(page.get_by_label('Дата оценки (Москва)')).to_have_count(0)
+            expect(page.locator('[data-e7=status]')).to_contain_text(status_text)
+            expect(page.locator('[data-e7=blocked-reason]')).to_have_count(0)
+            row = position_table.get_by_role('row').filter(has_text='ОФЗ E8 выпуск 1')
+            expect(row.get_by_role('cell').last).to_contain_text(re.compile(rf'{value[:-3]}\s*{value[-3:]}'))
+            expect(class_row('Облигации').get_by_role('cell').nth(2)).to_have_text(f'{fraction:.2f}%')
+
         changed = page.evaluate(read_json, rebalance_path)
-        assert (changed['status'], changed['totalAccountValueRub'], changed['effectiveBudgetRub'],
-                changed['budgetFromFreeCash']) == ('action_required', 105000, 25000, True), changed
-        assert [c['currentSharePercent'] for c in changed['classes']] == [75, 25], changed
-        assert [h['valueRub'] for h in changed['holdings']] == [60000, None, None], changed
-        assert [(r['action'], r['amountRub']) for r in changed['recommendations']] == [('BUY', 3000), ('BUY', 22000)], changed
+        assert [(r['action'], r['amountRub']) for r in changed['recommendations']] == [('HOLD', 0), ('BUY', 10000)]
+        assert changed['effectiveBudgetRub'] == 10000 and changed['budgetFromFreeCash']
+        expect(class_row('Облигации')).to_contain_text('Купить')
+        expect(class_row('Облигации').get_by_role('cell').nth(6)).to_contain_text(re.compile(r'10\s*000'))
+        page.get_by_label('Режим ребалансировки').select_option('TRANSFER')
+        expect(class_row('Акции')).to_contain_text('Продать')
+        expect(class_row('Акции').get_by_role('cell').nth(6)).to_contain_text(re.compile(r'6\s*000'))
+        expect(class_row('Облигации').get_by_role('cell').nth(6)).to_contain_text(re.compile(r'6\s*000'))
         transfer = page.evaluate(read_json, rebalance_path + '?mode=TRANSFER')
         assert transfer['effectiveBudgetRub'] == 0, transfer
-        assert [(r['action'], r['amountRub']) for r in transfer['recommendations']] == [('SELL', 12000), ('BUY', 12000)], transfer
+        assert [(r['action'], r['amountRub']) for r in transfer['recommendations']] == [('SELL', 6000), ('BUY', 6000)]
+        page.reload()
+        expect(page.get_by_label('Текущий счёт')).to_have_value(account_id)
+        expect(position_table.get_by_text('ОФЗ E8 выпуск 1')).to_be_visible()
         portfolio_mode('error')
         denied = page.evaluate(read_json, rebalance_path)
         assert (denied['status'], denied['reason'], denied['holdings']) == ('blocked', 'broker_snapshot_unavailable', []), denied
@@ -242,7 +316,7 @@ def main():
         expect(page.get_by_text('Фонды:', exact=False)).to_be_visible()
         expect(page.get_by_role('row').filter(has_text='E8FUND')).to_contain_text('Неизвестный класс')
         assert ledger_count() == 0
-        print('E8_REBALANCE_OK via nginx: 60/40, 75/25, contribution 3000/22000, transfer -12000/+12000, funds=30, failure closed', flush=True)
+        print('E8_REBALANCE_OK via nginx: 0/100, 60/40, 75/25, contribution 0/10000, transfer -6000/+6000, funds=30, failure closed', flush=True)
         page.goto(web + '/settings')
         imports_path = f'/api/broker-connections/{account_id}/imports'
         assert page.evaluate('async path => (await (await fetch(path)).json()).status', imports_path) == 'idle'
@@ -260,13 +334,13 @@ def main():
         consent = page.get_by_role('checkbox', name='Показывать состав в Telegram')
         expect(consent).to_be_enabled()
         expect(consent).not_to_be_checked()
-        assert 'E8FIXTURE002' not in chat('/portfolio', '• SBER — 2')
+        assert 'E8OFZ' not in chat('/portfolio', '• SBER — 2')
         consent.click()
         expect(consent).to_be_checked()
         portfolio = chat('/portfolio', 'Текущий состав по данным Т-Инвестиций')
-        assert all(text in portfolio for text in ('E8SBER — 20', 'E8FIXTURE002 — 1.25', 'E8FUND — 3', 'Ручной счёт', '• SBER — 2'))
+        assert all(text in portfolio for text in ('E8SBER — 20', 'E8OFZ — 1.25', 'E8FUND — 3', 'Ручной счёт', '• SBER — 2'))
         portfolio_mode('error')
-        assert 'E8FIXTURE002' not in chat('/portfolio', '• SBER — 2')
+        assert 'E8OFZ' not in chat('/portfolio', '• SBER — 2')
         portfolio_mode('default')
         print('DOCKER_BROKER_PORTFOLIO_OK before first import; browser and bot agree', flush=True)
         chat('/dividends', 'Выплаты по счетам журнала')
@@ -319,7 +393,7 @@ def main():
         page.goto(web + account_path)
         expect(holdings.get_by_role('row', name=re.compile('E8SBER.*20'))).to_be_visible()
         assert ledger_count() == 0
-        assert 'E8FIXTURE002 — 1.25' in chat('/portfolio', 'Текущий состав по данным Т-Инвестиций')
+        assert 'E8OFZ — 1.25' in chat('/portfolio', 'Текущий состав по данным Т-Инвестиций')
         chat('/linkstatus', 'Чат привязан. Команды:')
 
         assert submissions == [web + '/api/broker-connections/drafts', deposit]
@@ -336,7 +410,7 @@ def main():
         assert settings.evaluate('async path => (await fetch(path)).status', history_path) == 404
         revoked = settings.evaluate(read_json, rebalance_path)
         assert (revoked['status'], revoked['reason'], revoked['holdings']) == ('blocked', 'broker_snapshot_unavailable', []), revoked
-        assert 'E8FIXTURE002' not in chat('/portfolio', '• SBER — 2')
+        assert 'E8OFZ' not in chat('/portfolio', '• SBER — 2')
         assert ledger_count() == 0
         settings.get_by_role('button', name='Переподключить').click()
         settings.get_by_label('Токен только для чтения').fill(TOKEN)
@@ -353,7 +427,7 @@ def main():
         expect(holdings.get_by_role('row', name=re.compile('E8SBER.*20'))).to_be_visible()
         consent = settings.get_by_role('checkbox', name='Показывать состав в Telegram')
         expect(consent).not_to_be_checked()
-        assert 'E8FIXTURE002' not in chat('/portfolio', '• SBER — 2')
+        assert 'E8OFZ' not in chat('/portfolio', '• SBER — 2')
         # An already selected SNAPSHOT_ONLY connection works without resending the token.
         settings.reload()
         assert settings.evaluate('async p => (await (await fetch(p+"?limit=100")).json()).items.length', history_path) == 26
@@ -371,10 +445,10 @@ def main():
         expect(consent).to_be_enabled()
         consent.click()
         expect(consent).to_be_checked()
-        assert 'E8FIXTURE002 — 1.25' in chat('/portfolio', 'Текущий состав по данным Т-Инвестиций')
+        assert 'E8OFZ — 1.25' in chat('/portfolio', 'Текущий состав по данным Т-Инвестиций')
         consent.click()
         expect(consent).not_to_be_checked()
-        assert 'E8FIXTURE002' not in chat('/portfolio', '• SBER — 2')
+        assert 'E8OFZ' not in chat('/portfolio', '• SBER — 2')
         print('F2A1_EXISTING_SELECTION_OK retained=26 new=777 RUB count=27 same-chat permission on/off', flush=True)
 
         # Delay the original browser intent until another tab replaces the Telegram binding.
@@ -420,17 +494,17 @@ def main():
         expect(consent).to_be_enabled()
         expect(consent).not_to_be_checked()
         assert len(writes) == 1, 'The stale consent must not be replayed automatically'
-        assert 'E8FIXTURE002' not in chat('/portfolio', '• SBER — 2', replacement_chat)
+        assert 'E8OFZ' not in chat('/portfolio', '• SBER — 2', replacement_chat)
         old_portfolio = chat('/portfolio', 'Связь с аккаунтом устарела')
-        assert 'E8FIXTURE002' not in old_portfolio and '• SBER — 2' not in old_portfolio
+        assert 'E8OFZ' not in old_portfolio and '• SBER — 2' not in old_portfolio
         chat_id = replacement_chat
         consent.click()
         expect(consent).to_be_checked()
         assert len(writes) == 2 and writes[1]['bindingVersion'] == fresh['bindingVersion']
-        assert 'E8FIXTURE002 — 1.25' in chat('/portfolio', 'Текущий состав по данным Т-Инвестиций')
+        assert 'E8OFZ — 1.25' in chat('/portfolio', 'Текущий состав по данным Т-Инвестиций')
         consent.click()
         expect(consent).not_to_be_checked()
-        assert 'E8FIXTURE002' not in chat('/portfolio', '• SBER — 2')
+        assert 'E8OFZ' not in chat('/portfolio', '• SBER — 2')
         settings.unroute(web + share_path, capture_write)
         rebind.close()
         print('F2A1_CHAT_VERSION_OK delayed PUT=409, fresh GET, no auto replay, old chat denied, new opt-in/opt-out', flush=True)
@@ -450,6 +524,7 @@ def main():
         settings.get_by_label('Текущий счёт').select_option(manual_id)
         expect(settings.get_by_role('table', name='Позиции по данным Т-Инвестиций')).to_have_count(0)
         settings.goto(web + '/settings')
+        settings.get_by_label('Текущий счёт').select_option(account_id)
         portfolio_mode('payment-journal')
         settings.get_by_label('Начало периода').fill('2026-01-30')
         settings.get_by_label('Конец периода').fill('2026-02-02')
@@ -469,6 +544,7 @@ def main():
         selected_payment_ids = set()
         for amount in (11, 12):
             payout = payments.get_by_role('row').filter(has=settings.get_by_text(f'{amount} RUB', exact=True))
+            expect(payout).to_contain_text('Сбер E8')
             link = payout.get_by_role('link', name='В журнал')
             operation_id = parse_qs(urlsplit(link.get_attribute('href')).query)['operationId'][0]
             selected_payment_ids.add(operation_id)
@@ -482,6 +558,7 @@ def main():
             expect(active.locator('tbody tr')).to_have_count(1)
             expect(active.locator('tbody tr')).to_have_attribute('data-operation-id', operation_id)
             expect(active.get_by_text('Из календаря')).to_be_visible()
+            expect(active.get_by_text('Сбер E8')).to_be_visible()
             if amount == 11:
                 settings.go_back()
             else:
@@ -494,6 +571,7 @@ def main():
             }) == 201
         settings.goto(web + f'/calendar?accountId={manual_id}&month=2026-01')
         expect(payments.locator('tbody tr')).to_have_count(2)
+        expect(payments.get_by_text('Сбер — демо')).to_have_count(2)
         payments.get_by_role('row').filter(has=settings.get_by_text('15 RUB', exact=True)).get_by_role('link', name='В журнал').click()
         manual_ops = settings.get_by_role('region', name='Операции счёта')
         expect(manual_ops.locator('tbody tr')).to_have_count(1)

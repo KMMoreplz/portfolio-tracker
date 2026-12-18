@@ -40,6 +40,8 @@ export default function RebalancePage() {
   const todayMoscow = moscowTodayIso()
   const { accounts, selected: accountId, selectedAccount, sourceKey, loaded: accountsLoaded, error: accountsError } = useSelectedLedger()
 
+  const isBroker = selectedAccount?.mode === 'BROKER'
+
   const [equityInput, setEquityInput] = useState('60')
   const [bondInput, setBondInput] = useState('40')
   const [thresholdInput, setThresholdInput] = useState('5.00')
@@ -51,6 +53,7 @@ export default function RebalancePage() {
 
   const [mode, setMode] = useState<RebalanceMode>('CONTRIBUTION')
   const [asOf, setAsOf] = useState<string>(todayMoscow)
+  const evaluationDate = isBroker ? undefined : asOf
   const [budgetRub, setBudgetRub] = useState('')
   const [ticker, setTicker] = useState('')
   const [isin, setIsin] = useState('')
@@ -97,7 +100,7 @@ export default function RebalancePage() {
     setEvalError('')
     setEvalLoading(true)
     const abort = new AbortController()
-    const query = rebalanceQuery({ mode, asOf, budgetRub, ticker, isin })
+    const query = rebalanceQuery({ mode, asOf: evaluationDate, budgetRub, ticker: isBroker ? undefined : ticker, isin: isBroker ? undefined : isin })
     request<RebalanceEvaluation>(
       `/ledger-accounts/${encodeURIComponent(accountId)}/rebalance?${query}`,
       { signal: abort.signal },
@@ -113,7 +116,7 @@ export default function RebalancePage() {
         setEvalLoading(false)
       })
     return () => abort.abort()
-  }, [accountId, sourceKey, mode, asOf, budgetRub, ticker, isin, reloadNonce])
+  }, [accountId, sourceKey, isBroker, mode, evaluationDate, budgetRub, ticker, isin, reloadNonce])
 
   function handleEquityChange(value: string) {
     setEquityInput(value)
@@ -336,7 +339,7 @@ export default function RebalancePage() {
               </label>
 
               <div className="form-row">
-                <label className="field">
+                {!isBroker && <label className="field">
                   <span className="field-label">Дата оценки (Москва)</span>
                   <input
                     type="date"
@@ -344,7 +347,7 @@ export default function RebalancePage() {
                     value={asOf}
                     onChange={e => e.target.value && setAsOf(e.target.value)}
                   />
-                </label>
+                </label>}
                 <label className="field">
                   <span className="field-label">
                     {mode === 'CONTRIBUTION' ? 'Бюджет пополнения, ₽' : 'Доп. пополнение, ₽'}
@@ -365,7 +368,7 @@ export default function RebalancePage() {
                 </label>
               </div>
 
-              <div className="form-row">
+              {isBroker ? <p className="muted small">Для текущего состава расчёт выполняется по классам, без оценки в лотах.</p> : <div className="form-row">
                 <label className="field">
                   <span className="field-label">Бумага для пересчёта в лоты (опционально)</span>
                   <input
@@ -384,9 +387,9 @@ export default function RebalancePage() {
                     onChange={e => setIsin(e.target.value)}
                   />
                 </label>
-              </div>
+              </div>}
 
-              {evaluation && evaluation.holdings.length > 0 && (
+              {!isBroker && evaluation && evaluation.holdings.length > 0 && (
                 <div className="rebalance-chips">
                   <span className="small muted">Позиции счёта:</span>
                   {evaluation.holdings.map(h => (
@@ -480,7 +483,9 @@ export default function RebalancePage() {
                 <div>
                   <strong>Расчёт заблокирован:</strong>{' '}
                   {evaluation.accountMode === 'BROKER' && evaluation.reason === 'unknown_asset_class'
-                    ? 'В составе есть инструменты неподтверждённого класса. Источники не сообщают состав активов фондов, поэтому доли и рекомендации для всего счёта не рассчитаны.'
+                    ? (evaluation.fundsValueRub ?? 0) > 0
+                      ? 'Источники не сообщают состав активов фондов, поэтому доли и рекомендации для всего счёта не рассчитаны.'
+                      : 'В составе есть инструменты неподтверждённого класса; доли и рекомендации для всего счёта не рассчитаны.'
                     : rebalanceReasonLabel(evaluation.reason)}
                 </div>
                 {evaluation.reason === 'missing_close' && (
@@ -506,9 +511,9 @@ export default function RebalancePage() {
             </section>
           )}
 
-          {evaluation.status !== 'blocked' && (
+          {evaluation.classes.length > 0 && (
             <section className="card" aria-label="Классы и рекомендации">
-              <h2 className="card-title">Рекомендации по классам активов</h2>
+              <h2 className="card-title">{evaluation.status === 'blocked' ? 'Текущая структура' : 'Рекомендации по классам активов'}</h2>
               {evaluation.reason && !evaluation.actionNeeded && (
                 <p className="muted" data-e7="status-reason">
                   {rebalanceReasonLabel(evaluation.reason)}
@@ -547,9 +552,9 @@ export default function RebalancePage() {
                           </td>
                           <td className="num">{formatPp(cls.deviationPp)}</td>
                           <td>
-                            <span className={actionBadge}>{rebalanceActionLabel(rec?.action ?? null)}</span>
+                            <span className={actionBadge}>{rec ? rebalanceActionLabel(rec.action) : '—'}</span>
                           </td>
-                          <td className="num">{formatRub(rec?.amountRub ?? 0)}</td>
+                          <td className="num">{formatRub(rec?.amountRub ?? null)}</td>
                           <td className="num">{formatPercent(cls.projectedSharePercent)}</td>
                         </tr>
                       )
@@ -638,6 +643,7 @@ export default function RebalancePage() {
                           <Link className="ticker-link" to={`/security/${encodeURIComponent(h.ticker)}`}>
                             {h.ticker}
                           </Link>
+                          {h.instrumentName && <div className="muted small">{h.instrumentName}</div>}
                         </td>
                         <td>{h.isin ?? '—'}</td>
                         <td>{assetClassLabel(h.assetClass)}</td>

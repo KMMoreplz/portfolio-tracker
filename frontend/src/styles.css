@@ -38,9 +38,11 @@ a:hover {
 /* --- Каркас приложения --- */
 
 .app {
-  min-height: 100vh;
-  display: flex;
-  flex-direction: column;
+  height: 100vh;
+  height: 100dvh;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .app-header {
@@ -51,9 +53,8 @@ a:hover {
   height: 56px;
   background: #0f172a;
   color: #e2e8f0;
-  position: sticky;
-  top: 0;
-  z-index: 10;
+  /* Navigation is outside the scrolling content, including when it wraps on mobile. */
+  min-width: 0;
 }
 
 .app-brand {
@@ -67,6 +68,7 @@ a:hover {
   display: flex;
   gap: 4px;
   flex: 1;
+  min-width: 0;
   overflow-x: auto;
 }
 
@@ -104,7 +106,10 @@ a:hover {
 }
 
 .app-main {
-  flex: 1;
+  overflow: auto;
+}
+
+.app-content {
   padding: 24px;
   max-width: 1200px;
   width: 100%;
@@ -124,7 +129,7 @@ a:hover {
     max-width: 100%;
   }
 
-  .app-main {
+  .app-content {
     padding: 12px;
   }
 }
