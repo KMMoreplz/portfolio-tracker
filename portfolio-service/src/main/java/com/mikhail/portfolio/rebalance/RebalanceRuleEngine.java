@@ -86,7 +86,7 @@ public final class RebalanceRuleEngine {
                     "blocked", breakdown.gapReason(), target,
                     equity, bond, securities, freeCash, total,
                     null, false, false, false, false, null,
-                    List.of(), List.of(), holdingItems, null, warnings);
+                    List.of(), List.of(), holdingItems, null, warnings, shareBase(equity, bond));
         }
 
         BigDecimal equityRaw = BigDecimal.ZERO;
@@ -113,10 +113,19 @@ public final class RebalanceRuleEngine {
         BigDecimal freeCash2 = brokerTotals == null ? scale2(freeCashRaw) : scale2Nullable(breakdown.freeCashRub());
         BigDecimal equity2 = scale2(equityRaw);
         BigDecimal bond2 = scale2(bondRaw);
-        BigDecimal securities2 = equity2.add(bond2);
+        // База долей — только акции и облигации. Сумма всех бумаг (включая фонды) остаётся отдельной величиной.
+        BigDecimal securities2 = brokerTotals == null ? equity2.add(bond2) : scale2Nullable(brokerTotals.securities());
         BigDecimal totalAccount2 = brokerTotals == null ? securities2.add(freeCash2) : scale2Nullable(brokerTotals.account());
 
         if (securitiesRaw.signum() <= 0) {
+            boolean fundsPresent = brokerTotals != null
+                    && ((brokerTotals.funds() != null && brokerTotals.funds().signum() != 0)
+                        || breakdown.holdings().stream().anyMatch(h -> h.assetClass() == AssetClass.UNKNOWN));
+            if (fundsPresent) {
+                return blockedWithTotals(accountId, accountMode, asOf, mode, "no_equity_or_bond", target,
+                        ZERO_2, ZERO_2, securities2, freeCash2, totalAccount2, holdingItems,
+                        List.of("Нет акций и облигаций для распределения: фонды и деньги не входят в доли правила."));
+            }
             String reason = freeCashRaw.signum() > 0 ? "no_securities" : "empty_portfolio";
             return blockedWithTotals(accountId, accountMode, asOf, mode, reason, target,
                     ZERO_2, ZERO_2, ZERO_2, freeCash2, brokerTotals == null ? freeCash2 : totalAccount2, holdingItems);
@@ -155,7 +164,8 @@ public final class RebalanceRuleEngine {
                             target.bondPercent(), bondDevDisplay, null, null));
             return new RebalanceEvaluation(accountId, accountMode, asOf, "RUB", mode,
                     "blocked", "broker_cash_unavailable", target, equity2, bond2, securities2, null, totalAccount2,
-                    null, false, false, false, false, null, actual, List.of(), holdingItems, null, List.of());
+                    null, false, false, false, false, null, actual, List.of(), holdingItems, null, List.of(),
+                    shareBase(equity2, bond2));
         }
         BigDecimal budget = explicitBudgetRub != null
                 ? scale2(explicitBudgetRub)
@@ -341,19 +351,34 @@ public final class RebalanceRuleEngine {
                 status, reason, target,
                 equity2, bond2, securities2, freeCash2, totalAccount2,
                 budgetUnknown ? null : budget, budgetFromFreeCash && !budgetUnknown, actionNeeded, withinThreshold, partialAlignment,
-                requiredExtraBudgetRub, classes, recommendations, holdingItems, estimate, List.copyOf(warnings));
+                requiredExtraBudgetRub, classes, recommendations, holdingItems, estimate, List.copyOf(warnings),
+                shareBase(equity2, bond2));
     }
 
     private static RebalanceEvaluation blockedWithTotals(
             UUID accountId, String accountMode, LocalDate asOf, RebalanceMode mode, String reason,
             RebalanceTargetView target, BigDecimal equity, BigDecimal bond, BigDecimal securities,
             BigDecimal freeCash, BigDecimal total, List<RebalanceEvaluation.HoldingItem> holdingItems) {
+        return blockedWithTotals(accountId, accountMode, asOf, mode, reason, target, equity, bond, securities,
+                freeCash, total, holdingItems, List.of());
+    }
+
+    private static RebalanceEvaluation blockedWithTotals(
+            UUID accountId, String accountMode, LocalDate asOf, RebalanceMode mode, String reason,
+            RebalanceTargetView target, BigDecimal equity, BigDecimal bond, BigDecimal securities,
+            BigDecimal freeCash, BigDecimal total, List<RebalanceEvaluation.HoldingItem> holdingItems,
+            List<String> warnings) {
         return new RebalanceEvaluation(
                 accountId, accountMode, asOf, "RUB", mode,
                 "blocked", reason, target,
                 equity, bond, securities, freeCash, total,
                 null, false, false, false, false, null,
-                List.of(), List.of(), holdingItems, null, List.of());
+                List.of(), List.of(), holdingItems, null, warnings, shareBase(equity, bond));
+    }
+
+    /** База долей: только акции и облигации. Фонды и деньги в неё не входят. */
+    private static BigDecimal shareBase(BigDecimal equity, BigDecimal bond) {
+        return equity == null || bond == null ? null : equity.add(bond);
     }
 
     private static BigDecimal knownClassTotal(List<LedgerValuation.HoldingBreakdown> holdings, AssetClass assetClass) {

@@ -18,6 +18,7 @@ map "$request_method:$uri" $web_backend {
     "~^(GET|POST|OPTIONS):/api/broker-connections/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/imports$" portfolio_backend;
     "~^(GET|OPTIONS):/api/broker-connections/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/portfolio$" portfolio_backend;
     "~^(GET|OPTIONS):/api/broker-connections/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/(history|legacy-history)$" portfolio_backend;
+    "~^GET:/api/broker-connections/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/analytics$" portfolio_backend;
     "~^(GET|PUT|OPTIONS):/api/broker-connections/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/telegram$" portfolio_backend;
     "~^(POST|OPTIONS):/api/broker-connections/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/imports/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/advance$" portfolio_backend;
     "~^(GET|OPTIONS):/api/broker-connections/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/imports/[A-Fa-f0-9]{8}(-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}/observations$" portfolio_backend;

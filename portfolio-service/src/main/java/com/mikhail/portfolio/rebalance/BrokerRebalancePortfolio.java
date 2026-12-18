@@ -32,33 +32,33 @@ public class BrokerRebalancePortfolio {
         var snapshot = connections.currentPortfolio(ownerId, accountId);
         if (snapshot == null) throw new IllegalStateException("Broker connection is unavailable");
         var holdings = new ArrayList<LedgerValuation.HoldingBreakdown>();
-        boolean unclassified = false;
         boolean unsupported = false;
         for (var position : snapshot.positions()) {
             String type = position.instrumentType();
             if ("currency".equals(type)) continue;
             var assetClass = "share".equals(type) ? AssetClass.EQUITY : "bond".equals(type) ? AssetClass.BOND : AssetClass.UNKNOWN;
+            // Фонд распознаётся только типом инструмента брокера, никогда названием или тикером.
             boolean fund = "etf".equals(type);
-            unclassified |= assetClass == AssetClass.UNKNOWN;
-            unsupported |= assetClass == AssetClass.UNKNOWN && !fund;
+            boolean unsupportedRow = assetClass == AssetClass.UNKNOWN && !fund;
+            unsupported |= unsupportedRow;
             var info = fund ? matchingFundListing(position) : null;
             holdings.add(new LedgerValuation.HoldingBreakdown(null,
                     position.ticker() == null ? position.instrumentId() : position.ticker(),
                     info == null ? null : info.isin(), position.unitPriceRub() != null ? "RUB" : info == null ? null : info.currency(),
                     decimal(position.quantity()), null, null, assetClass, decimal(position.valueRub()), null,
-                    assetClass == AssetClass.UNKNOWN ? "unknown_asset_class" : null, position.instrumentId(),
+                    unsupportedRow ? "unknown_asset_class" : null, position.instrumentId(),
                     position.instrumentName() != null ? position.instrumentName() : info == null ? null : info.name()));
         }
         var equity = classTotal(snapshot, "share", snapshot.sharesRub());
         var bond = classTotal(snapshot, "bond", snapshot.bondsRub());
         var funds = classTotal(snapshot, "etf", snapshot.fundsRub());
         var cash = decimal(snapshot.cashRub());
-        unclassified |= funds != null && funds.signum() != 0;
+        // Фонды исключены только из базы долей и рекомендаций; их сумма и строка сохраняются.
         var securities = !snapshot.hasAllocationGap() && !unsupported && equity != null && bond != null && funds != null
                 ? equity.add(bond).add(funds) : null;
         var totals = new Totals(equity, bond, funds, securities,
                 snapshot.partial() ? null : decimal(snapshot.totalRub()));
-        String gap = unclassified ? "unknown_asset_class"
+        String gap = unsupported ? "unknown_asset_class"
                 : snapshot.currencyUnconfirmed() ? "broker_currency_unconfirmed"
                 : equity == null || bond == null ? "broker_valuation_unavailable"
                 : snapshot.hasAllocationGap() ? "broker_snapshot_incomplete" : null;

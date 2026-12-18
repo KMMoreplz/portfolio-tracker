@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   assetClassLabel,
+  excludedFromSharesText,
   formatPp,
   formatRub,
   previousTradingDateCandidate,
@@ -10,6 +11,7 @@ import {
   rebalanceReasonLabel,
   rebalanceStatusLabel,
   rebalanceTargetPercentValid,
+  SHARE_BASE_CAPTION,
   shiftIsoDate,
 } from '../src/api/rebalance.ts'
 
@@ -65,4 +67,14 @@ test('labels and formatters present explicit honest statuses without synthetic f
   assert.equal(formatRub(null), 'Недоступно')
   assert.equal(formatPp(2.5), '+2.50 п.п.')
   assert.equal(formatPp(-3.25), '-3.25 п.п.')
+})
+
+test('funds stay out of the share base and the caption says so', () => {
+  assert.match(SHARE_BASE_CAPTION, /только акции и облигации/i)
+  assert.match(SHARE_BASE_CAPTION, /не увеличивает доступный бюджет/i)
+  assert.equal(excludedFromSharesText(null), '')
+  assert.equal(excludedFromSharesText(undefined), '')
+  assert.match(excludedFromSharesText(20000), /Исключено из долей: .*20.?000,00/)
+  assert.match(rebalanceReasonLabel('no_equity_or_bond'), /Нет акций и облигаций для распределения/)
+  assert.doesNotMatch(rebalanceReasonLabel('unknown_asset_class'), /ETF/)
 })

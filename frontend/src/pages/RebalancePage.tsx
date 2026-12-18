@@ -7,6 +7,7 @@ import AccountSelector from '../components/AccountSelector'
 import { useSelectedLedger } from '../SelectedLedger'
 import {
   assetClassLabel,
+  excludedFromSharesText,
   formatPercent,
   formatPp,
   formatRub,
@@ -17,6 +18,7 @@ import {
   rebalanceReasonLabel,
   rebalanceStatusLabel,
   rebalanceTargetPercentValid,
+  SHARE_BASE_CAPTION,
   type RebalanceEvaluation,
   type RebalanceMode,
   type RebalanceTargetView,
@@ -454,6 +456,9 @@ export default function RebalancePage() {
                 Акции: {formatRub(evaluation.equityValueRub)} · Облигации: {formatRub(evaluation.bondValueRub)}
                 {evaluation.accountMode === 'BROKER' && evaluation.fundsValueRub != null && <> · Фонды: {formatRub(evaluation.fundsValueRub)}</>}
               </div>
+              <div className="small muted" data-e7="share-base">
+                База долей (акции + облигации): {formatRub(evaluation.shareBaseRub ?? evaluation.securitiesValueRub)}
+              </div>
             </div>
             <div className="stat-card">
               <div className="stat-label">Свободные средства</div>
@@ -477,16 +482,19 @@ export default function RebalancePage() {
             </div>
           </section>
 
+          {evaluation.accountMode === 'BROKER' && evaluation.classes.length === 0 && (
+            <p className="muted" data-e7="share-base-caption">
+              {SHARE_BASE_CAPTION}
+              {excludedFromSharesText(evaluation.fundsValueRub) && <> · {excludedFromSharesText(evaluation.fundsValueRub)}</>}
+            </p>
+          )}
+
           {evaluation.status === 'blocked' && (
             <section className="card" aria-label="Причина блокировки">
               <div className="error-banner" data-e7="blocked-reason">
                 <div>
                   <strong>Расчёт заблокирован:</strong>{' '}
-                  {evaluation.accountMode === 'BROKER' && evaluation.reason === 'unknown_asset_class'
-                    ? (evaluation.fundsValueRub ?? 0) > 0
-                      ? 'Источники не сообщают состав активов фондов, поэтому доли и рекомендации для всего счёта не рассчитаны.'
-                      : 'В составе есть инструменты неподтверждённого класса; доли и рекомендации для всего счёта не рассчитаны.'
-                    : rebalanceReasonLabel(evaluation.reason)}
+                  {rebalanceReasonLabel(evaluation.reason)}
                 </div>
                 {evaluation.reason === 'missing_close' && (
                   <button
@@ -519,6 +527,10 @@ export default function RebalancePage() {
                   {rebalanceReasonLabel(evaluation.reason)}
                 </p>
               )}
+              <p className="muted" data-e7="share-base-caption">
+                {SHARE_BASE_CAPTION}
+                {excludedFromSharesText(evaluation.fundsValueRub) && <> · {excludedFromSharesText(evaluation.fundsValueRub)}</>}
+              </p>
               <div className="table-wrap">
                 <table className="data-table">
                   <thead>
