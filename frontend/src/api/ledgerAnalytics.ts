@@ -26,7 +26,7 @@ export type LedgerBenchmark = { status: string; reason: string | null; series: s
 export type LedgerCalendar = { status: string; announcementsAvailable: boolean;
   cutoffTimeAvailable: boolean; cutoffCeilingReason: string | null;
   facts: { operationId: string; cashType: string; cashDate: string; currency: string; amount: string;
-    instrumentTicker: string | null; matchStatus: string | null; matchedRecordDate: string | null }[];
+    instrumentTicker: string | null; instrumentName?: string | null; matchStatus: string | null; matchedRecordDate: string | null }[];
   announcements: { kind: string; ticker: string; declaredDate: string; lastBuyDate: string | null; recordDate: string | null;
     paymentDate: string | null; amountPerShare: string | null; currency: string | null; source: string;
     entitlementQuantity: string | null; entitlementReason: string | null;

@@ -258,7 +258,7 @@ public class BrokerImportInbox {
     }
 
     public record SourceCalendarItem(UUID id, String day, String type, String ticker, String instrumentName,
-                                     String amount, String currency) {}
+                                     String amount, String currency, String figi) {}
     public record SourceCalendarTotal(String type, String currency, String amount) {}
     public record SourceCalendar(String month, List<SourceCalendarItem> payments, List<SourceCalendarItem> taxes,
                                  List<SourceCalendarTotal> totals, java.time.OffsetDateTime lastSynchronization) {}
@@ -313,7 +313,7 @@ public class BrokerImportInbox {
             var instant=operationInstant(row.sourceTime());
             if (instant==null || !month.equals(java.time.YearMonth.from(instant.atZone(zone)))) continue;
             var item=new SourceCalendarItem(row.id(),instant.atZone(zone).toLocalDate().toString(),row.type(),
-                    row.ticker(),row.instrumentName(),row.paymentAmount(),row.paymentCurrency());
+                    row.ticker(),row.instrumentName(),row.paymentAmount(),row.paymentCurrency(),row.figi());
             if ("OPERATION_TYPE_DIVIDEND_TAX".equals(row.type())) taxes.add(item); else payments.add(item);
             if (row.paymentAmount()!=null && row.paymentCurrency()!=null) {
                 totals.merge(row.type()+"\n"+row.paymentCurrency(),new java.math.BigDecimal(row.paymentAmount()),java.math.BigDecimal::add);

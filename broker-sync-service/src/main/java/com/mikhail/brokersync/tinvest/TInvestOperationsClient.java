@@ -38,8 +38,10 @@ public final class TInvestOperationsClient implements AutoCloseable {
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
             .build();
     private static final String JSON_MEDIA = "application/json";
-    private static final int MAX_TICKER_LOOKUPS = 20;
-    private static final Semaphore TICKER_SLOTS = new Semaphore(MAX_TICKER_LOOKUPS);
+    private static final int MAX_DISPLAY_LOOKUPS = 20;
+    private static final int MAX_CURRENCY_CHECKS = 4;
+    private static final Semaphore DISPLAY_SLOTS = new Semaphore(MAX_DISPLAY_LOOKUPS);
+    private static final Semaphore CURRENCY_SLOTS = new Semaphore(MAX_CURRENCY_CHECKS);
     private final TInvestOperationsConfig config;
     private final HttpClient http;
 
@@ -203,7 +205,10 @@ public final class TInvestOperationsClient implements AutoCloseable {
                 || response.has("code") || response.has("error")) throw failure(FailureKind.INVALID_RESPONSE);
         var positions = new ArrayList<BrokerPortfolio.Position>();
         boolean partial = false;
-        var unresolved = new LinkedHashSet<InstrumentRef>();
+        boolean allocationIncomplete = false;
+        var currencies = new LinkedHashSet<InstrumentRef>();
+        var missingTickers = new LinkedHashSet<InstrumentRef>();
+        var names = new LinkedHashSet<InstrumentRef>();
         var rowRefs = new ArrayList<InstrumentRef>();
         var rows = response.get("positions");
         // Protobuf JSON may omit an empty repeated field. An invalid field is not an empty portfolio.
@@ -217,47 +222,71 @@ public final class TInvestOperationsClient implements AutoCloseable {
                 String type = sourceLabel(row.get("instrumentType"));
                 boolean currency = "currency".equals(type);
                 var ref = id == null ? null : new InstrumentRef(id, figi != null, currency);
-                if (ref != null && (currency || ticker == null) && unresolved.size() < MAX_TICKER_LOOKUPS)
-                    unresolved.add(ref);
+                if (ref != null) {
+                    if (currency) currencies.add(ref);
+                    else if (ticker == null) missingTickers.add(ref);
+                }
                 rowRefs.add(ref);
                 String quantity = optionalQuotation(row.get("quantity"));
                 boolean shareOrFund = "share".equals(type) || "etf".equals(type);
                 boolean bond = "bond".equals(type);
+                String name = instrumentName(row.get("instrumentName"));
+                if (name == null) name = instrumentName(row.get("name"));
+                if (ref != null && name == null && (shareOrFund || bond)) names.add(ref);
                 boolean longPosition = quantity != null && new BigDecimal(quantity).signum() >= 0;
                 String price = shareOrFund || bond ? positivePrice(row.get("currentPrice")) : null;
                 String nkd = bond ? rub(row.get("currentNkd")) : null;
-                // The bond price and accrued interest are independent source fields, not a confirmed dirty value.
-                String value = shareOrFund && longPosition && price != null
-                        ? decimal(new BigDecimal(price).multiply(new BigDecimal(quantity))) : null;
-                partial |= id == null || !longPosition || !currency && (!(shareOrFund || bond) || price == null || bond && nkd == null);
-                positions.add(new BrokerPortfolio.Position(id, ticker, type, quantity, price, nkd, value));
+                // OperationsService.GetPortfolio / PortfolioPosition: MoneyValue per instrument,
+                // not the MarketData quotation in percent of par and not the price of a lot.
+                // Current NKD is a separate per-bond amount; only combine two confirmed RUB values.
+                String value = null;
+                if (longPosition && price != null && (shareOrFund || bond && nkd != null)) {
+                    var unitValue = new BigDecimal(price);
+                    if (bond) unitValue = unitValue.add(new BigDecimal(nkd));
+                    value = decimal(unitValue.multiply(new BigDecimal(quantity)));
+                }
+                allocationIncomplete |= id == null || !longPosition || !currency && !(shareOrFund || bond)
+                        || (shareOrFund || bond) && nonRubMoney(row.get("currentPrice"))
+                        || bond && nonRubMoney(row.get("currentNkd"));
+                partial |= !currency && value == null;
+                positions.add(new BrokerPortfolio.Position(id, ticker, type, quantity, price, nkd, value, name));
             }
         }
-        partial |= nonZeroOrInvalid(response.get("totalAmountFutures")) || nonZeroOrInvalid(response.get("totalAmountOptions"))
+        allocationIncomplete |= nonZeroOrInvalid(response.get("totalAmountFutures")) || nonZeroOrInvalid(response.get("totalAmountOptions"))
                 || nonZeroOrInvalid(response.get("totalAmountSp")) || nonZeroOrInvalid(response.get("totalAmountDfa"))
                 || nonZeroOrInvalid(response.get("totalVarMargin")) || nonZeroOrInvalid(response.get("totalVarMarginSettled"))
                 || nonEmptyOrInvalid(response.get("virtualPositions"));
-        if (!unresolved.isEmpty()) {
-            var metadata = lookupMetadata(unresolved, token, Math.min(TimeUnit.MILLISECONDS.toNanos(800), remaining(started) / 2));
-            requireCurrentAuthority.run();
-            for (int i = 0; i < positions.size(); i++) {
-                var p = positions.get(i);
-                var ref = rowRefs.get(i);
-                if (ref == null) continue;
-                var item = metadata.get(ref);
-                partial |= ref.currency() && (item == null || !item.rubCurrency());
-                if (p.ticker() == null && item != null) positions.set(i, p.withTicker(item.ticker()));
-            }
+        // A currency identity affects allocation; names/tickers are best-effort display data.
+        // Both phases share the old enrichment deadline, but never compete for the same permits.
+        long lookupStarted = System.nanoTime();
+        long lookupBudget = Math.min(TimeUnit.MILLISECONDS.toNanos(800), remaining(started) / 2);
+        var currencyMetadata = lookupMetadata(currencies.stream().limit(MAX_CURRENCY_CHECKS).toList(),
+                CURRENCY_SLOTS, token, lookupBudget);
+        if (!currencies.isEmpty()) requireCurrentAuthority.run();
+        missingTickers.addAll(names);
+        var displayMetadata = lookupMetadata(missingTickers.stream().limit(MAX_DISPLAY_LOOKUPS).toList(),
+                DISPLAY_SLOTS, token, lookupBudget - (System.nanoTime() - lookupStarted));
+        if (!missingTickers.isEmpty()) requireCurrentAuthority.run();
+        boolean currencyUnconfirmed = false;
+        for (int i = 0; i < positions.size(); i++) {
+            var position = positions.get(i);
+            var ref = rowRefs.get(i);
+            boolean currency = "currency".equals(position.instrumentType());
+            var item = ref == null ? null : (currency ? currencyMetadata : displayMetadata).get(ref);
+            currencyUnconfirmed |= currency && (item == null || !item.rubCurrency());
+            if (item != null) positions.set(i, position.withMetadata(item.ticker(), item.name()));
         }
+        allocationIncomplete |= currencyUnconfirmed;
         // The aggregate value of currencies is not a RUB cash balance. Only use the separate money field.
-        var cash = response.hasNonNull("totalAmountCurrencies")
-                ? readRubCash(accountId, token, requireCurrentAuthority, started) : null;
-        partial |= cash != null && cash.otherMoney();
+        // The aggregate is optional even when GetPositions can confirm cash on this account.
+        var cash = readRubCash(accountId, token, requireCurrentAuthority, started);
+        allocationIncomplete |= cash != null && cash.otherMoney();
+        partial |= allocationIncomplete;
         remaining(started);
         return new BrokerPortfolio(receivedAt.toString(), positions, rub(response.get("totalAmountShares")),
                 rub(response.get("totalAmountBonds")), rub(response.get("totalAmountEtf")),
                 partial ? null : rub(response.get("totalAmountPortfolio")),
-                cash == null ? null : cash.amount(), cash == null || cash.amount() == null ? null : cash.receivedAt().toString(), partial);
+                cash == null ? null : cash.amount(), cash == null || cash.amount() == null ? null : cash.receivedAt().toString(), partial, allocationIncomplete, currencyUnconfirmed);
     }
 
     private record RubCash(String amount, Instant receivedAt, boolean otherMoney) {}
@@ -304,6 +333,10 @@ public final class TInvestOperationsClient implements AutoCloseable {
         return value != null && !value.isNull() && (!value.isArray() || !value.isEmpty());
     }
 
+    private static boolean nonRubMoney(JsonNode value) {
+        return value != null && !value.isNull() && !"rub".equalsIgnoreCase(value.path("currency").asText(""));
+    }
+
     private static String rub(JsonNode value) {
         return value != null && value.path("currency").isString() && "rub".equalsIgnoreCase(value.path("currency").asText())
                 ? optionalQuotation(value) : null;
@@ -315,26 +348,26 @@ public final class TInvestOperationsClient implements AutoCloseable {
     }
 
     private record InstrumentRef(String id, boolean figi, boolean currency) {}
-    private record Metadata(String ticker, boolean rubCurrency) {}
+    private record Metadata(String ticker, String name, boolean rubCurrency) {}
 
     /** Metadata is best-effort: match FIGI/UID; the quote currency does not identify a currency asset. */
-    private java.util.Map<InstrumentRef, Metadata> lookupMetadata(java.util.Set<InstrumentRef> refs, String token, long budget) {
+    private java.util.Map<InstrumentRef, Metadata> lookupMetadata(List<InstrumentRef> refs, Semaphore slots, String token, long budget) {
         var result = new java.util.HashMap<InstrumentRef, Metadata>();
-        if (budget <= 0) return result;
+        if (refs.isEmpty() || budget <= 0) return result;
         List<Callable<Metadata>> tasks = refs.stream().<Callable<Metadata>>map(ref -> () -> {
-            if (!TICKER_SLOTS.tryAcquire()) return null;
+            if (!slots.tryAcquire()) return null;
             try {
                 var endpoint = ref.currency() ? config.currencyEndpoint() : config.instrumentEndpoint();
                 var response = post(endpoint, JSON.createObjectNode().put("id", ref.id())
                         .put("idType", ref.figi() ? "INSTRUMENT_ID_TYPE_FIGI" : "INSTRUMENT_ID_TYPE_UID"), token, budget);
                 var instrument = response.path("instrument");
                 if (response.has("code") || response.has("error") || !isText(instrument.get(ref.figi() ? "figi" : "uid"), ref.id())) return null;
-                return new Metadata(sourceLabel(instrument.get("ticker")),
+                return new Metadata(sourceLabel(instrument.get("ticker")), instrumentName(instrument.get("name")),
                         ref.currency() && "rub".equalsIgnoreCase(instrument.path("isoCurrencyName").asText("")));
             } catch (ReadFailure unavailable) {
                 return null;
             } finally {
-                TICKER_SLOTS.release();
+                slots.release();
             }
         }).toList();
         try (var workers = Executors.newVirtualThreadPerTaskExecutor()) {
@@ -353,6 +386,12 @@ public final class TInvestOperationsClient implements AutoCloseable {
             // Remaining unresolved instruments keep the source identifiers.
         }
         return result;
+    }
+
+    private static String instrumentName(JsonNode field) {
+        if (field == null || !field.isString()) return null;
+        String name = field.asText().strip();
+        return name.isEmpty() || name.length() > 256 || name.codePoints().anyMatch(Character::isISOControl) ? null : name;
     }
 
     private static String sourceLabel(JsonNode field) {

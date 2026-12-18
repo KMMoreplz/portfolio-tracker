@@ -20,6 +20,9 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -46,6 +49,7 @@ class TInvestOperationsClientTest {
     private final List<Seen> seen = new CopyOnWriteArrayList<>();
     private final List<Reply> script = new CopyOnWriteArrayList<>();
     private final AtomicInteger hits = new AtomicInteger();
+    private volatile Function<Seen, Reply> routedReplies;
     private HttpServer server;
     private ExecutorService workers;
     private URI base;
@@ -76,22 +80,138 @@ class TInvestOperationsClientTest {
         assertTrace(environment.equals("PRODUCTION") ? PROD : SANDBOX, true, null, "A", " B/+?= ");
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void currencyConfirmationDoesNotDependOnPositionOrder(boolean aggregates) {
+        var payload = new java.util.concurrent.atomic.AtomicReference<>(bondPortfolio("fixture-account", 20, true, false, aggregates));
+        routedReplies = req -> {
+            if (req.path().endsWith("/GetPortfolio")) return ok(payload.get());
+            return enrichmentReply(req, "RUB");
+        };
+        try (var client = new TInvestOperationsClient(endpoint("PRODUCTION", base, Duration.ofSeconds(2)))) {
+            assertConfirmedBondSnapshot(client.readPortfolio("fixture-account", TOKEN, () -> {}), 20);
+            payload.set(bondPortfolio("fixture-account", 19, false, false, aggregates));
+            assertConfirmedBondSnapshot(client.readPortfolio("fixture-account", TOKEN, () -> {}), 19);
+            payload.set(bondPortfolio("fixture-account", 20, false, false, aggregates));
+            int before = seen.size();
+            var snapshot = client.readPortfolio("fixture-account", TOKEN, () -> {});
+            assertConfirmedBondSnapshot(snapshot, 20);
+            var requests = seen.subList(before, seen.size());
+            assertEquals(1, requests.stream().filter(req -> req.path().endsWith("/CurrencyBy")).count());
+            assertTrue(requests.stream().filter(req -> req.path().endsWith("/GetInstrumentBy")).count() <= 20);
+        }
+    }
+
+    @Test
+    void currencyConfirmationSurvivesConcurrentDisplayLookups() throws Exception {
+        var entered = new CountDownLatch(20);
+        var release = new CountDownLatch(1);
+        routedReplies = req -> {
+            if (req.path().endsWith("/GetPortfolio")) {
+                String account = req.body().path("accountId").asText();
+                return ok(bondPortfolio(account, "display-account".equals(account) ? 20 : 1, false, true, false));
+            }
+            if (req.path().endsWith("/GetInstrumentBy") && req.body().path("id").asText().startsWith("DISPLAY")) {
+                entered.countDown();
+                try { release.await(); }
+                catch (InterruptedException stopped) { Thread.currentThread().interrupt(); }
+            }
+            return enrichmentReply(req, "RUB");
+        };
+        try (var client = new TInvestOperationsClient(endpoint("PRODUCTION", base, Duration.ofSeconds(2)));
+             var secondClient = new TInvestOperationsClient(endpoint("PRODUCTION", base, Duration.ofSeconds(2)));
+             var callers = Executors.newVirtualThreadPerTaskExecutor()) {
+            assertConfirmedBondSnapshot(secondClient.readPortfolio("fixture-account", TOKEN, () -> {}), 1);
+            var displaying = callers.submit(() -> client.readPortfolio("display-account", TOKEN, () -> {}));
+            try {
+                assertTrue(entered.await(3, TimeUnit.SECONDS), "fixture must occupy all display slots");
+                assertConfirmedBondSnapshot(secondClient.readPortfolio("fixture-account", TOKEN, () -> {}), 1);
+                assertFalse(displaying.isDone(), "currency must resolve while the display responses are held");
+            } finally {
+                release.countDown();
+            }
+            assertEquals(20, displaying.get(3, TimeUnit.SECONDS).positions().size());
+            assertConfirmedBondSnapshot(secondClient.readPortfolio("fixture-account", TOKEN, () -> {}), 1);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"USD", "", "mismatch", "rejected"})
+    void unconfirmedOrForeignCurrencyIsNotValidatedByRubTickerOrCash(String identity) {
+        routedReplies = req -> req.path().endsWith("/GetPortfolio")
+                ? ok(bondPortfolio("fixture-account", 1, false, true, false)) : enrichmentReply(req, identity);
+        try (var client = new TInvestOperationsClient(endpoint("PRODUCTION", base, Duration.ofSeconds(2)))) {
+            var snapshot = client.readPortfolio("fixture-account", TOKEN, () -> {});
+            assertTrue(snapshot.hasAllocationGap());
+            assertEquals("20000", snapshot.positions().getFirst().valueRub());
+            assertEquals("10000", snapshot.cashRub());
+        }
+    }
+
+    private static void assertConfirmedBondSnapshot(com.mikhail.common.broker.BrokerPortfolio snapshot, int bonds) {
+        var positions = snapshot.positions().stream().filter(p -> "bond".equals(p.instrumentType())).toList();
+        assertEquals(bonds, positions.size());
+        assertTrue(positions.stream().allMatch(p -> "20000".equals(p.valueRub())));
+        assertEquals("10000", snapshot.cashRub());
+        assertFalse(snapshot.hasAllocationGap(), "confirmed RUB must not be displaced by display lookups");
+    }
+
+    private static String bondPortfolio(String account, int count, boolean currencyFirst, boolean withTickers, boolean aggregates) {
+        var response = JSON.createObjectNode().put("accountId", account);
+        var rows = response.putArray("positions");
+        var currency = JSON.createObjectNode().put("figi", "FIXTURE_RUB").put("ticker", "RUB").put("instrumentType", "currency");
+        currency.putObject("quantity").put("units", "10000");
+        boolean displayOnly = "display-account".equals(account);
+        if (currencyFirst) rows.add(currency);
+        for (int i = 0; i < count; i++) {
+            var row = rows.addObject().put("figi", (displayOnly ? "DISPLAY" : "BOND") + i).put("instrumentType", "bond");
+            if (withTickers) row.put("ticker", "E8B" + i);
+            row.putObject("quantity").put("units", "20");
+            row.putObject("currentPrice").put("currency", "rub").put("units", "998");
+            row.putObject("currentNkd").put("currency", "rub").put("units", "2");
+        }
+        if (!currencyFirst && !displayOnly) rows.add(currency);
+        if (aggregates) {
+            response.putObject("totalAmountShares").put("currency", "rub").put("units", "0");
+            response.putObject("totalAmountBonds").put("currency", "rub").put("units", Integer.toString(count * 20_000));
+            response.putObject("totalAmountEtf").put("currency", "rub").put("units", "0");
+        }
+        return response.toString();
+    }
+
+    private static Reply enrichmentReply(Seen req, String identity) {
+        if (req.path().endsWith("/GetPositions")) return ok("{\"money\":[{\"currency\":\"rub\",\"units\":\"10000\"}]}");
+        boolean currency = req.path().endsWith("/CurrencyBy");
+        if (currency && "rejected".equals(identity)) return new Reply(403, "{}", null, Mode.NORMAL);
+        String id = req.body().path("id").asText();
+        var result = JSON.createObjectNode();
+        var instrument = result.putObject("instrument").put("figi", currency && "mismatch".equals(identity) ? "WRONG" : id);
+        if (currency) {
+            instrument.put("ticker", "RUB");
+            if (!identity.isEmpty()) instrument.put("isoCurrencyName", "mismatch".equals(identity) ? "RUB" : identity);
+        } else {
+            instrument.put("ticker", id).put("name", "Выпуск " + id);
+        }
+        return ok(result.toString());
+    }
+
     @Test
     void productionPortfolioResolvesTickerByExactFigiWithoutTouchingHistory() {
         script.add(ok("""
                 {"accountId":"fixture-account","positions":[{"figi":"FIXTURE001","instrumentType":"share",
                 "quantity":{"units":"20","nano":1}}]}
                 """));
-        script.add(ok("{\"instrument\":{\"figi\":\"FIXTURE001\",\"ticker\":\"E8SBER\"}}"));
+        script.add(ok("{\"instrument\":{\"figi\":\"FIXTURE001\",\"ticker\":\"E8SBER\",\"name\":\"Сбер — выпуск E8\"}}"));
         try (var client = new TInvestOperationsClient(endpoint("PRODUCTION", base, Duration.ofSeconds(2)))) {
             var portfolio = client.readPortfolio("fixture-account", TOKEN, () -> {});
             assertEquals("E8SBER", portfolio.positions().getFirst().ticker());
+            assertEquals("Сбер — выпуск E8", portfolio.positions().getFirst().instrumentName());
             assertEquals("20.000000001", portfolio.positions().getFirst().quantity());
-            assertEquals(2, seen.size());
+            assertEquals(3, seen.size());
             assertTrue(seen.getFirst().path().endsWith(".OperationsService/GetPortfolio"));
             assertEquals(JSON.readTree("{\"accountId\":\"fixture-account\"}"), seen.getFirst().body());
-            assertTrue(seen.getLast().path().endsWith(".InstrumentsService/GetInstrumentBy"));
-            assertEquals(JSON.readTree("{\"id\":\"FIXTURE001\",\"idType\":\"INSTRUMENT_ID_TYPE_FIGI\"}"), seen.getLast().body());
+            assertTrue(seen.get(1).path().endsWith(".InstrumentsService/GetInstrumentBy"));
+            assertEquals(JSON.readTree("{\"id\":\"FIXTURE001\",\"idType\":\"INSTRUMENT_ID_TYPE_FIGI\"}"), seen.get(1).body());
             assertTrue(seen.stream().allMatch(s -> s.authorized() && s.method().equals("POST")));
         }
     }
@@ -101,10 +221,11 @@ class TInvestOperationsClientTest {
         script.add(ok("""
                 {"accountId":"fixture-account","positions":[{"instrumentUid":"fixture-uid","quantity":{"nano":-5}}]}
                 """));
-        script.add(ok("{\"instrument\":{\"uid\":\"another-uid\",\"ticker\":\"NOT-MINE\"}}"));
+        script.add(ok("{\"instrument\":{\"uid\":\"another-uid\",\"ticker\":\"NOT-MINE\",\"name\":\"Чужая бумага\"}}"));
         try (var client = new TInvestOperationsClient(endpoint("SANDBOX", base, Duration.ofSeconds(2)))) {
             var position = client.readPortfolio("fixture-account", TOKEN, () -> {}).positions().getFirst();
             assertNull(position.ticker());
+            assertNull(position.instrumentName());
             assertEquals("fixture-uid", position.instrumentId());
             assertEquals("-0.000000005", position.quantity());
         }
@@ -134,7 +255,7 @@ class TInvestOperationsClientTest {
             assertEquals("100.000000002", result.at("/positions/0/valueRub").asText());
             assertEquals("1300", result.at("/positions/1/unitPriceRub").asText());
             assertEquals("0.000000009", result.at("/positions/1/accruedInterestRub").asText());
-            assertTrue(result.at("/positions/1/valueRub").isNull());
+            assertEquals("1300.000000009", result.at("/positions/1/valueRub").asText());
             assertEquals("30", result.at("/positions/2/valueRub").asText());
             assertTrue(result.at("/positions/4/quantity").isNull());
             assertEquals("1300.000000009", result.path("bondsRub").asText());
@@ -146,7 +267,7 @@ class TInvestOperationsClientTest {
     @ValueSource(strings = {"PRODUCTION", "SANDBOX"})
     void cashComesFromTheExactAccountRequestNotFromPortfolioCurrencyValuation(String environment) {
         script.add(ok("""
-                {"accountId":"fixture-account","totalAmountCurrencies":{"currency":"rub","units":"90"}}
+                {"accountId":"fixture-account"}
                 """));
         // PositionsResponse in the source proto does not echo the account ID.
         script.add(ok("""
@@ -170,11 +291,11 @@ class TInvestOperationsClientTest {
         script.add(ok("""
                 {"accountId":"fixture-account","totalAmountCurrencies":{"currency":"rub","units":"42"},
                  "totalAmountPortfolio":{"currency":"rub","units":"182"},"positions":[
-                  {"ticker":"STOCK","figi":"FIXTURE001","instrumentType":"share","quantity":{"units":"2"},
+                  {"name":"Share","ticker":"STOCK","figi":"FIXTURE001","instrumentType":"share","quantity":{"units":"2"},
                    "currentPrice":{"currency":"rub","units":"40"}},
-                  {"ticker":"BOND","figi":"FIXTURE002","instrumentType":"bond","quantity":{"units":"1"},
+                  {"name":"Bond", "ticker":"BOND","figi":"FIXTURE002","instrumentType":"bond","quantity":{"units":"1"},
                    "currentPrice":{"currency":"rub","units":"30"},"currentNkd":{"currency":"rub","units":"0"}},
-                  {"ticker":"FUND","figi":"FIXTURE003","instrumentType":"etf","quantity":{"units":"3"},
+                  {"name":"Fund", "ticker":"FUND","figi":"FIXTURE003","instrumentType":"etf","quantity":{"units":"3"},
                    "currentPrice":{"currency":"rub","units":"10"}},
                   {"ticker":"CASH","figi":"FIXTURE-CURRENCY","instrumentType":"currency","quantity":{"units":"42"},
                    "currentPrice":{"currency":"rub","units":"1"}}]}
@@ -362,12 +483,14 @@ class TInvestOperationsClientTest {
     private void respond(HttpExchange exchange) throws IOException {
         try (exchange) {
             int i = hits.getAndIncrement();
-            seen.add(new Seen(exchange.getRequestURI().toString(), exchange.getRequestMethod(),
+            var request = new Seen(exchange.getRequestURI().toString(), exchange.getRequestMethod(),
                     ("Bearer " + TOKEN).equals(exchange.getRequestHeaders().getFirst("Authorization")),
                     "application/json".equals(exchange.getRequestHeaders().getFirst("Content-Type")),
-                    JSON.readTree(exchange.getRequestBody())));
+                    JSON.readTree(exchange.getRequestBody()));
+            seen.add(request);
             Reply reply;
-            if (i < script.size()) reply = script.get(i);
+            if (routedReplies != null) reply = routedReplies.apply(request);
+            else if (i < script.size()) reply = script.get(i);
             else if (!script.isEmpty() && script.getLast().mode() == Mode.GENERATED) reply = script.getLast();
             else reply = new Reply(500, "", null, Mode.NORMAL);
             if (reply.mode() == Mode.GENERATED) {

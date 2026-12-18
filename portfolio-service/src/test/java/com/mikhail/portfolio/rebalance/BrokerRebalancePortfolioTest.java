@@ -52,6 +52,31 @@ class BrokerRebalancePortfolioTest {
         assertEquals(new java.math.BigDecimal("25000.50"), result.breakdown().freeCashRub());
     }
 
+    @Test
+    void noShareRowsAndNoShareAggregateMeansZeroInACompleteBondSnapshot() {
+        when(connections.currentPortfolio(owner, account)).thenReturn(new BrokerPortfolio(
+                "2026-12-16T12:00:00Z", List.of(
+                        new BrokerPortfolio.Position("bond-one", "OFZ1", "bond", "3", "987.12", "12.34", "2998.38"),
+                        new BrokerPortfolio.Position("bond-two", "OFZ2", "bond", "8", "990", "5.12", "7960.96")),
+                null, null, null, null, "10000", "2026-12-16T12:00:01Z", false));
+        var result = reader.read(owner, account);
+        assertNull(result.breakdown().gapReason());
+        assertEquals(java.math.BigDecimal.ZERO, result.totals().equity());
+        assertEquals(new java.math.BigDecimal("10959.34"), result.totals().bond());
+        assertEquals(result.totals().bond(), result.totals().securities());
+    }
+
+    @Test
+    void confirmedClassDoesNotDistributeAnAggregateToABondWithMissingInterest() {
+        when(connections.currentPortfolio(owner, account)).thenReturn(new BrokerPortfolio(
+                "2026-12-16T12:00:00Z", List.of(new BrokerPortfolio.Position("bond-one", "OFZ1", "bond", "20",
+                        "1000", null, null)), null, "20000", null, null, "10000", null, true, false));
+        var result = reader.read(owner, account);
+        assertNull(result.breakdown().gapReason());
+        assertEquals(new java.math.BigDecimal("20000"), result.totals().securities());
+        assertNull(result.breakdown().holdings().getFirst().valueRub());
+    }
+
     private void assertUnclassified(InstrumentIdentity identity) {
         when(market.instrumentInfo("TMOS", null)).thenReturn(Optional.of(new InstrumentInfo(
                 "TMOS", "Fund", identity.isin(), "RUB", 1, "fixture", identity)));

@@ -698,7 +698,7 @@ export default function AccountsPage() {
                         </span>
                       </td>
                       <td>{OP_LABELS[op.kind] ?? op.kind}</td>
-                      <td>{op.ticker ?? '—'}</td>
+                      <td>{op.ticker ?? '—'}{op.instrumentName && op.instrumentName !== op.ticker && <div className="muted small">{op.instrumentName}</div>}</td>
                       <td>
                         {op.quantity ? `${op.quantity} шт.` : '—'}
                         {op.unitPrice ? ` × ${op.unitPrice} ${op.priceCurrency ?? ''}` : ''}

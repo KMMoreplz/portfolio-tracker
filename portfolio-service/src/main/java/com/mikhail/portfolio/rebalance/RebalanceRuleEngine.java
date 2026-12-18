@@ -60,7 +60,7 @@ public final class RebalanceRuleEngine {
                         h.assetClass(),
                         h.quantity(),
                         h.tradingCurrency(),
-                        h.valueRub() == null ? null : scale2(h.valueRub())))
+                        h.valueRub() == null ? null : scale2(h.valueRub()), h.instrumentName()))
                 .toList();
 
         if (breakdown.gapReason() != null) {
@@ -110,7 +110,7 @@ public final class RebalanceRuleEngine {
 
         BigDecimal securitiesRaw = equityRaw.add(bondRaw);
         BigDecimal freeCashRaw = breakdown.freeCashRub() == null ? BigDecimal.ZERO : breakdown.freeCashRub();
-        BigDecimal freeCash2 = scale2(freeCashRaw);
+        BigDecimal freeCash2 = brokerTotals == null ? scale2(freeCashRaw) : scale2Nullable(breakdown.freeCashRub());
         BigDecimal equity2 = scale2(equityRaw);
         BigDecimal bond2 = scale2(bondRaw);
         BigDecimal securities2 = equity2.add(bond2);
@@ -146,12 +146,25 @@ public final class RebalanceRuleEngine {
         BigDecimal bondDevDisplay = bondShareDisplay.subtract(targetBond);
 
         boolean budgetFromFreeCash = mode == RebalanceMode.CONTRIBUTION && explicitBudgetRub == null;
+        boolean budgetUnknown = budgetFromFreeCash && freeCash2 == null;
+        if (!withinThreshold && budgetUnknown) {
+            var actual = List.of(
+                    new RebalanceEvaluation.ClassBreakdown(AssetClass.EQUITY, equity2, eqShareDisplay,
+                            target.equityPercent(), eqDevDisplay, null, null),
+                    new RebalanceEvaluation.ClassBreakdown(AssetClass.BOND, bond2, bondShareDisplay,
+                            target.bondPercent(), bondDevDisplay, null, null));
+            return new RebalanceEvaluation(accountId, accountMode, asOf, "RUB", mode,
+                    "blocked", "broker_cash_unavailable", target, equity2, bond2, securities2, null, totalAccount2,
+                    null, false, false, false, false, null, actual, List.of(), holdingItems, null, List.of());
+        }
         BigDecimal budget = explicitBudgetRub != null
                 ? scale2(explicitBudgetRub)
                 : (mode == RebalanceMode.CONTRIBUTION ? scale2(freeCashRaw.max(BigDecimal.ZERO)) : ZERO_2);
 
         List<String> warnings = new ArrayList<>();
-        if (explicitBudgetRub != null && scale2(explicitBudgetRub).compareTo(freeCash2) > 0) {
+        if (explicitBudgetRub != null && freeCash2 == null) {
+            warnings.add("В расчёте использован заданный бюджет; свободный денежный остаток не подтверждён.");
+        } else if (explicitBudgetRub != null && scale2(explicitBudgetRub).compareTo(freeCash2) > 0) {
             warnings.add("Заданный бюджет пополнения превышает текущий свободный остаток средств на счёте ("
                     + freeCash2.toPlainString() + " ₽).");
         }
@@ -327,7 +340,7 @@ public final class RebalanceRuleEngine {
                 accountId, accountMode, asOf, "RUB", mode,
                 status, reason, target,
                 equity2, bond2, securities2, freeCash2, totalAccount2,
-                budget, budgetFromFreeCash, actionNeeded, withinThreshold, partialAlignment,
+                budgetUnknown ? null : budget, budgetFromFreeCash && !budgetUnknown, actionNeeded, withinThreshold, partialAlignment,
                 requiredExtraBudgetRub, classes, recommendations, holdingItems, estimate, List.copyOf(warnings));
     }
 

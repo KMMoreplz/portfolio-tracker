@@ -85,7 +85,7 @@ function PaymentTable({ account, month, items, empty, label = 'Исполнен�
     <thead><tr><th>Дата (Москва)</th><th>Вид</th><th>Инструмент</th><th className="num">Сумма</th><th>Операция</th></tr></thead>
     <tbody>{items.map(item => <tr key={item.id}>
       <td>{moscowDateText(`${item.day}T00:00:00Z`)}</td><td>{operationLabel(item.type)}</td>
-      <td>{item.ticker || 'Не указан'}{item.instrumentName && <div className="muted small">{item.instrumentName}</div>}</td>
+      <td>{item.ticker || item.figi || 'Не указан'}{item.instrumentName && <div className="muted small">{item.instrumentName}</div>}</td>
       <td className="num">{moneyText(item.amount, item.currency)}</td>
       <td><Link to={paymentJournalPath(account, item.id, month)}>В журнал</Link></td>
     </tr>)}</tbody>
@@ -116,7 +116,7 @@ function ManualCalendar({ account, month: chosenMonth, onMonthChange }: Calendar
   const payments: SourceCalendarItem[] = result.facts.filter(fact => fact.cashDate.startsWith(month)).map(fact => ({
     id: fact.operationId, day: fact.cashDate,
     type: fact.cashType === 'COUPON' ? 'OPERATION_TYPE_COUPON' : fact.cashType === 'DIVIDEND' ? 'OPERATION_TYPE_DIVIDEND' : fact.cashType,
-    ticker: fact.instrumentTicker, instrumentName: null, amount: fact.amount, currency: fact.currency,
+    ticker: fact.instrumentTicker, instrumentName: fact.instrumentName ?? null, amount: fact.amount, currency: fact.currency,
   }));
   const totals = [...new Set(payments.map(item => `${item.type}\n${item.currency || ''}`))].map(key => {
     const [type, currency] = key.split('\n');

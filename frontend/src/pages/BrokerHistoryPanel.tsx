@@ -113,7 +113,7 @@ export default function BrokerHistoryPanel({ account, payment }: { account: stri
             <td>{moscowDateTimeText(item.sourceTime)}{item.id === operationId && <div className="badge badge-cached">Из календаря</div>}</td>
             <td>{operationLabel(item.type)}</td>
             <td>{operationStatusLabel(item.sourceStatus)}</td>
-            <td>{item.ticker ? <strong>{item.ticker}</strong> : 'Не указан'}{item.instrumentName && <div className="muted small">{item.instrumentName}</div>}</td>
+            <td>{item.ticker || item.figi ? <strong>{item.ticker || item.figi}</strong> : 'Не указан'}{item.instrumentName && <div className="muted small">{item.instrumentName}</div>}</td>
             <td className="num">{decimalText(item.quantity)}</td>
             <td className="num">{moneyText(item.unitPrice, item.priceCurrency)}</td>
             <td className="num">{moneyText(item.paymentAmount, item.paymentCurrency)}</td>

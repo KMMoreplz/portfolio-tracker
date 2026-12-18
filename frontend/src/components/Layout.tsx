@@ -53,9 +53,11 @@ export default function Layout() {
           </button>
         </div>
       </header>
-      {logoutError && <p role="alert">{logoutError}</p>}
       <main className="app-main">
-        <Outlet />
+        <div className="app-content">
+          {logoutError && <p role="alert">{logoutError}</p>}
+          <Outlet />
+        </div>
       </main>
     </div>
   )

@@ -19,7 +19,7 @@ export type ImportedObservations = {
   items: ImportedObservation[]; hasMore: boolean; total: number; executed: number; canceled: number; filtered: number;
 };
 export type SourceCalendarItem = {
-  id: string; day: string; type: string; ticker: string | null; instrumentName: string | null;
+  id: string; day: string; type: string; ticker: string | null; instrumentName: string | null; figi?: string | null;
   amount: string | null; currency: string | null;
 };
 export type SourceCalendar = {

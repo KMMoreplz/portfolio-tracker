@@ -37,7 +37,11 @@ public class LedgerAnalyticsRepository {
     public record Scope(UUID ledger, String mode) {
         public boolean manual() { return "MANUAL".equals(mode); }
     }
-    public record Instrument(long id, String ticker, String isin, String currency) {}
+    public record Instrument(long id, String ticker, String isin, String currency, String name) {
+        public Instrument(long id, String ticker, String isin, String currency) {
+            this(id, ticker, isin, currency, null);
+        }
+    }
     public record Event(UUID operation, long instrument, String kind, LocalDate day, BigDecimal quantity,
                         BigDecimal nominalBefore, BigDecimal nominalAfter, String nominalCurrency,
                         String openingCurrency, BigDecimal openingCost, boolean adjusted, LocalDate settlement,
@@ -321,8 +325,8 @@ public class LedgerAnalyticsRepository {
                         money.stream().map(Money::instrumentId).filter(java.util.Objects::nonNull)),
                 extraInstrumentIds.stream()).distinct().toList();
         var instruments = ids.isEmpty() ? List.<Instrument>of() : jdbc.sql("""
-                SELECT id, ticker, isin, currency FROM securities WHERE id IN (:ids) ORDER BY id
-                """).param("ids", ids).query((r,i) -> new Instrument(r.getLong(1),r.getString(2),r.getString(3),r.getString(4))).list();
+                SELECT id, ticker, isin, currency, name FROM securities WHERE id IN (:ids) ORDER BY id
+                """).param("ids", ids).query((r,i) -> new Instrument(r.getLong(1),r.getString(2),r.getString(3),r.getString(4),r.getString(5))).list();
         return new Facts(scope, instruments, events, money);
     }
 }
