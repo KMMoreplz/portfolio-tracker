@@ -120,6 +120,62 @@ public class MarketDataClient {
         }
     }
 
+    public com.mikhail.common.marketdata.BondCouponSchedule bondCoupons(String isin, LocalDate from, LocalDate through) {
+        if (isin == null || !isin.matches("[A-Z]{2}[A-Z0-9]{9}[0-9]")
+                || from == null || through == null || from.isAfter(through)) {
+            return com.mikhail.common.marketdata.BondCouponSchedule.unavailable(
+                    isin, "moex-iss", from, through, "invalid_request");
+        }
+        if (!configured) {
+            return com.mikhail.common.marketdata.BondCouponSchedule.unavailable(
+                    isin, "moex-iss", from, through, "market_data_unavailable");
+        }
+        try {
+            var value = restClient.get()
+                    .uri("/internal/bonds/{isin}/coupons?from={from}&till={through}", isin, from, through)
+                    .retrieve()
+                    .body(com.mikhail.common.marketdata.BondCouponSchedule.class);
+            if (value == null || !isin.equals(value.isin()) || !"moex-iss".equals(value.source())) {
+                return com.mikhail.common.marketdata.BondCouponSchedule.unavailable(
+                        isin, "moex-iss", from, through, "invalid_response");
+            }
+            if (com.mikhail.common.marketdata.BondCouponSchedule.STATUS_UNAVAILABLE.equals(value.status())) {
+                return com.mikhail.common.marketdata.BondCouponSchedule.unavailable(
+                        isin, "moex-iss", from, through,
+                        value.reason() == null || value.reason().isBlank() ? "moex_unavailable" : value.reason());
+            }
+            if (com.mikhail.common.marketdata.BondCouponSchedule.STATUS_NOT_FOUND.equals(value.status())) {
+                return com.mikhail.common.marketdata.BondCouponSchedule.notFound(isin, "moex-iss", from, through);
+            }
+            if ((!com.mikhail.common.marketdata.BondCouponSchedule.STATUS_AVAILABLE.equals(value.status())
+                    && !com.mikhail.common.marketdata.BondCouponSchedule.STATUS_PARTIAL.equals(value.status()))
+                    || value.coveredFrom() == null || value.coveredThrough() == null
+                    || value.coveredFrom().isAfter(from) || value.coveredThrough().isBefore(through)) {
+                return com.mikhail.common.marketdata.BondCouponSchedule.unavailable(
+                        isin, "moex-iss", from, through, "invalid_response");
+            }
+            for (var coupon : value.coupons()) {
+                if (coupon == null || !isin.equals(coupon.isin()) || coupon.couponDate() == null
+                        || coupon.couponDate().isBefore(from) || coupon.couponDate().isAfter(through)) {
+                    return com.mikhail.common.marketdata.BondCouponSchedule.unavailable(
+                            isin, "moex-iss", from, through, "invalid_response");
+                }
+                if (coupon.amountPerBond() != null && new BigDecimal(coupon.amountPerBond()).signum() < 0) {
+                    return com.mikhail.common.marketdata.BondCouponSchedule.unavailable(
+                            isin, "moex-iss", from, through, "invalid_response");
+                }
+                if (coupon.currency() != null && !coupon.currency().matches("[A-Z]{3}")) {
+                    return com.mikhail.common.marketdata.BondCouponSchedule.unavailable(
+                            isin, "moex-iss", from, through, "invalid_response");
+                }
+            }
+            return value;
+        } catch (RestClientException | NumberFormatException unavailable) {
+            return com.mikhail.common.marketdata.BondCouponSchedule.unavailable(
+                    isin, "moex-iss", from, through, "market_data_unavailable");
+        }
+    }
+
     public List<FxRate> exchangeRates(Set<LocalDate> dates, Set<Currency> currencies) {
         if (!configured || dates.isEmpty() || currencies.isEmpty()) return List.of();
         try {

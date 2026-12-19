@@ -232,7 +232,8 @@ public final class TInvestOperationsClient implements AutoCloseable {
                 boolean bond = "bond".equals(type);
                 String name = instrumentName(row.get("instrumentName"));
                 if (name == null) name = instrumentName(row.get("name"));
-                if (ref != null && name == null && (shareOrFund || bond)) names.add(ref);
+                String isin = bond ? isin(row.get("isin")) : null;
+                if (ref != null && ((name == null && (shareOrFund || bond)) || (bond && isin == null))) names.add(ref);
                 boolean longPosition = quantity != null && new BigDecimal(quantity).signum() >= 0;
                 String price = shareOrFund || bond ? positivePrice(row.get("currentPrice")) : null;
                 String nkd = bond ? rub(row.get("currentNkd")) : null;
@@ -249,7 +250,7 @@ public final class TInvestOperationsClient implements AutoCloseable {
                         || (shareOrFund || bond) && nonRubMoney(row.get("currentPrice"))
                         || bond && nonRubMoney(row.get("currentNkd"));
                 partial |= !currency && value == null;
-                positions.add(new BrokerPortfolio.Position(id, ticker, type, quantity, price, nkd, value, name));
+                positions.add(new BrokerPortfolio.Position(id, ticker, type, quantity, price, nkd, value, name, isin));
             }
         }
         allocationIncomplete |= nonZeroOrInvalid(response.get("totalAmountFutures")) || nonZeroOrInvalid(response.get("totalAmountOptions"))
@@ -274,7 +275,8 @@ public final class TInvestOperationsClient implements AutoCloseable {
             boolean currency = "currency".equals(position.instrumentType());
             var item = ref == null ? null : (currency ? currencyMetadata : displayMetadata).get(ref);
             currencyUnconfirmed |= currency && (item == null || !item.rubCurrency());
-            if (item != null) positions.set(i, position.withMetadata(item.ticker(), item.name()));
+            if (item != null) positions.set(i, position.withMetadata(item.ticker(), item.name(),
+                    "bond".equals(position.instrumentType()) ? item.isin() : null));
         }
         allocationIncomplete |= currencyUnconfirmed;
         // The aggregate value of currencies is not a RUB cash balance. Only use the separate money field.
@@ -348,7 +350,7 @@ public final class TInvestOperationsClient implements AutoCloseable {
     }
 
     private record InstrumentRef(String id, boolean figi, boolean currency) {}
-    private record Metadata(String ticker, String name, boolean rubCurrency) {}
+    private record Metadata(String ticker, String name, String isin, boolean rubCurrency) {}
 
     /** Metadata is best-effort: match FIGI/UID; the quote currency does not identify a currency asset. */
     private java.util.Map<InstrumentRef, Metadata> lookupMetadata(List<InstrumentRef> refs, Semaphore slots, String token, long budget) {
@@ -363,6 +365,7 @@ public final class TInvestOperationsClient implements AutoCloseable {
                 var instrument = response.path("instrument");
                 if (response.has("code") || response.has("error") || !isText(instrument.get(ref.figi() ? "figi" : "uid"), ref.id())) return null;
                 return new Metadata(sourceLabel(instrument.get("ticker")), instrumentName(instrument.get("name")),
+                        isin(instrument.get("isin")),
                         ref.currency() && "rub".equalsIgnoreCase(instrument.path("isoCurrencyName").asText("")));
             } catch (ReadFailure unavailable) {
                 return null;
@@ -392,6 +395,10 @@ public final class TInvestOperationsClient implements AutoCloseable {
         if (field == null || !field.isString()) return null;
         String name = field.asText().strip();
         return name.isEmpty() || name.length() > 256 || name.codePoints().anyMatch(Character::isISOControl) ? null : name;
+    }
+
+    private static String isin(JsonNode field) {
+        return field != null && field.isString() && field.asText().matches("[A-Z]{2}[A-Z0-9]{9}[0-9]") ? field.asText() : null;
     }
 
     private static String sourceLabel(JsonNode field) {

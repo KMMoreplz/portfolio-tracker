@@ -35,19 +35,31 @@ public record BrokerPortfolio(String receivedAt, List<Position> positions,
     }
 
     public record Position(String instrumentId, String ticker, String instrumentType, String quantity,
-                           String unitPriceRub, String accruedInterestRub, String valueRub, String instrumentName) {
+                           String unitPriceRub, String accruedInterestRub, String valueRub, String instrumentName,
+                           String isin) {
+        public Position(String instrumentId, String ticker, String instrumentType, String quantity,
+                        String unitPriceRub, String accruedInterestRub, String valueRub, String instrumentName) {
+            this(instrumentId, ticker, instrumentType, quantity, unitPriceRub, accruedInterestRub, valueRub,
+                    instrumentName, null);
+        }
+
         public Position(String instrumentId, String ticker, String instrumentType, String quantity,
                         String unitPriceRub, String accruedInterestRub, String valueRub) {
-            this(instrumentId, ticker, instrumentType, quantity, unitPriceRub, accruedInterestRub, valueRub, null);
+            this(instrumentId, ticker, instrumentType, quantity, unitPriceRub, accruedInterestRub, valueRub, null, null);
         }
 
         public Position(String instrumentId, String ticker, String instrumentType, String quantity) {
-            this(instrumentId, ticker, instrumentType, quantity, null, null, null);
+            this(instrumentId, ticker, instrumentType, quantity, null, null, null, null, null);
         }
 
         public Position withMetadata(String resolvedTicker, String resolvedName) {
+            return withMetadata(resolvedTicker, resolvedName, null);
+        }
+
+        public Position withMetadata(String resolvedTicker, String resolvedName, String resolvedIsin) {
             return new Position(instrumentId, ticker == null ? resolvedTicker : ticker, instrumentType, quantity,
-                    unitPriceRub, accruedInterestRub, valueRub, instrumentName == null ? resolvedName : instrumentName);
+                    unitPriceRub, accruedInterestRub, valueRub, instrumentName == null ? resolvedName : instrumentName,
+                    isin == null ? resolvedIsin : isin);
         }
     }
 }
