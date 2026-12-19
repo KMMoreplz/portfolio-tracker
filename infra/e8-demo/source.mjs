@@ -128,6 +128,28 @@ function market(res, path, query) {
       ...table('history.cursor', ['INDEX', 'TOTAL', 'PAGESIZE'], [[start, all.length, 100]]),
     })
   }
+  const bondization = /^\/iss\/statistics\/engines\/stock\/markets\/bonds\/bondization\/(RU000A1038V6|RU000A1048A1)\.json$/.exec(path)
+  if (bondization) {
+    const isin = bondization[1]
+    const allRows = isin === 'RU000A1038V6'
+      ? [
+        [isin, '2026-12-05', 42.5, 42.5, 8.5, 'SUR'],
+        [isin, '2026-12-25', 42.5, 42.5, 8.5, 'SUR'],
+        [isin, '2026-12-25', 42.5, 42.5, 8.5, 'RUB'],
+        [isin, '2027-01-20', 42.5, 42.5, 8.5, 'SUR'],
+      ]
+      : [[isin, '2026-12-28', null, null, null, 'SUR']]
+    const from = query.get('from') || '0000-01-01'
+    const till = query.get('till') || '9999-12-31'
+    const filtered = allRows.filter(row => row[1] >= from && row[1] <= till)
+    const start = Number(query.get('start') || 0)
+    const limit = Number(query.get('limit') || 100)
+    const page = filtered.slice(start, start + limit)
+    return json(res, 200, {
+      ...table('coupons', ['isin', 'coupondate', 'value', 'value_rub', 'valueprc', 'faceunit'], page),
+      ...table('coupons.cursor', ['INDEX', 'TOTAL', 'PAGESIZE'], [[start, filtered.length, limit]]),
+    })
+  }
   return status(res, 404)
 }
 
@@ -168,6 +190,19 @@ if (process.argv[2] === 'broker') {
         if (mode === 'empty') return json(res, 200, { accountId: account })
         if (mode === 'slow') await new Promise(resolve => setTimeout(resolve, 750))
         const money = (units, nano = 0) => ({ currency: 'rub', units: String(units), nano })
+        if (mode === 'coupons') {
+          return json(res, 200, {
+            accountId: account,
+            positions: [
+              { figi: 'E8FIXTURE002', ticker: 'E8OFZ', instrumentName: 'ОФЗ E8 выпуск 1', instrumentType: 'bond',
+                quantity: { units: '10' }, currentPrice: money(1000), currentNkd: money(10) },
+              { figi: 'E8FIXTURE005', ticker: 'E8FLOAT', instrumentName: 'Флоатер E8', instrumentType: 'bond',
+                quantity: { units: '5' }, currentPrice: money(990), currentNkd: money(0) },
+            ],
+            totalAmountBonds: money(15050),
+            totalAmountPortfolio: money(20050),
+          })
+        }
         if (mode.startsWith('bonds-currency-')) {
           const large = /^bonds-currency-(first|last)/.test(mode)
           const positions = Array.from({ length: large ? 20 : 1 }, (_, i) => ({
@@ -221,6 +256,7 @@ if (process.argv[2] === 'broker') {
         let mode = ''
         try { mode = readFileSync('/tmp/e8-portfolio-mode', 'utf8') } catch { /* default fixture */ }
         if (args.accountId === account && mode === 'bonds-cash-unavailable') return status(res, 503)
+        if (args.accountId === account && mode === 'coupons') return json(res, 200, { money: [{ currency: 'rub', units: '5000', nano: 0 }], blocked: [], limitsLoadingInProgress: false })
         if (args.accountId === account && mode.startsWith('bonds-')) return json(res, 200, { money: [{ currency: 'RUB', units: '10000' }] })
         if (args.accountId === otherAccount && mode === 'analytics') return json(res, 200, {
           money: [{ currency: 'rub', units: '38338', nano: 0 }], blocked: [], limitsLoadingInProgress: false })
@@ -236,6 +272,14 @@ if (process.argv[2] === 'broker') {
       }
       if (req.url === '/rest/tinkoff.public.invest.api.contract.v1.InstrumentsService/GetInstrumentBy'
           && args.idType === 'INSTRUMENT_ID_TYPE_FIGI') {
+        let mode = ''
+        try { mode = readFileSync('/tmp/e8-portfolio-mode', 'utf8') } catch { /* default fixture */ }
+        if (mode === 'coupons' && args.id === 'E8FIXTURE002') return json(res, 200, {
+          instrument: { figi: 'E8FIXTURE002', ticker: 'E8OFZ', name: 'ОФЗ E8 выпуск 1', isin: 'RU000A1038V6' },
+        })
+        if (mode === 'coupons' && args.id === 'E8FIXTURE005') return json(res, 200, {
+          instrument: { figi: 'E8FIXTURE005', ticker: 'E8FLOAT', name: 'Флоатер E8', isin: 'RU000A1048A1' },
+        })
         if (/^E8ORDER[0-9]+$/.test(args.id)) return json(res, 200, {
           instrument: { figi: args.id, ticker: args.id, name: `Облигация ${args.id}` },
         })
@@ -250,6 +294,13 @@ if (process.argv[2] === 'broker') {
       if (req.url === brokerPrefix + 'GetSandboxOperationsByCursor' && args.accountId === account) {
         let mode = ''
         try { mode = readFileSync('/tmp/e8-portfolio-mode', 'utf8') } catch { /* default fixture */ }
+        if (mode === 'coupons') {
+          return json(res, 200, { hasNext: false, items: [
+            { id: 'e8-coupon-fact-1', date: '2026-12-05T10:00:00Z', ticker: 'E8OFZ', figi: 'E8FIXTURE002',
+              instrumentName: 'ОФЗ E8 выпуск 1', type: 'OPERATION_TYPE_COUPON', state: 'OPERATION_STATE_EXECUTED',
+              payment: { currency: 'rub', units: '25', nano: 0 } },
+          ] })
+        }
         if (mode === 'payment-journal') {
           const payouts = [
             ['first', '2026-01-30T21:15:00Z', 11], ['second', '2026-01-30T22:30:00Z', 12],

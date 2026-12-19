@@ -232,6 +232,41 @@ class TInvestOperationsClientTest {
     }
 
     @Test
+    void bondIsinIsExtractedOnlyFromExactMatchingInstrumentMetadata() {
+        String portfolioReply = """
+                {"accountId":"fixture-account","positions":[
+                  {"figi":"BOND001","ticker":"OFZ1","instrumentType":"bond","instrumentName":"ОФЗ 1",
+                   "quantity":{"units":"10"},"currentPrice":{"currency":"rub","units":"1000"},"currentNkd":{"currency":"rub","units":"0"}},
+                  {"figi":"BOND002","ticker":"OFZ2","instrumentType":"bond","instrumentName":"ОФЗ 2",
+                   "quantity":{"units":"5"},"currentPrice":{"currency":"rub","units":"1000"},"currentNkd":{"currency":"rub","units":"0"}}
+                ]}
+                """;
+        routedReplies = req -> {
+            if (req.path().endsWith("/GetPortfolio")) {
+                return ok(portfolioReply);
+            }
+            if (req.path().endsWith("/GetInstrumentBy")) {
+                String id = req.body().path("id").asText();
+                if ("BOND001".equals(id)) {
+                    return ok("{\"instrument\":{\"figi\":\"BOND001\",\"ticker\":\"OFZ1\",\"name\":\"ОФЗ 1\",\"isin\":\"RU000A1038V6\"}}");
+                }
+                if ("BOND002".equals(id)) {
+                    return ok("{\"instrument\":{\"figi\":\"OTHER\",\"ticker\":\"OFZ2\",\"name\":\"ОФЗ 2\",\"isin\":\"RU000A1048A1\"}}");
+                }
+            }
+            if (req.path().endsWith("/GetPositions")) {
+                return ok("{\"money\":[{\"currency\":\"rub\",\"units\":\"0\"}]}");
+            }
+            return ok("{}");
+        };
+        try (var client = new TInvestOperationsClient(endpoint("PRODUCTION", base, Duration.ofSeconds(2)))) {
+            var positions = client.readPortfolio("fixture-account", TOKEN, () -> {}).positions();
+            assertEquals("RU000A1038V6", positions.get(0).isin());
+            assertNull(positions.get(1).isin(), "Mismatched FIGI must never assign an ISIN");
+        }
+    }
+
+    @Test
     void normalizesOptionalSnapshotFieldsWithoutDroppingOtherPositionsOrInventingAmounts() {
         script.add(ok("""
                 {"accountId":"fixture-account","totalAmountShares":{"currency":"rub","units":"100"},
@@ -303,6 +338,9 @@ class TInvestOperationsClientTest {
         script.add(ok("""
                 {"instrument":{"figi":"%s","ticker":"CASH","currency":"rub","isoCurrencyName":"%s"}}
                 """.formatted("wrong-id".equals(iso) ? "FOREIGN" : "FIXTURE-CURRENCY", "wrong-id".equals(iso) ? "RUB" : iso)));
+        script.add(ok("""
+                {"instrument":{"figi":"FIXTURE002","ticker":"BOND","name":"Bond","isin":"RU000A1038V6"}}
+                """));
         script.add(ok("""
                 {"money":[{"currency":"rub","units":"42"}]}
                 """));
