@@ -262,6 +262,8 @@ class BrokerAcquisitionIntegrationTest {
             assertCalendarTotal(calendar,"OPERATION_TYPE_DIVIDEND","RUB",new java.math.BigDecimal("10.25").multiply(java.math.BigDecimal.valueOf(42)));
             assertCalendarTotal(calendar,"OPERATION_TYPE_COUPON","RUB",new java.math.BigDecimal("20.50").multiply(java.math.BigDecimal.valueOf(79)));
             assertCalendarTotal(calendar,"OPERATION_TYPE_DIVIDEND_TAX","RUB",new java.math.BigDecimal("-1.33").multiply(java.math.BigDecimal.valueOf(42)));
+            assertAllHistoryTaxTotal(calendar,"RUB",new java.math.BigDecimal("-1.33").multiply(java.math.BigDecimal.valueOf(42)));
+            assertEquals(1,calendar.allHistoryTaxTotals().size());
             assertEquals(effects,portfolioAdmin.sql("SELECT count(*) FROM ledger_operation").query(Long.class).single());
 
             var mvc=org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
@@ -297,7 +299,10 @@ class BrokerAcquisitionIntegrationTest {
                 mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(base).param("month","2026-12"))
                         .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
                         .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.payments.length()").value(121))
-                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.taxes.length()").value(42));
+                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.taxes.length()").value(42))
+                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.allHistoryTaxTotals.length()").value(1))
+                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.allHistoryTaxTotals[0].currency").value("RUB"))
+                        .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.allHistoryTaxTotals[0].amount").value("-55.86"));
                 mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(base)
                                 .param("type","OPERATION_TYPE_DIVIDEND").param("from","2026-12-15").param("to","2026-12-15"))
                         .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
@@ -328,6 +333,136 @@ class BrokerAcquisitionIntegrationTest {
         var actual=calendar.totals().stream().filter(t -> t.type().equals(type) && t.currency().equals(currency))
                 .findFirst().orElseThrow();
         assertEquals(0,expected.compareTo(new java.math.BigDecimal(actual.amount())));
+    }
+
+    private static void assertAllHistoryTaxTotal(BrokerImportInbox.SourceCalendar calendar,String currency,
+                                                 java.math.BigDecimal expected) {
+        var actual=calendar.allHistoryTaxTotals().stream()
+                .filter(t -> t.type().equals("OPERATION_TYPE_DIVIDEND_TAX") && t.currency().equals(currency))
+                .findFirst().orElseThrow();
+        assertEquals(0,expected.compareTo(new java.math.BigDecimal(actual.amount())));
+    }
+
+    @Test void sourceCalendarSeparatesMonthlyAndAllHistoryDividendTaxesByCurrencyAndSource() throws Exception {
+        try (var x=new Fixture(true)) {
+            var beforeImport=x.connections().sourceCalendar(x.owner,x.account,java.time.YearMonth.of(2026,12));
+            assertNotNull(beforeImport);
+            assertNull(beforeImport.lastSynchronization());
+            assertTrue(beforeImport.allHistoryTaxTotals().isEmpty());
+            assertTrue(beforeImport.totals().isEmpty());
+
+            var query=new BrokerAcquisition.Query(Instant.parse("2026-10-01T00:00:00Z"),
+                    Instant.parse("2026-12-31T23:59:59Z"),100,null,null,null,false,false,false);
+            var response=JSON.createObjectNode();
+            response.put("hasNext",false);
+            var items=response.putArray("items");
+            addTaxItem(items,"tax-nov-rub-1","c1","2026-11-10T10:00:00Z","OPERATION_STATE_EXECUTED","rub",-12,-500_000_000);
+            addTaxItem(items,"tax-nov-usd-1","c1","2026-11-12T10:00:00Z","OPERATION_STATE_EXECUTED","usd",-2,-250_000_000);
+            addTaxItem(items,"tax-dec-rub-1","c1","2026-12-05T10:00:00Z","OPERATION_STATE_EXECUTED","rub",-30,-100_000_000);
+            // Exact same economic fact with a different cursor must not double-count.
+            addTaxItem(items,"tax-dec-rub-1","c2","2026-12-05T10:00:00Z","OPERATION_STATE_EXECUTED","rub",-30,-100_000_000);
+            // Canceled tax must not be counted in either monthly or all-history totals.
+            addTaxItem(items,"tax-dec-rub-canceled","c1","2026-12-06T10:00:00Z","OPERATION_STATE_CANCELED","rub",-99,0);
+            // Dividend in December must not be reduced by tax.
+            var div=items.addObject().put("id","div-dec-rub").put("cursor","c1").put("type","OPERATION_TYPE_DIVIDEND")
+                    .put("state","OPERATION_STATE_EXECUTED").put("date","2026-12-05T09:00:00Z").put("ticker","DIV");
+            div.putObject("payment").put("currency","rub").put("units","100").put("nano",0);
+            var payload=JSON.writeValueAsString(response);
+            x.source.set((body,n) -> Reply.ok(payload));
+
+            var started=x.connections().requestOwnerImport(x.owner,x.account,query);
+            assertNotNull(started); x.run=started.runId();
+            x.connections().advanceOwnerImport(x.owner,x.account,x.run);
+            x.exchangeKafka(false);
+            BrokerConnections.ImportView done=null;
+            for (int attempt=0;attempt<40;attempt++) {
+                done=x.connections().advanceOwnerImport(x.owner,x.account,x.run);
+                if (!"running".equals(done.status())) break;
+                Thread.sleep(done.retryable()?1100:20);
+            }
+            assertNotNull(done); assertEquals("success",done.status());
+
+            // Insert a tax row under another source_ref for the same account; it must not leak.
+            var foreignNode=JSON.createObjectNode()
+                    .put("id","tax-other-source").put("type","OPERATION_TYPE_DIVIDEND_TAX")
+                    .put("state","OPERATION_STATE_EXECUTED").put("date","2026-12-10T10:00:00Z");
+            foreignNode.putObject("payment").put("currency","rub").put("units","-500").put("nano",0);
+            byte[] foreignSourceBytes=JSON.writeValueAsBytes(foreignNode);
+            String foreignDigest=java.util.HexFormat.of().formatHex(
+                    java.security.MessageDigest.getInstance("SHA-256").digest(foreignSourceBytes));
+            portfolioAdmin.sql("""
+                    INSERT INTO broker_source_observation(id,account_id,environment,source_ref,evidence_digest,first_run,payload)
+                    VALUES (:id,:account,'SANDBOX','different-source-ref',:digest,:run,:payload)
+                    """).param("id",UUID.randomUUID()).param("account",x.account).param("digest",foreignDigest)
+                    .param("run",x.run).param("payload",foreignSourceBytes).update();
+
+            // Insert a tax row on another account belonging to the same owner; it must not leak.
+            try (var other=new Fixture(true)) {
+                var otherNode=JSON.createObjectNode()
+                        .put("id","tax-other-account").put("type","OPERATION_TYPE_DIVIDEND_TAX")
+                        .put("state","OPERATION_STATE_EXECUTED").put("date","2026-12-10T10:00:00Z");
+                otherNode.putObject("payment").put("currency","usd").put("units","-777").put("nano",0);
+                byte[] otherAccountBytes=JSON.writeValueAsBytes(otherNode);
+                String otherDigest=java.util.HexFormat.of().formatHex(
+                        java.security.MessageDigest.getInstance("SHA-256").digest(otherAccountBytes));
+                var otherStart=other.connections().requestOwnerImport(other.owner,other.account,query);
+                assertNotNull(otherStart);
+                portfolioAdmin.sql("""
+                        INSERT INTO broker_source_observation(id,account_id,environment,source_ref,evidence_digest,first_run,payload)
+                        VALUES (:id,:account,'SANDBOX',:ref,:digest,:run,:payload)
+                        """).param("id",UUID.randomUUID()).param("account",other.account).param("ref",EXT)
+                        .param("digest",otherDigest).param("run",otherStart.runId()).param("payload",otherAccountBytes).update();
+
+                var dec=x.connections().sourceCalendar(x.owner,x.account,java.time.YearMonth.of(2026,12));
+                var nov=x.connections().sourceCalendar(x.owner,x.account,java.time.YearMonth.of(2026,11));
+                var oct=x.connections().sourceCalendar(x.owner,x.account,java.time.YearMonth.of(2026,10));
+
+                assertCalendarTotal(dec,"OPERATION_TYPE_DIVIDEND","RUB",new java.math.BigDecimal("100"));
+                assertCalendarTotal(dec,"OPERATION_TYPE_DIVIDEND_TAX","RUB",new java.math.BigDecimal("-30.1"));
+                assertTrue(dec.totals().stream().noneMatch(t -> "OPERATION_TYPE_DIVIDEND_TAX".equals(t.type()) && "USD".equals(t.currency())));
+                assertEquals(2,dec.allHistoryTaxTotals().size());
+                assertAllHistoryTaxTotal(dec,"RUB",new java.math.BigDecimal("-42.6"));
+                assertAllHistoryTaxTotal(dec,"USD",new java.math.BigDecimal("-2.25"));
+
+                assertCalendarTotal(nov,"OPERATION_TYPE_DIVIDEND_TAX","RUB",new java.math.BigDecimal("-12.5"));
+                assertCalendarTotal(nov,"OPERATION_TYPE_DIVIDEND_TAX","USD",new java.math.BigDecimal("-2.25"));
+                assertEquals(dec.allHistoryTaxTotals(),nov.allHistoryTaxTotals());
+
+                assertTrue(oct.totals().isEmpty());
+                assertEquals(dec.allHistoryTaxTotals(),oct.allHistoryTaxTotals());
+
+                var mvc=org.springframework.test.web.servlet.setup.MockMvcBuilders.standaloneSetup(
+                        new BrokerConnectionsController(new org.springframework.beans.factory.support.StaticListableBeanFactory(
+                                Map.of("connections",x.connections())).getBeanProvider(BrokerConnections.class)))
+                        .setCustomArgumentResolvers(new org.springframework.security.web.method.annotation.AuthenticationPrincipalArgumentResolver()).build();
+                var security=org.springframework.security.core.context.SecurityContextHolder.getContext();
+                try {
+                    security.setAuthentication(new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
+                            new com.mikhail.portfolio.security.SessionUser(x.owner,"fixture@invalid","unused"),null,List.of()));
+                    String base="/api/broker-connections/"+x.account+"/history";
+                    mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(base)
+                                    .param("calendar","true").param("month","2026-10"))
+                            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.totals.length()").value(0))
+                            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.allHistoryTaxTotals.length()").value(2))
+                            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.allHistoryTaxTotals[0].currency").value("RUB"))
+                            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.allHistoryTaxTotals[0].amount").value("-42.6"))
+                            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.allHistoryTaxTotals[1].currency").value("USD"))
+                            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath("$.allHistoryTaxTotals[1].amount").value("-2.25"));
+                    security.setAuthentication(new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
+                            new com.mikhail.portfolio.security.SessionUser(other.owner,"other@invalid","unused"),null,List.of()));
+                    assertEquals(404,mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get(base)
+                            .param("calendar","true").param("month","2026-12")).andReturn().getResponse().getStatus());
+                } finally { org.springframework.security.core.context.SecurityContextHolder.clearContext(); }
+            }
+        }
+    }
+
+    private static void addTaxItem(tools.jackson.databind.node.ArrayNode items,String id,String cursor,String date,
+                                   String state,String currency,long units,int nano) {
+        var item=items.addObject().put("id",id).put("cursor",cursor).put("type","OPERATION_TYPE_DIVIDEND_TAX")
+                .put("state",state).put("date",date).put("ticker","DIV").put("instrumentName","Synthetic dividend share");
+        item.putObject("payment").put("currency",currency).put("units",Long.toString(units)).put("nano",nano);
     }
 
     private static String syntheticHistoryPage(int page) {

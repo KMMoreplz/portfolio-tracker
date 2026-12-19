@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { useLocation, useNavigate, useParams } from 'react-router-dom'
 import {
   CartesianGrid,
   Line,
@@ -13,6 +13,7 @@ import { request } from '../api/client'
 import { formatDate, formatDateTime, formatMoney } from '../api/format'
 import type { Dividends, NewsItem, Quote, QuoteCandle } from '../api/types'
 import ErrorBanner from '../components/ErrorBanner'
+import { useSelectedLedger } from '../SelectedLedger'
 import LedgerAnalyticsPanel from './LedgerAnalyticsPanel'
 
 function historyWithGaps(candles: QuoteCandle[]) {
@@ -32,6 +33,20 @@ function historyWithGaps(candles: QuoteCandle[]) {
 /** Страница бумаги: котировка, история, дивиденды и новости по тикеру. */
 export default function SecurityPage() {
   const { ticker = '' } = useParams()
+  const navigate = useNavigate()
+  const location = useLocation()
+  const { selected } = useSelectedLedger()
+  const returnState = location.state as {
+    from?: string
+    brokerReturnAccount?: string
+    brokerPositionType?: string | null
+  } | null
+  const positionType = returnState?.brokerPositionType ?? null
+  const goBack = () => {
+    const canPop = Boolean(returnState?.from && (!returnState.brokerReturnAccount || returnState.brokerReturnAccount === selected))
+    if (canPop) navigate(-1)
+    else navigate(selected ? `/?accountId=${encodeURIComponent(selected)}` : '/')
+  }
 
   const [quote, setQuote] = useState<Quote | null>(null)
   const [quoteError, setQuoteError] = useState<string | null>(null)
@@ -56,10 +71,11 @@ export default function SecurityPage() {
     setNewsError(null)
 
     const encoded = encodeURIComponent(ticker)
+    const skipDividends = positionType === 'bond'
     Promise.allSettled([
       request<Quote>(`/quotes/${encoded}`, { market: true }),
       request<QuoteCandle[]>(`/quotes/${encoded}/history`, { market: true }),
-      request<Dividends>(`/dividends/${encoded}`, { market: true }),
+      skipDividends ? Promise.resolve(null) : request<Dividends>(`/dividends/${encoded}`, { market: true }),
       request<NewsItem[]>(`/news?tickers=${encoded}`, { market: true }),
     ]).then(([quoteResult, candlesResult, dividendsResult, newsResult]) => {
       if (cancelled) return
@@ -76,10 +92,12 @@ export default function SecurityPage() {
         setCandlesError(messageOf(candlesResult.reason, 'История котировок недоступна'))
       }
 
-      if (dividendsResult.status === 'fulfilled') {
-        setDividends(dividendsResult.value)
-      } else {
-        setDividendsError(messageOf(dividendsResult.reason, 'Дивиденды не найдены'))
+      if (!skipDividends) {
+        if (dividendsResult.status === 'fulfilled') {
+          setDividends(dividendsResult.value)
+        } else {
+          setDividendsError(messageOf(dividendsResult.reason, 'Дивиденды не найдены'))
+        }
       }
 
       if (newsResult.status === 'fulfilled') {
@@ -94,17 +112,19 @@ export default function SecurityPage() {
     return () => {
       cancelled = true
     }
-  }, [ticker])
+  }, [ticker, positionType])
 
   const chartPoints = candles.length > 0 ? historyWithGaps(candles) : []
+  const isBond = positionType === 'bond' || candles.some(candle => candle.observedAt != null)
+  const isFund = !isBond && positionType === 'etf'
 
   return (
     <section className="page">
       <div className="page-header">
         <h1 className="page-title">{ticker}</h1>
-        <Link to="/" className="btn btn-ghost">
+        <button type="button" className="btn btn-ghost" onClick={goBack}>
           ← К дашборду
-        </Link>
+        </button>
       </div>
 
       <LedgerAnalyticsPanel view="security" ticker={ticker} />
@@ -113,8 +133,8 @@ export default function SecurityPage() {
       {!loading && (
         <>
           <div className="card">
-            <h2 className="card-title">Котировка</h2>
-            {quoteError && <ErrorBanner message={quoteError} />}
+            <h2 className="card-title">{isBond ? 'Оценка облигации' : 'Рыночная котировка за 1 шт.'}</h2>
+            <p className="muted small">Цена одной бумаги на рынке; не является стоимостью позиции в счёте.</p>
             {quote && (
               <div className="quote-row">
                 <div className="quote-price">
@@ -126,7 +146,11 @@ export default function SecurityPage() {
                 </div>
               </div>
             )}
-            {!quote && !quoteError && <p className="muted">Котировка не получена.</p>}
+            {!quote && isBond && (
+              <p className="muted">Оперативная котировка облигации с датированным НКД отдельно не запрашивается; ниже показана история дневных оценок с НКД, а текущая цена и НКД видны в таблице состава.</p>
+            )}
+            {!quote && !isBond && quoteError && <ErrorBanner message={quoteError} />}
+            {!quote && !isBond && !quoteError && <p className="muted">Котировка не получена.</p>}
           </div>
 
           <div className="card">
@@ -155,8 +179,13 @@ export default function SecurityPage() {
 
           <div className="two-columns">
             <div className="card">
-              <h2 className="card-title">Дивиденды</h2>
-              {dividendsError && <ErrorBanner message={dividendsError} />}
+              <h2 className="card-title">{isBond ? 'Купоны' : 'Дивиденды'}</h2>
+              {isBond ? (
+                <p className="muted">У облигаций выплачиваются купоны, а не дивиденды. Ожидаемые и фактические купоны доступны в разделе «Календарь выплат».</p>
+              ) : <>
+              {dividendsError && (isFund
+                ? <p className="muted">Для фондов дивиденды могут не начисляться; источник выплат не вернул данных.</p>
+                : <ErrorBanner message={dividendsError} />)}
               {dividends && (
                 <>
                   <h3 className="card-subtitle">Предстоящие выплаты</h3>
@@ -216,6 +245,7 @@ export default function SecurityPage() {
                   )}
                 </>
               )}
+              </>}
             </div>
 
             <div className="card">

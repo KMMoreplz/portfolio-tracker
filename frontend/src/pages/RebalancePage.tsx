@@ -3,7 +3,6 @@ import { Link } from 'react-router-dom'
 import { ApiError, request } from '../api/client'
 import { onBrokerConnectionsChanged } from '../api/brokerConnections'
 import { moscowDateTimeText } from '../api/decimal'
-import AccountSelector from '../components/AccountSelector'
 import { useSelectedLedger } from '../SelectedLedger'
 import {
   assetClassLabel,
@@ -203,7 +202,6 @@ export default function RebalancePage() {
           </p>
         </div>
       </div>
-      <AccountSelector />
 
       {accountsError && (
         <div className="error-banner" role="alert">

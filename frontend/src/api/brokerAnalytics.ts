@@ -257,3 +257,101 @@ export function brokerClassLabel(assetClass: string): string {
     default: return 'Неизвестный класс'
   }
 }
+
+const LINKABLE_INSTRUMENT_TYPES = new Set(['share', 'bond', 'etf'])
+const VALID_SECURITY_TICKER = /^[A-Z0-9][A-Z0-9._-]{0,31}$/i
+const FIGI_PATTERN = /^BBG[0-9A-Z]{9}$/i
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/** Ссылка на страницу бумаги разрешена для акций, облигаций и фондов с подтверждённым тикером (не FIGI/UID). */
+export function brokerPositionSecurityPath(position: {
+  instrumentType: string | null
+  ticker: string | null
+  instrumentId: string | null
+}): string | null {
+  if (!position.instrumentType || !LINKABLE_INSTRUMENT_TYPES.has(position.instrumentType)) return null
+  const ticker = position.ticker?.trim()
+  if (!ticker || !VALID_SECURITY_TICKER.test(ticker)) return null
+  if (position.instrumentId && ticker.toUpperCase() === position.instrumentId.trim().toUpperCase()) return null
+  if (FIGI_PATTERN.test(ticker) || UUID_PATTERN.test(ticker)) return null
+  return `/security/${encodeURIComponent(ticker)}`
+}
+
+export function brokerShortReason(reason: string | null | undefined): string {
+  if (!reason) return ''
+  const shortMap: Record<string, string> = {
+    no_history: 'Нет сохранённой истории',
+    unconfirmed_start: 'Начальный остаток не подтверждён',
+    before_history_start: 'Дата раньше начала истории',
+    missing_close: 'Нет цены закрытия на дату',
+    market_data_unavailable: 'Рыночные данные недоступны',
+    instrument_metadata_unavailable: 'Выпуск не подтверждён',
+    instrument_identity_mismatch: 'Конфликт идентификатора выпуска',
+    instrument_unresolved: 'Выпуск не сопоставлен',
+    missing_fx: 'Нет курса валюты на дату',
+    position_conflict: 'Недостаточно истории позиций',
+    unconfirmed_start_value: 'Начальная оценка не подтверждена',
+    unconfirmed_end: 'Текущая оценка не подтверждена',
+    nonpositive_base: 'База доходности неположительна',
+    no_previous_valuation: 'Нет предыдущей оценки',
+    source_unavailable: 'Источник недоступен',
+    broker_connection_unavailable: 'Подключение недоступно',
+    broker_snapshot_unavailable: 'Снимок брокера недоступен',
+  }
+  const normalized = reason.startsWith('portfolio:') ? reason.slice('portfolio:'.length) : reason
+  return shortMap[normalized] ?? brokerReasonLabel(reason)
+}
+
+export function brokerResultStatus(result: BrokerResult) {
+  const profitAvailable = result.profitRub != null && result.profitRub !== ''
+  const dayAvailable = result.dayChangeRub != null && result.dayChangeRub !== ''
+  const profitReason = result.reason ? brokerShortReason(result.reason) : 'Нет подтверждённой оценки для расчёта'
+  return {
+    profitAvailable,
+    profitText: profitAvailable ? brokerMoney(result.profitRub) : 'Не рассчитано',
+    profitDetail: profitAvailable
+      ? [
+          result.profitPercent != null && result.profitPercent !== '' ? brokerPercent(result.profitPercent) : null,
+          (result.profitPercent == null || result.profitPercent === '') && result.reason ? brokerShortReason(result.reason) : null,
+        ].filter(Boolean).join(' · ')
+      : profitReason,
+    dayAvailable,
+    dayText: dayAvailable ? brokerMoney(result.dayChangeRub) : 'Не рассчитано',
+    // When backend shares one reason across profit and day change, keep the day-change note neutral.
+    dayDetail: dayAvailable
+      ? [
+          result.dayChangePercent != null && result.dayChangePercent !== '' ? brokerPercent(result.dayChangePercent) : null,
+          result.dayBasisDate ? `база ${result.dayBasisDate}` : null,
+        ].filter(Boolean).join(' · ')
+      : (result.dayBasisDate ? `база ${result.dayBasisDate}` : 'Нет подтверждённой оценки для расчёта'),
+    methodHint: result.method,
+  }
+}
+
+function normalizedReasonCode(reason: string | null | undefined): string | null {
+  if (!reason) return null
+  return reason.startsWith('portfolio:') ? reason.slice('portfolio:'.length) : reason
+}
+
+export function brokerYieldSummary(xirr: BrokerXirr, benchmark: BrokerBenchmark, hasComparison: boolean) {
+  const xirrMissing = xirr.annualRate == null || xirr.annualRate === ''
+  const benchmarkMissing = benchmark.indexAnnualRate == null || benchmark.indexAnnualRate === ''
+  const xirrCode = normalizedReasonCode(xirr.reason)
+  const benchmarkCode = normalizedReasonCode(benchmark.reason)
+
+  if (xirrMissing && benchmarkMissing && !hasComparison && xirrCode && benchmarkCode && xirrCode === benchmarkCode) {
+    return {
+      sharedReason: brokerReasonLabel(xirrCode),
+      xirrNote: '',
+      benchmarkNote: '',
+      chartNote: '',
+    }
+  }
+
+  return {
+    sharedReason: '',
+    xirrNote: xirr.reason ? brokerReasonLabel(xirr.reason) : '',
+    benchmarkNote: benchmark.reason ? brokerReasonLabel(benchmark.reason) : '',
+    chartNote: !hasComparison ? (benchmark.reason ? 'График сравнения не построен.' : 'Недостаточно данных для графика сравнения.') : '',
+  }
+}

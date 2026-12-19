@@ -2,12 +2,12 @@ import { useEffect, useRef, useState } from 'react'
 import {
   Bar, BarChart, CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from 'recharts'
-import { request } from '../api/client'
+import { ApiError, request } from '../api/client'
 import { moscowDateTimeText } from '../api/decimal'
 import {
   BROKER_PERIODS, brokerAnalyticsQuery, brokerAnnualRate, brokerChartPoints, brokerClassLabel,
   brokerComparisonPoints, brokerMoney, brokerPercent, brokerPercentagePoints, brokerPeriodLabel,
-  brokerReasonLabel, type BrokerAnalytics, type BrokerPeriod,
+  brokerReasonLabel, brokerResultStatus, brokerYieldSummary, type BrokerAnalytics, type BrokerPeriod,
 } from '../api/brokerAnalytics'
 
 const storageKey = (account: string) => `broker-analytics-period:${account}`
@@ -39,6 +39,7 @@ export default function BrokerAnalyticsPanel({ account, refreshToken = 0, onStat
   const [error, setError] = useState('')
   const [attempt, setAttempt] = useState(0)
   const generation = useRef(0)
+  const dataRef = useRef<BrokerAnalytics | null>(null)
   const onStateRef = useRef(onState)
   onStateRef.current = onState
 
@@ -51,20 +52,25 @@ export default function BrokerAnalyticsPanel({ account, refreshToken = 0, onStat
     const current = ++generation.current
     setLoading(true)
     setError('')
-    onStateRef.current?.({ data: null, loading: true, error: '' })
+    // Keep the previous snapshot of the same account/source visible while refreshing period data.
+    onStateRef.current?.({ data: dataRef.current, loading: true, error: '' })
     request<BrokerAnalytics>(
       `/broker-connections/${encodeURIComponent(account)}/analytics?${brokerAnalyticsQuery(period)}`,
       { signal: controller.signal },
     ).then(result => {
       // Ответ устаревшего запроса не заменяет данные выбранного периода.
       if (generation.current === current && !controller.signal.aborted) {
+        dataRef.current = result
         setData(result)
         setLoading(false)
         onStateRef.current?.({ data: result, loading: false, error: '' })
       }
-    }).catch(() => {
+    }).catch((failure: unknown) => {
       if (generation.current === current && !controller.signal.aborted) {
-        const message = 'Не удалось загрузить аналитику брокерского счёта.'
+        const message = failure instanceof ApiError && (failure.status === 403 || failure.status === 404)
+          ? 'Источник недоступен или доступ отозван.'
+          : 'Не удалось загрузить аналитику брокерского счёта.'
+        dataRef.current = null
         setData(null)
         setError(message)
         setLoading(false)
@@ -91,8 +97,12 @@ export default function BrokerAnalyticsPanel({ account, refreshToken = 0, onStat
           <option key={value} value={value}>{brokerPeriodLabel(value)}</option>
         ))}
       </select>
+      {loading && data && (
+        <span className="muted small" role="status" data-b12="updating">Обновляем…</span>
+      )}
       {data && <span className="muted small" data-b12="period-bounds">
         {data.from} — {data.to} · {data.zone} · {data.currency}
+        {loading && data.period !== period && ` · показаны данные за «${brokerPeriodLabel(data.period as BrokerPeriod)}»`}
       </span>}
     </div>
 
@@ -101,7 +111,9 @@ export default function BrokerAnalyticsPanel({ account, refreshToken = 0, onStat
       <span>{error}</span>
       <button type="button" className="btn btn-small" onClick={() => setAttempt(value => value + 1)}>Повторить</button>
     </div>}
-    {data && !loading && <Body data={data} />}
+    {data && <div className={loading ? 'analytics-body is-updating' : 'analytics-body'} aria-busy={loading}>
+      <Body data={data} />
+    </div>}
   </section>
 }
 
@@ -116,6 +128,9 @@ function Body({ data }: { data: BrokerAnalytics }) {
   }))
   const comparison = brokerComparisonPoints(data.valueSeries, data.benchmark.points)
   const hasValues = values.some(point => point.value != null)
+  const hasComparison = comparison.some(point => point.benchmark != null)
+  const resultStatus = brokerResultStatus(data.result)
+  const yieldSummary = brokerYieldSummary(data.xirr, data.benchmark, hasComparison)
 
   return <>
     {data.reasons.length > 0 && <p className="muted" data-b12="reasons">
@@ -143,23 +158,25 @@ function Body({ data }: { data: BrokerAnalytics }) {
           Пополнения {brokerMoney(data.flows.depositsRub)} ({data.flows.depositsCount}) · выводы {brokerMoney(data.flows.withdrawalsRub)} ({data.flows.withdrawalsCount})
         </div>
       </div>
-      <div className="stat-card">
+      <div className="stat-card" title={resultStatus.methodHint}>
         <div className="stat-label">Прибыль за период</div>
-        <div className="stat-value" data-b12="profit">{brokerMoney(data.result.profitRub)}</div>
-        <div className="small muted">
-          {brokerPercent(data.result.profitPercent)} · {data.result.method}
-          {data.result.reason ? ` · ${brokerReasonLabel(data.result.reason)}` : ''}
+        <div className={resultStatus.profitAvailable ? 'stat-value' : 'stat-value is-unavailable'} data-b12="profit">
+          {resultStatus.profitText}
         </div>
+        <div className="small muted">{resultStatus.profitDetail}</div>
       </div>
-      <div className="stat-card">
+      <div className="stat-card" title={resultStatus.methodHint}>
         <div className="stat-label">Изменение за день</div>
-        <div className="stat-value" data-b12="day-change">{brokerMoney(data.result.dayChangeRub)}</div>
-        <div className="small muted">
-          {brokerPercent(data.result.dayChangePercent)}
-          {data.result.dayBasisDate ? ` · база ${data.result.dayBasisDate}` : ` · ${brokerReasonLabel(data.result.reason)}`}
+        <div className={resultStatus.dayAvailable ? 'stat-value' : 'stat-value is-unavailable'} data-b12="day-change">
+          {resultStatus.dayText}
         </div>
+        <div className="small muted">{resultStatus.dayDetail}</div>
       </div>
     </section>
+    <details className="method-details">
+      <summary className="muted small">Методика расчёта</summary>
+      <p className="muted small">{resultStatus.methodHint} · {data.zone} · {data.currency}</p>
+    </details>
 
     <section className="card" aria-label="Стоимость и накопленные вложения">
       <h3 className="card-title">Стоимость и накопленные чистые вложения, ₽</h3>
@@ -176,7 +193,7 @@ function Body({ data }: { data: BrokerAnalytics }) {
           </LineChart>
         </ResponsiveContainer>
       </div> : <p className="muted" data-b12="value-empty">
-        Исторические оценки недоступны: {data.reasons.map(brokerReasonLabel).join(' ') || 'нет подтверждённых цен'}
+        Исторические оценки недоступны{data.reasons.length ? '.' : ': нет подтверждённых цен.'}
       </p>}
       <p className="muted small">
         Входящий итог вложений до начала периода: {brokerMoney(data.flows.investedBeforeRub)} · поток за период: {brokerMoney(data.flows.investedInPeriodRub)}
@@ -196,7 +213,11 @@ function Body({ data }: { data: BrokerAnalytics }) {
             <Line type="monotone" dataKey="value" name="Прибыль" stroke="#9333ea" dot={false} connectNulls={false} />
           </LineChart>
         </ResponsiveContainer>
-      </div> : <p className="muted">Прибыль по датам не рассчитана: {brokerReasonLabel(data.result.reason)}</p>}
+      </div> : <p className="muted">
+        Прибыль по датам не рассчитана{data.reasons.length && data.result.reason && data.reasons.includes(data.result.reason)
+          ? '.'
+          : data.result.reason ? `: ${brokerReasonLabel(data.result.reason)}` : '.'}
+      </p>}
     </section>
 
     <section className="card" aria-label="Текущая структура по бумагам">
@@ -308,19 +329,24 @@ function Body({ data }: { data: BrokerAnalytics }) {
 
     <section className="card" aria-label="XIRR и сравнение с MCFTR">
       <h3 className="card-title">Доходность: XIRR и MCFTR</h3>
+      {yieldSummary.sharedReason && (
+        <p className="muted" data-b12="yield-shared-reason">{yieldSummary.sharedReason}</p>
+      )}
       <p className="muted small">
         XIRR портфеля ({data.xirr.from} — {data.xirr.through}, {data.xirr.method}):{' '}
-        <strong data-b12="xirr">{brokerAnnualRate(data.xirr.annualRate)}</strong>
-        {data.xirr.reason ? ` · ${brokerReasonLabel(data.xirr.reason)}` : ''}
+        <strong data-b12="xirr">{data.xirr.annualRate != null ? brokerAnnualRate(data.xirr.annualRate) : 'Не рассчитано'}</strong>
+        {yieldSummary.xirrNote ? ` · ${yieldSummary.xirrNote}` : ''}
       </p>
       <p className="muted small">
         Модель MCFTR с теми же внешними потоками ({data.benchmark.from} — {data.benchmark.through}):{' '}
-        <strong data-b12="benchmark-rate">{brokerAnnualRate(data.benchmark.indexAnnualRate)}</strong>
-        {' · '}разница <strong data-b12="benchmark-delta">{brokerPercentagePoints(data.benchmark.deltaPercentagePoints)}</strong>
-        {data.benchmark.reason ? ` · ${brokerReasonLabel(data.benchmark.reason)}` : ''}
+        <strong data-b12="benchmark-rate">{data.benchmark.indexAnnualRate != null ? brokerAnnualRate(data.benchmark.indexAnnualRate) : 'Не рассчитано'}</strong>
+        {data.benchmark.deltaPercentagePoints != null && (
+          <> · разница <strong data-b12="benchmark-delta">{brokerPercentagePoints(data.benchmark.deltaPercentagePoints)}</strong></>
+        )}
+        {yieldSummary.benchmarkNote ? ` · ${yieldSummary.benchmarkNote}` : ''}
         {data.benchmark.suggestedFrom ? ` · доступный интервал ${data.benchmark.suggestedFrom} — ${data.benchmark.suggestedThrough}` : ''}
       </p>
-      {comparison.some(point => point.benchmark != null) ? <div style={{ width: '100%', height: 260 }}>
+      {hasComparison ? <div style={{ width: '100%', height: 260 }}>
         <ResponsiveContainer>
           <LineChart data={comparison} margin={{ top: 8, right: 16, bottom: 8, left: 8 }}>
             <CartesianGrid strokeDasharray="3 3" />
@@ -332,7 +358,7 @@ function Body({ data }: { data: BrokerAnalytics }) {
             <Line type="monotone" dataKey="benchmark" name="Модель MCFTR, ₽" stroke="#dc2626" dot={false} connectNulls={false} />
           </LineChart>
         </ResponsiveContainer>
-      </div> : <p className="muted">Сравнение с MCFTR недоступно: {brokerReasonLabel(data.benchmark.reason)}</p>}
+      </div> : yieldSummary.chartNote && <p className="muted small">{yieldSummary.chartNote}</p>}
     </section>
   </>
 }
