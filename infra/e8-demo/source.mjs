@@ -178,6 +178,13 @@ if (process.argv[2] === 'broker') {
           ], totalAmountPortfolio: mv(106538), totalAmountShares: mv(28000), totalAmountBonds: mv(20200),
             totalAmountEtf: mv(20000), totalAmountCurrencies: mv(38338) })
         }
+        if (mode === 'block4a' || mode === 'block4a-unavailable') {
+          const mv = (units, nano = 0) => ({ currency: 'rub', units: String(units), nano })
+          return json(res, 200, { accountId: otherAccount, positions: [
+            { figi: 'E8FIXTURE001', ticker: 'E8SBER', instrumentName: 'Сбер E8', instrumentType: 'share',
+              quantity: { units: '30' }, currentPrice: mv(350) },
+          ], totalAmountPortfolio: mv(15000), totalAmountShares: mv(10500), totalAmountCurrencies: mv(4500) })
+        }
         return json(res, 200, { accountId: otherAccount, positions: [
           { figi: 'E8OTHER', ticker: 'E8OTHER', instrumentType: 'share', quantity: { units: '7' },
             currentPrice: { currency: 'rub', units: '50' } },
@@ -186,10 +193,30 @@ if (process.argv[2] === 'broker') {
       if (req.url === brokerPrefix + 'GetSandboxPortfolio' && args.accountId === account) {
         let mode = ''
         try { mode = readFileSync('/tmp/e8-portfolio-mode', 'utf8') } catch { /* default fixture */ }
-        if (mode === 'error') return status(res, 503)
+        if (mode === 'error' || mode === 'block4a-unavailable') return status(res, 503)
         if (mode === 'empty') return json(res, 200, { accountId: account })
         if (mode === 'slow') await new Promise(resolve => setTimeout(resolve, 750))
         const money = (units, nano = 0) => ({ currency: 'rub', units: String(units), nano })
+        if (mode === 'block4a') {
+          return json(res, 200, {
+            accountId: account,
+            positions: [
+              { figi: 'E8FIXTURE001', ticker: 'E8SBER', instrumentName: 'Сбер E8', instrumentType: 'share',
+                quantity: { units: '50' }, currentPrice: money(350) },
+              { figi: 'E8NOTICKER', ticker: 'BBG004730N88', instrumentName: 'Акция без тикера E8', instrumentType: 'share',
+                quantity: { units: '2' }, currentPrice: money(100) },
+              { figi: 'E8FIXTURE002', ticker: 'E8OFZ', instrumentName: 'ОФЗ E8 выпуск 1', instrumentType: 'bond',
+                quantity: { units: '10' }, currentPrice: money(1000), currentNkd: money(10) },
+              { figi: 'E8FIXTURE003', ticker: 'E8FUND', instrumentName: 'Фонд E8', instrumentType: 'etf',
+                quantity: { units: '5' }, currentPrice: money(4000) },
+            ],
+            totalAmountShares: money(17700),
+            totalAmountBonds: money(10100),
+            totalAmountEtf: money(20000),
+            totalAmountCurrencies: money(5000),
+            totalAmountPortfolio: money(52800),
+          })
+        }
         if (mode === 'coupons') {
           return json(res, 200, {
             accountId: account,
@@ -257,6 +284,8 @@ if (process.argv[2] === 'broker') {
         try { mode = readFileSync('/tmp/e8-portfolio-mode', 'utf8') } catch { /* default fixture */ }
         if (args.accountId === account && mode === 'bonds-cash-unavailable') return status(res, 503)
         if (args.accountId === account && mode === 'coupons') return json(res, 200, { money: [{ currency: 'rub', units: '5000', nano: 0 }], blocked: [], limitsLoadingInProgress: false })
+        if (args.accountId === account && mode === 'block4a') return json(res, 200, { money: [{ currency: 'rub', units: '5000', nano: 0 }], blocked: [], limitsLoadingInProgress: false })
+        if (args.accountId === otherAccount && (mode === 'block4a' || mode === 'block4a-unavailable')) return json(res, 200, { money: [{ currency: 'rub', units: '4500', nano: 0 }], blocked: [], limitsLoadingInProgress: false })
         if (args.accountId === account && mode.startsWith('bonds-')) return json(res, 200, { money: [{ currency: 'RUB', units: '10000' }] })
         if (args.accountId === otherAccount && mode === 'analytics') return json(res, 200, {
           money: [{ currency: 'rub', units: '38338', nano: 0 }], blocked: [], limitsLoadingInProgress: false })
@@ -277,6 +306,10 @@ if (process.argv[2] === 'broker') {
         if (mode === 'coupons' && args.id === 'E8FIXTURE002') return json(res, 200, {
           instrument: { figi: 'E8FIXTURE002', ticker: 'E8OFZ', name: 'ОФЗ E8 выпуск 1', isin: 'RU000A1038V6' },
         })
+        if (mode === 'block4a' && args.id === 'E8FIXTURE002') return json(res, 200, {
+          instrument: { figi: 'E8FIXTURE002', ticker: 'E8OFZ', name: 'ОФЗ E8 выпуск 1', isin: 'RU000A1038V6' },
+        })
+        if (mode === 'block4a' && args.id === 'E8NOTICKER') return status(res, 404)
         if (mode === 'coupons' && args.id === 'E8FIXTURE005') return json(res, 200, {
           instrument: { figi: 'E8FIXTURE005', ticker: 'E8FLOAT', name: 'Флоатер E8', isin: 'RU000A1048A1' },
         })
@@ -294,6 +327,53 @@ if (process.argv[2] === 'broker') {
       if (req.url === brokerPrefix + 'GetSandboxOperationsByCursor' && args.accountId === account) {
         let mode = ''
         try { mode = readFileSync('/tmp/e8-portfolio-mode', 'utf8') } catch { /* default fixture */ }
+        if (mode === 'block4a') {
+          const mv = (currency, units, nano = 0) => ({ currency, units: String(units), nano })
+          const items = [
+            { id: 'e8-b4a-div-dec-rub', date: '2026-12-05T10:00:00Z', ticker: 'E8SBER', figi: 'E8FIXTURE001',
+              instrumentName: 'Сбер E8', type: 'OPERATION_TYPE_DIVIDEND', state: 'OPERATION_STATE_EXECUTED',
+              payment: mv('rub', 300) },
+            { id: 'e8-b4a-tax-dec-rub-1', date: '2026-12-05T11:00:00Z', ticker: 'E8SBER', figi: 'E8FIXTURE001',
+              instrumentName: 'Сбер E8', type: 'OPERATION_TYPE_DIVIDEND_TAX', state: 'OPERATION_STATE_EXECUTED',
+              payment: mv('rub', -30, -100_000_000) },
+            { id: 'e8-b4a-tax-dec-rub-2', date: '2026-12-08T12:00:00Z', ticker: 'E8SBER', figi: 'E8FIXTURE001',
+              instrumentName: 'Сбер E8', type: 'OPERATION_TYPE_DIVIDEND_TAX', state: 'OPERATION_STATE_EXECUTED',
+              payment: mv('rub', -10) },
+            { id: 'e8-b4a-tax-dec-canceled', date: '2026-12-09T12:00:00Z', ticker: 'E8SBER', figi: 'E8FIXTURE001',
+              instrumentName: 'Сбер E8', type: 'OPERATION_TYPE_DIVIDEND_TAX', state: 'OPERATION_STATE_CANCELED',
+              payment: mv('rub', -99) },
+            { id: 'e8-b4a-div-nov-rub', date: '2026-11-10T10:00:00Z', ticker: 'E8SBER', figi: 'E8FIXTURE001',
+              instrumentName: 'Сбер E8', type: 'OPERATION_TYPE_DIVIDEND', state: 'OPERATION_STATE_EXECUTED',
+              payment: mv('rub', 100) },
+            { id: 'e8-b4a-tax-nov-rub', date: '2026-11-10T11:00:00Z', ticker: 'E8SBER', figi: 'E8FIXTURE001',
+              instrumentName: 'Сбер E8', type: 'OPERATION_TYPE_DIVIDEND_TAX', state: 'OPERATION_STATE_EXECUTED',
+              payment: mv('rub', -12, -500_000_000) },
+            { id: 'e8-b4a-tax-nov-usd', date: '2026-11-12T11:00:00Z', ticker: 'E8USD', figi: 'E8FIXTUREUSD',
+              instrumentName: 'Акция USD E8', type: 'OPERATION_TYPE_DIVIDEND_TAX', state: 'OPERATION_STATE_EXECUTED',
+              payment: mv('usd', -2, -250_000_000) },
+            { id: 'e8-b4a-coupon-dec-rub', date: '2026-12-06T10:00:00Z', ticker: 'E8OFZ', figi: 'E8FIXTURE002',
+              instrumentName: 'ОФЗ E8 выпуск 1', type: 'OPERATION_TYPE_COUPON', state: 'OPERATION_STATE_EXECUTED',
+              payment: mv('rub', 42, 500_000_000) },
+          ]
+          // Add 200 buys (208 total) and paginate by 100 to match BrokerAcquisition limit=100.
+          for (let i = 0; i < 200; i++) {
+            const day = String((i % 20) + 1).padStart(2, '0')
+            const month = String((i % 8) + 2).padStart(2, '0')
+            items.push({
+              id: `e8-b4a-buy-${i}`, date: `2026-${month}-${day}T09:00:00Z`, ticker: 'E8SBER', figi: 'E8FIXTURE001',
+              instrumentName: 'Сбер E8', type: 'OPERATION_TYPE_BUY', state: 'OPERATION_STATE_EXECUTED',
+              quantity: '1', price: mv('rub', 300), payment: mv('rub', -300),
+            })
+          }
+          const start = args.cursor === 'b4a-p1' ? 100 : args.cursor === 'b4a-p2' ? 200 : 0
+          const pageItems = items.slice(start, start + 100)
+          const hasNext = start + 100 < items.length
+          return json(res, 200, {
+            hasNext,
+            ...(hasNext ? { nextCursor: start === 0 ? 'b4a-p1' : 'b4a-p2' } : {}),
+            items: pageItems,
+          })
+        }
         if (mode === 'coupons') {
           return json(res, 200, { hasNext: false, items: [
             { id: 'e8-coupon-fact-1', date: '2026-12-05T10:00:00Z', ticker: 'E8OFZ', figi: 'E8FIXTURE002',
@@ -320,6 +400,19 @@ if (process.argv[2] === 'broker') {
       if (req.url === brokerPrefix + 'GetSandboxOperationsByCursor' && args.accountId === otherAccount) {
         let mode = ''
         try { mode = readFileSync('/tmp/e8-portfolio-mode', 'utf8') } catch { /* default fixture */ }
+        if (mode === 'block4a' || mode === 'block4a-unavailable') {
+          const mv = (currency, units, nano = 0) => ({ currency, units: String(units), nano })
+          return json(res, 200, { hasNext: false, items: [
+            { id: 'e8-b4a-other-input', date: '2026-01-12T06:00:00Z', type: 'OPERATION_TYPE_INPUT',
+              state: 'OPERATION_STATE_EXECUTED', payment: mv('rub', 15000) },
+            { id: 'e8-b4a-other-buy', date: '2026-01-12T07:00:00Z', ticker: 'E8SBER', figi: 'E8FIXTURE001',
+              instrumentName: 'Сбер E8', type: 'OPERATION_TYPE_BUY', state: 'OPERATION_STATE_EXECUTED',
+              quantity: '30', price: mv('rub', 350), payment: mv('rub', -10500) },
+            { id: 'e8-b4a-other-tax', date: '2026-12-07T10:00:00Z', ticker: 'E8SBER', figi: 'E8FIXTURE001',
+              instrumentName: 'Сбер E8', type: 'OPERATION_TYPE_DIVIDEND_TAX', state: 'OPERATION_STATE_EXECUTED',
+              payment: mv('rub', -777) },
+          ] })
+        }
         if (mode === 'analytics') {
           const mv = (units, nano = 0) => ({ currency: 'rub', units: String(units), nano })
           const fact = (id, date, type, extra) => ({ id, date, type, state: 'OPERATION_STATE_EXECUTED', ...extra })

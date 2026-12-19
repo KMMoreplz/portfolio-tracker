@@ -39,8 +39,11 @@ export function accountLabel(account: LedgerAccount, connection?: BrokerConnecti
 function requestedAccount(pathname: string, search: string) {
   const params = new URLSearchParams(search);
   const pathMatch = pathname.match(/^\/accounts\/([^/]+)/);
-  if (pathMatch) return { id: decodeURIComponent(pathMatch[1]), error: '' };
-  if (!['/', '/calendar', '/rebalance'].includes(pathname)) return { id: '', error: '' };
+  if (pathMatch) {
+    try { return { id: decodeURIComponent(pathMatch[1]), error: '' }; }
+    catch { return { id: '', error: 'В адресе указан некорректный идентификатор счёта.' }; }
+  }
+  if (!['/', '/calendar', '/rebalance'].includes(pathname) && !pathname.startsWith('/security/')) return { id: '', error: '' };
   const broker = params.get('broker') || '';
   const accountId = params.get('accountId') || '';
   if (broker && accountId && broker !== accountId) return { id: '', error: 'В адресе указаны разные счета. Выберите счёт заново.' };

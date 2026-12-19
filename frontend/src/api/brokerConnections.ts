@@ -22,10 +22,34 @@ export type SourceCalendarItem = {
   id: string; day: string; type: string; ticker: string | null; instrumentName: string | null; figi?: string | null;
   amount: string | null; currency: string | null;
 };
+export type SourceCalendarTotal = { type: string; currency: string; amount: string };
 export type SourceCalendar = {
   month: string; payments: SourceCalendarItem[]; taxes: SourceCalendarItem[];
-  totals: { type: string; currency: string; amount: string }[]; lastSynchronization: string | null;
+  totals: SourceCalendarTotal[]; allHistoryTaxTotals?: SourceCalendarTotal[];
+  lastSynchronization: string | null;
 };
+
+export function brokerHistoryPagination(offset: number, pageSize: number, filtered: number) {
+  const safeSize = Math.max(1, pageSize)
+  const safeFiltered = Math.max(0, filtered)
+  const totalPages = safeFiltered === 0 ? 0 : Math.ceil(safeFiltered / safeSize)
+  const currentPage = totalPages === 0 ? 0 : Math.min(totalPages, Math.floor(Math.max(0, offset) / safeSize) + 1)
+  return {
+    currentPage,
+    totalPages,
+    label: totalPages === 0 ? 'Страниц: 0 (нет записей)' : `Страница ${currentPage} из ${totalPages}`,
+    hasPrev: totalPages > 0 && currentPage > 1,
+    hasNext: totalPages > 0 && currentPage < totalPages,
+  }
+}
+
+export function splitCalendarTaxTotals(calendar: Pick<SourceCalendar, 'totals' | 'allHistoryTaxTotals'>) {
+  return {
+    paymentTotals: calendar.totals.filter(total => total.type !== 'OPERATION_TYPE_DIVIDEND_TAX'),
+    monthlyTaxTotals: calendar.totals.filter(total => total.type === 'OPERATION_TYPE_DIVIDEND_TAX'),
+    allHistoryTaxTotals: (calendar.allHistoryTaxTotals ?? []).filter(total => total.type === 'OPERATION_TYPE_DIVIDEND_TAX'),
+  }
+}
 
 const channelName = 'pt:broker-connections-changed'
 

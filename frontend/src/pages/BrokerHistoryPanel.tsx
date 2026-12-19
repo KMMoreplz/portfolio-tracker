@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { Link } from 'react-router-dom';
 import { request } from '../api/client';
 import { decimalText, moneyText, moscowDateTimeText } from '../api/decimal';
-import { brokerConnectionsChanged, type ImportedObservations, type ImportView } from '../api/brokerConnections';
+import { brokerConnectionsChanged, brokerHistoryPagination, type ImportedObservations, type ImportView } from '../api/brokerConnections';
 import { useSelectedLedger } from '../SelectedLedger';
 import ImportRunPanel from './ImportRunPanel';
 import { calendarPath } from './paymentJournal';
@@ -88,18 +88,24 @@ export default function BrokerHistoryPanel({ account, payment }: { account: stri
       <Link to={`/accounts/${encodeURIComponent(account)}`}>Показать весь журнал</Link>
     </p>}
     {!payment && <form className="history-filters" onSubmit={submit} aria-label="Фильтры операций">
-      <label className="field"><span className="field-label">С даты</span><input type="date" value={filters.from} onChange={event => setFilters({ ...filters, from: event.target.value })} /></label>
-      <label className="field"><span className="field-label">По дату</span><input type="date" value={filters.to} onChange={event => setFilters({ ...filters, to: event.target.value })} /></label>
-      <label className="field"><span className="field-label">Тип</span><select value={filters.type} onChange={event => setFilters({ ...filters, type: event.target.value })}>
-        <option value="">Все типы</option>{Object.entries(operationLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-      </select></label>
-      <label className="field"><span className="field-label">Инструмент</span><input value={filters.instrument} maxLength={128} placeholder="Тикер или название" onChange={event => setFilters({ ...filters, instrument: event.target.value })} /></label>
-      <label className="field"><span className="field-label">Статус</span><select value={filters.status} onChange={event => setFilters({ ...filters, status: event.target.value })}>
-        <option value="">Все статусы</option><option value="OPERATION_STATE_EXECUTED">Исполнено</option>
-        <option value="OPERATION_STATE_CANCELED">Отменено</option><option value="OPERATION_STATE_PROGRESS">В процессе</option>
-      </select></label>
-      <button className="btn" type="submit">Применить</button>
-      <button className="btn btn-ghost" type="button" onClick={reset}>Сбросить</button>
+      <div className="history-filter-dates">
+        <label className="field"><span className="field-label">С даты</span><input type="date" value={filters.from} onChange={event => setFilters({ ...filters, from: event.target.value })} /></label>
+        <label className="field"><span className="field-label">По дату</span><input type="date" value={filters.to} onChange={event => setFilters({ ...filters, to: event.target.value })} /></label>
+      </div>
+      <div className="history-filter-main">
+        <label className="field"><span className="field-label">Тип</span><select value={filters.type} onChange={event => setFilters({ ...filters, type: event.target.value })}>
+          <option value="">Все типы</option>{Object.entries(operationLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </select></label>
+        <label className="field history-filter-instrument"><span className="field-label">Инструмент</span><input value={filters.instrument} maxLength={128} placeholder="Тикер или название" onChange={event => setFilters({ ...filters, instrument: event.target.value })} /></label>
+        <label className="field"><span className="field-label">Статус</span><select value={filters.status} onChange={event => setFilters({ ...filters, status: event.target.value })}>
+          <option value="">Все статусы</option><option value="OPERATION_STATE_EXECUTED">Исполнено</option>
+          <option value="OPERATION_STATE_CANCELED">Отменено</option><option value="OPERATION_STATE_PROGRESS">В процессе</option>
+        </select></label>
+        <div className="history-filter-actions">
+          <button className="btn btn-primary" type="submit">Применить</button>
+          <button className="btn" type="button" onClick={reset}>Сбросить</button>
+        </div>
+      </div>
     </form>}
 
     {error && <p role="alert">{error} <button type="button" className="btn btn-small" onClick={() => setReload(value => value + 1)}>Повторить</button></p>}
@@ -119,11 +125,14 @@ export default function BrokerHistoryPanel({ account, payment }: { account: stri
             <td className="num">{moneyText(item.paymentAmount, item.paymentCurrency)}</td>
           </tr>)}</tbody>
         </table></div>}
-      {!payment && <div className="pagination">
-        <button type="button" className="btn" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - pageSize))}>Предыдущая страница</button>{' '}
-        <span className="muted">Страница {Math.floor(offset / pageSize) + 1}</span>{' '}
-        <button type="button" className="btn" disabled={!page.hasMore} onClick={() => setOffset(offset + pageSize)}>Следующая страница</button>
-      </div>}
+      {!payment && (() => {
+        const pager = brokerHistoryPagination(offset, pageSize, page.filtered);
+        return <div className="pagination" aria-label="Пагинация операций">
+          <button type="button" className="btn" disabled={!pager.hasPrev} onClick={() => setOffset(Math.max(0, offset - pageSize))}>Предыдущая страница</button>
+          <span className="muted" data-history-page>{pager.label}</span>
+          <button type="button" className="btn" disabled={!pager.hasNext} onClick={() => setOffset(offset + pageSize)}>Следующая страница</button>
+        </div>;
+      })()}
     </>}
   </section>;
 }

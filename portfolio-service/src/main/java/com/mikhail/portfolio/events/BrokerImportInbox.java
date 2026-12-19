@@ -261,7 +261,8 @@ public class BrokerImportInbox {
                                      String amount, String currency, String figi) {}
     public record SourceCalendarTotal(String type, String currency, String amount) {}
     public record SourceCalendar(String month, List<SourceCalendarItem> payments, List<SourceCalendarItem> taxes,
-                                 List<SourceCalendarTotal> totals, java.time.OffsetDateTime lastSynchronization) {}
+                                 List<SourceCalendarTotal> totals, List<SourceCalendarTotal> allHistoryTaxTotals,
+                                 java.time.OffsetDateTime lastSynchronization) {}
 
     public ImportedObservations legacyHistory(long owner,UUID account,int offset,int limit) {
         var rows=jdbc.sql("""
@@ -308,8 +309,12 @@ public class BrokerImportInbox {
         var payments=new java.util.ArrayList<SourceCalendarItem>();
         var taxes=new java.util.ArrayList<SourceCalendarItem>();
         var totals=new java.util.TreeMap<String,java.math.BigDecimal>();
+        var allHistoryTaxes=new java.util.TreeMap<String,java.math.BigDecimal>();
         for (var row:all) {
             if (!calendarType(row.type()) || !"OPERATION_STATE_EXECUTED".equals(row.sourceStatus())) continue;
+            if ("OPERATION_TYPE_DIVIDEND_TAX".equals(row.type()) && row.paymentAmount()!=null && row.paymentCurrency()!=null) {
+                allHistoryTaxes.merge(row.paymentCurrency(),new java.math.BigDecimal(row.paymentAmount()),java.math.BigDecimal::add);
+            }
             var instant=operationInstant(row.sourceTime());
             if (instant==null || !month.equals(java.time.YearMonth.from(instant.atZone(zone)))) continue;
             var item=new SourceCalendarItem(row.id(),instant.atZone(zone).toLocalDate().toString(),row.type(),
@@ -323,7 +328,10 @@ public class BrokerImportInbox {
             var key=entry.getKey().split("\\n",2);
             return new SourceCalendarTotal(key[0],key[1],entry.getValue().stripTrailingZeros().toPlainString());
         }).toList();
-        return new SourceCalendar(month.toString(),List.copyOf(payments),List.copyOf(taxes),totalRows,
+        var allHistoryTaxRows=allHistoryTaxes.entrySet().stream().map(entry ->
+                new SourceCalendarTotal("OPERATION_TYPE_DIVIDEND_TAX",entry.getKey(),
+                        entry.getValue().stripTrailingZeros().toPlainString())).toList();
+        return new SourceCalendar(month.toString(),List.copyOf(payments),List.copyOf(taxes),totalRows,allHistoryTaxRows,
                 lastSynchronization(account,environment,ref));
     }
 

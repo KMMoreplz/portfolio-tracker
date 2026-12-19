@@ -48,34 +48,36 @@ a:hover {
 .app-header {
   display: flex;
   align-items: center;
-  gap: 24px;
-  padding: 0 24px;
-  height: 56px;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 8px 14px;
+  min-height: 52px;
   background: #0f172a;
   color: #e2e8f0;
-  /* Navigation is outside the scrolling content, including when it wraps on mobile. */
+  /* Navigation and account selector stay outside the scrolling content. */
   min-width: 0;
 }
 
 .app-brand {
   font-weight: 700;
-  font-size: 15px;
+  font-size: 14px;
   color: #fff;
   white-space: nowrap;
 }
 
 .app-nav {
   display: flex;
-  gap: 4px;
-  flex: 1;
+  gap: 2px;
+  flex: 1 1 auto;
   min-width: 0;
   overflow-x: auto;
 }
 
 .nav-link {
   color: #cbd5e1;
-  padding: 8px 12px;
+  padding: 5px 8px;
   border-radius: 6px;
+  font-size: 13px;
   white-space: nowrap;
 }
 
@@ -90,16 +92,93 @@ a:hover {
   color: #fff;
 }
 
+.header-account {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  flex: 0 1 auto;
+}
+
+.header-account-label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  flex: 1 1 auto;
+}
+
+.header-account-caption {
+  color: #94a3b8;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.header-account select {
+  padding: 4px 7px;
+  border: 1px solid #334155;
+  border-radius: 6px;
+  background: #1e293b;
+  color: #f8fafc;
+  font-size: 12px;
+  min-width: 0;
+  max-width: 255px;
+  width: 255px;
+  text-overflow: ellipsis;
+}
+
+.header-account select:focus {
+  outline: 2px solid #60a5fa;
+  border-color: #60a5fa;
+}
+
+.header-account select:disabled {
+  opacity: 0.7;
+}
+
+.header-mode-badge {
+  display: inline-block;
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: #1e293b;
+  color: #cbd5e1;
+  border: 1px solid #334155;
+}
+
+.header-mode-badge.is-broker {
+  background: #1e3a5f;
+  color: #bfdbfe;
+  border-color: #3b82f6;
+}
+
+.header-account-status {
+  color: #94a3b8;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
 .app-user {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 6px;
+  min-width: 0;
+  margin-left: auto;
+}
+
+.app-user .btn-ghost {
+  padding: 4px 9px;
+  font-size: 13px;
 }
 
 .app-user-email {
   color: #94a3b8;
-  font-size: 13px;
-  max-width: 220px;
+  font-size: 12px;
+  max-width: 110px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -107,6 +186,7 @@ a:hover {
 
 .app-main {
   overflow: auto;
+  min-width: 0;
 }
 
 .app-content {
@@ -114,14 +194,56 @@ a:hover {
   max-width: 1200px;
   width: 100%;
   margin: 0 auto;
+  min-width: 0;
+}
+
+@media (max-width: 1220px) {
+  .app-nav {
+    order: 3;
+    flex: 1 1 100%;
+    max-width: 100%;
+  }
+
+  .header-account {
+    order: 2;
+    flex: 1 1 280px;
+  }
+
+  .header-account select {
+    width: 100%;
+    max-width: 320px;
+  }
+
+  .app-user {
+    order: 1;
+  }
 }
 
 @media (max-width: 760px) {
   .app-header {
-    flex-wrap: wrap;
-    height: auto;
     padding: 8px 12px;
-    gap: 8px;
+    gap: 6px 8px;
+  }
+
+  .app-brand {
+    font-size: 14px;
+  }
+
+  .app-user {
+    gap: 6px;
+  }
+
+  .app-user-email {
+    max-width: 105px;
+  }
+
+  .header-account {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+
+  .header-account select {
+    max-width: 100%;
   }
 
   .app-nav {
@@ -887,4 +1009,221 @@ a:hover {
   border-radius: 8px;
   padding: 12px;
   background: #fafafa;
+}
+
+/* --- Блок 4а: дашборд, фильтры, пагинация, календарь --- */
+
+.broker-dashboard {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.portfolio-toolbar,
+.rebalance-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+}
+
+.rebalance-controls select {
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--text);
+  font-size: 14px;
+}
+
+.analytics-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  transition: opacity 0.15s ease;
+}
+
+.analytics-body.is-updating,
+.is-updating {
+  opacity: 0.65;
+}
+
+.stat-value.is-unavailable {
+  font-size: 18px;
+  font-weight: 600;
+  color: #475569;
+}
+
+.method-details summary {
+  cursor: pointer;
+}
+
+.method-details p {
+  margin: 4px 0 0;
+}
+
+.history-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 12px 0;
+}
+
+.history-filter-dates {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(160px, 220px));
+  gap: 12px;
+}
+
+.history-filter-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+}
+
+.history-filter-main .field {
+  flex: 1 1 160px;
+  min-width: 0;
+  margin-bottom: 0;
+}
+
+.history-filter-main .history-filter-instrument {
+  flex: 1.4 1 200px;
+}
+
+.history-filter-dates .field {
+  min-width: 0;
+  margin-bottom: 0;
+}
+
+.history-filters input,
+.history-filters select {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.history-filter-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+@media (max-width: 640px) {
+  .history-filter-dates {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .history-filter-main {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .history-filter-main .field,
+  .history-filter-main .history-filter-instrument {
+    flex: 1 1 auto;
+  }
+
+  .history-filter-actions {
+    flex-wrap: wrap;
+  }
+}
+
+.pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.month-control {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+}
+
+.month-control input[type="month"] {
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #fff;
+  color: var(--text);
+  font-size: 14px;
+}
+
+.calendar-totals {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+  margin: 12px 0;
+}
+
+.calendar-totals > div {
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.calendar-totals dt {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.calendar-totals dd {
+  margin: 4px 0 0;
+  font-size: 16px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.calendar-tax-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+  margin: 14px 0;
+}
+
+.calendar-tax-card {
+  background: #f8fafc;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.calendar-tax-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #334155;
+  margin-bottom: 6px;
+}
+
+.calendar-tax-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-variant-numeric: tabular-nums;
+}
+
+.calendar-tax-empty {
+  margin: 0;
+}
+
+.calendar-tax-details {
+  margin: 12px 0;
+}
+
+.calendar-tax-details summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: #334155;
 }

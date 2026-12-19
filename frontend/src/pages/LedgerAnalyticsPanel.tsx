@@ -6,7 +6,6 @@ import { formatDate } from '../api/format'
 import { ledgerAnalyticsQuery, ledgerComparisonChartPoints, ledgerDecimal, ledgerPercent, ledgerPercentagePoints, ledgerReason, payoutMatchLabel } from '../api/ledgerAnalytics'
 import type { LedgerBenchmark, LedgerCalendar, LedgerHistory, LedgerSummary, LedgerXirr, NativeMoney } from '../api/ledgerAnalytics'
 import { useSelectedLedger } from '../SelectedLedger'
-import AccountSelector from '../components/AccountSelector'
 
 const displayDate = (date: string | null) => date ? formatDate(date) : 'Неизвестна'
 const endpoint = (id: string) => `/ledger-accounts/${encodeURIComponent(id)}/analytics`
@@ -16,20 +15,15 @@ export default function LedgerAnalyticsPanel({ view, ticker, accountId }: { view
   const { selected, selectedAccount, sourceKey, loaded } = useSelectedLedger()
   const current = accountId ?? selected
   if (!loaded && !accountId) return <p>Загрузка счетов…</p>
-  if (!current) return !accountId ? <AccountSelector compact /> : null
+  if (!current) return null
   if (!accountId && selectedAccount?.mode === 'BROKER') {
     return <section className="card" aria-label="Счёт бумаги">
-      <AccountSelector compact />
       <p className="muted">Для брокерского счёта доступны текущий состав, сохранённые операции и календарь выплат. Ручная аналитика к ним не применяется.</p>
-      <Link className="btn btn-small" to={`/accounts/${encodeURIComponent(current)}`}>Операции брокера</Link>
     </section>
   }
   return <section className="card" aria-label="Аналитика журнала">
     <h2 className="card-title">{view === 'calendar' ? 'Выплаты по журналу счёта' : 'Аналитика ручного журнала'}</h2>
     <p className="muted">Только операции выбранного ручного счёта; данные других счетов не складываются.</p>
-    {!accountId && <AccountSelector compact />}
-    <Link className="btn btn-small" to={`/accounts/${encodeURIComponent(current)}`}>Журнал</Link>{' '}
-    <Link className="btn btn-small" to={`/rebalance?accountId=${encodeURIComponent(current)}`}>Ребалансировка</Link>
     {view === 'calendar' ? <Calendar key={sourceKey || current} account={current} /> :
       <Financials key={sourceKey || current} account={current} ticker={ticker} dashboard={view === 'dashboard'} />}
   </section>

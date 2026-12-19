@@ -2,7 +2,13 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { ApiError, request } from '../api/client';
 import { moneyText, moscowDateText, moscowDateTimeText, sumDecimals } from '../api/decimal';
-import { onBrokerConnectionsChanged, type SourceCalendar, type SourceCalendarItem } from '../api/brokerConnections';
+import {
+  onBrokerConnectionsChanged,
+  splitCalendarTaxTotals,
+  type SourceCalendar,
+  type SourceCalendarItem,
+  type SourceCalendarTotal,
+} from '../api/brokerConnections';
 import {
   couponIssueLabel,
   couponIssueReasonText,
@@ -14,13 +20,12 @@ import {
   type ExpectedCoupons,
 } from '../api/expectedCoupons';
 import type { LedgerCalendar } from '../api/ledgerAnalytics';
-import AccountSelector from '../components/AccountSelector';
 import { useSelectedLedger } from '../SelectedLedger';
 import { operationLabel } from './BrokerHistoryPanel';
 import { calendarMonth, paymentJournalPath } from './paymentJournal';
 
 export default function CalendarPage() {
-  const { selected, selectedAccount, sourceKey, loaded } = useSelectedLedger();
+  const { selected, selectedAccount, sourceKey, loaded, selectionError } = useSelectedLedger();
   const [params, setParams] = useSearchParams();
   const month = calendarMonth(params.get('month'));
   const changeMonth = (next: string) => {
@@ -29,9 +34,8 @@ export default function CalendarPage() {
   };
   return <section className="page">
     <div className="page-header"><h1 className="page-title">Календарь выплат</h1></div>
-    <AccountSelector />
     {!loaded && <p>Загрузка счетов…</p>}
-    {loaded && !selected && <p>Выберите счёт, чтобы увидеть его выплаты.</p>}
+    {loaded && !selected && !selectionError && <p>Выберите счёт, чтобы увидеть его выплаты.</p>}
     {selectedAccount?.mode === 'BROKER' && <BrokerCalendar key={sourceKey} account={selected} month={month} onMonthChange={changeMonth} />}
     {selectedAccount?.mode === 'MANUAL' && <ManualCalendar key={sourceKey} account={selected} month={month} onMonthChange={changeMonth} />}
   </section>;
@@ -77,18 +81,36 @@ function BrokerCalendar({ account, month, onMonthChange }: CalendarProps) {
       <MonthControl month={effectiveMonth} onChange={onMonthChange} />
       {error && <p role="alert">{error} <button className="btn btn-small" onClick={() => setReload(value => value + 1)}>Повторить</button></p>}
       {!error && !result && <p role="status">Загрузка выплат…</p>}
-      {result && <>
-        {result.lastSynchronization ? <p className="muted">Исполненные выплаты из сохранённой истории. Последняя синхронизация: {moscowDateTimeText(result.lastSynchronization)}</p> :
-          <p>Синхронизация ещё не завершена. <Link to={`/accounts/${encodeURIComponent(account)}`}>Выбрать период и загрузить операции</Link>.</p>}
-        <PaymentTable account={account} month={result.month} items={result.payments} empty={result.lastSynchronization ? 'В этом месяце исполненных дивидендов и купонов нет.' : 'Нет данных до первой завершённой синхронизации.'} />
-        <Totals totals={result.totals.filter(total => total.type !== 'OPERATION_TYPE_DIVIDEND_TAX')} />
-        {result.taxes.length > 0 && <details open={result.payments.length === 0}>
-          <summary>Налоги на дивиденды за месяц ({result.taxes.length})</summary>
-          <PaymentTable account={account} month={result.month} items={result.taxes} empty="Налогов нет" label="Налоги на дивиденды" />
-          <Totals totals={result.totals.filter(total => total.type === 'OPERATION_TYPE_DIVIDEND_TAX')} />
-        </details>}
-        <p className="muted small">Даты соответствуют московскому календарю. Налоги показаны отдельно и не вычитаются из дивидендов.</p>
-      </>}
+      {result && (() => {
+        const { paymentTotals, monthlyTaxTotals, allHistoryTaxTotals } = splitCalendarTaxTotals(result);
+        const hasSync = Boolean(result.lastSynchronization);
+        return <>
+          {result.lastSynchronization ? <p className="muted">Исполненные выплаты из сохранённой истории. Последняя синхронизация: {moscowDateTimeText(result.lastSynchronization)}</p> :
+            <p>Синхронизация ещё не завершена. <Link to={`/accounts/${encodeURIComponent(account)}`}>Выбрать период и загрузить операции</Link>.</p>}
+          <PaymentTable account={account} month={result.month} items={result.payments} empty={result.lastSynchronization ? 'В этом месяце исполненных дивидендов и купонов нет.' : 'Нет данных до первой завершённой синхронизации.'} />
+          <Totals totals={paymentTotals} />
+          <section className="calendar-tax-summary" aria-label="Итоги налога на дивиденды">
+            <TaxTotalBlock
+              testId="monthly-dividend-tax"
+              title="Налог на дивиденды за выбранный месяц"
+              totals={monthlyTaxTotals}
+              emptyText={hasSync ? 'В этом месяце списаний нет.' : 'Нет данных до первой завершённой синхронизации.'}
+            />
+            <TaxTotalBlock
+              testId="all-history-dividend-tax"
+              title="Налог на дивиденды за всю сохранённую историю"
+              totals={allHistoryTaxTotals}
+              emptyText={hasSync ? 'В сохранённой истории списаний нет.' : 'Нет данных до первой завершённой синхронизации.'}
+              note={!hasSync && allHistoryTaxTotals.length > 0 ? 'Синхронизация не завершена: учтены только уже сохранённые операции.' : ''}
+            />
+          </section>
+          {result.taxes.length > 0 && <details className="calendar-tax-details">
+            <summary>Детализация налога на дивиденды за месяц ({result.taxes.length})</summary>
+            <PaymentTable account={account} month={result.month} items={result.taxes} empty="Списаний нет" label="Налоги на дивиденды" />
+          </details>}
+          <p className="muted small">Даты соответствуют московскому календарю. Налоги показаны отдельно и не вычитаются из дивидендов.</p>
+        </>;
+      })()}
     </section>
     <ExpectedCouponsSection key={`${account}:${effectiveMonth}`} account={account} month={effectiveMonth} reloadToken={reload} />
   </>;
@@ -170,11 +192,32 @@ function PaymentTable({ account, month, items, empty, label = 'Исполнен�
   </table></div>;
 }
 
-function Totals({ totals }: { totals: { type: string; currency: string; amount: string }[] }) {
+function Totals({ totals }: { totals: SourceCalendarTotal[] }) {
   if (!totals.length) return null;
   return <dl className="calendar-totals">{totals.map(total => <div key={`${total.type}:${total.currency}`}>
     <dt>{operationLabel(total.type)} · {total.currency}</dt><dd>{moneyText(total.amount, total.currency)}</dd>
   </div>)}</dl>;
+}
+
+function TaxTotalBlock({ testId, title, totals, emptyText, note }: {
+  testId: string; title: string; totals: SourceCalendarTotal[]; emptyText: string; note?: string;
+}) {
+  return <div className="calendar-tax-card" data-calendar-tax={testId}>
+    <div className="calendar-tax-title">{title}</div>
+    {totals.length > 0 ? (
+      <ul className="calendar-tax-list">
+        {totals.map(total => (
+          <li key={total.currency} data-tax-currency={total.currency}>
+            <span className="muted small">{total.currency}:</span>{' '}
+            <strong>{moneyText(total.amount, total.currency)}</strong>
+          </li>
+        ))}
+      </ul>
+    ) : (
+      <p className="muted small calendar-tax-empty">{emptyText}</p>
+    )}
+    {note && <p className="muted small calendar-tax-empty">{note}</p>}
+  </div>;
 }
 
 function ManualCalendar({ account, month: chosenMonth, onMonthChange }: CalendarProps) {

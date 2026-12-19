@@ -18,7 +18,6 @@ import {
 import { rebalanceReasonLabel } from '../api/rebalance'
 import type { Security } from '../api/types'
 import ErrorBanner from '../components/ErrorBanner'
-import AccountSelector from '../components/AccountSelector'
 import { useSelectedLedger } from '../SelectedLedger'
 import BrokerHistoryPanel from './BrokerHistoryPanel'
 import { calendarPath, journalPayment } from './paymentJournal'
@@ -286,7 +285,6 @@ export default function AccountsPage() {
       </div><button type="button" className="btn btn-primary" disabled={creatingAccount} onClick={onCreateManualAccount}>
         {creatingAccount ? 'Создаём…' : 'Создать ручной счёт'}
       </button></div>
-      <AccountSelector />
       {error && <ErrorBanner message={error} />}
       {notice && <p className="badge badge-buy" role="status">{notice}</p>}
       {!accounts.length && <div className="card"><p>Счетов пока нет. Создайте ручной счёт или подключите Т-Инвестиции в <Link to="/settings">Настройках</Link>.</p></div>}
@@ -306,7 +304,6 @@ export default function AccountsPage() {
         </button>
       </div>
 
-      <AccountSelector />
       {error && <ErrorBanner message={error} />}
       {notice && <p className="badge badge-buy" role="status">{notice}</p>}
 
@@ -319,18 +316,6 @@ export default function AccountsPage() {
       ) : (
         <>
           <div className="card">
-            <div className="accounts-toolbar">
-              {overview && (
-                <div className="accounts-actions">
-                  <Link className="btn btn-small" to={`/rebalance?accountId=${encodeURIComponent(overview.accountId)}`}>
-                    Ребалансировка
-                  </Link>
-                  <Link className="btn btn-small" to="/calendar">Календарь выплат</Link>
-                  {overview.mode === 'BROKER' && <Link className="btn btn-small" to="/settings">История Т-Инвестиций и подключение</Link>}
-                </div>
-              )}
-            </div>
-
             {loadingAccount || !overview ? (
               <p className="muted">Обновление состояния счёта…</p>
             ) : (
